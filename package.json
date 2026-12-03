@@ -16,8 +16,8 @@
   "main": "./src/sdk.mjs",
   "types": "./types/index.d.ts",
   "bin": {
-    "mp-headless": "./src/cli.mjs",
-    "mp-headless-mcp": "./src/mcp/index.mjs"
+    "mp-headless": "src/cli.mjs",
+    "mp-headless-mcp": "src/mcp/index.mjs"
   },
   "exports": {
     ".": {
