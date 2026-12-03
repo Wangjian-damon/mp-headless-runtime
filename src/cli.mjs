@@ -509,6 +509,7 @@ async function main() {
       const replayMocksPath = opts['replay-mocks'] || cfg.replayMocksPath || null;
       const recordMocksPath = opts['record-mocks'] || cfg.recordMocksPath || null;
       const uxAudit = Boolean(opts['ux-audit'] ?? cfg.uxAudit);
+      const cpuProfile = Boolean(opts['cpu-profile'] ?? cfg.cpuProfile);
       const playwrightTrace = Boolean(opts['playwright-trace'] ?? cfg.playwrightTrace);
       const compareRunDir = opts['compare-run'] || cfg.compareRunDir || null;
       const bootMode = opts['boot-mode'] || cfg.bootMode || 'entry-navigate';
@@ -572,6 +573,7 @@ async function main() {
         replayMocksPath,
         recordMocksPath,
         uxAudit,
+        cpuProfile,
         bootMode,
         requestCodec: cfg.requestCodec || null,
         configPath: cfg.configPath || null,
@@ -655,6 +657,7 @@ async function main() {
       const allowHosts = parseList(opts['allow-hosts']) || cfg.allowHosts || [];
       const replayMocksPath = opts['replay-mocks'] || cfg.replayMocksPath || null;
       const uxAudit = Boolean(opts['ux-audit'] ?? cfg.uxAudit);
+      const cpuProfile = Boolean(opts['cpu-profile'] ?? cfg.cpuProfile);
       const playwrightTrace = Boolean(opts['playwright-trace'] ?? cfg.playwrightTrace);
       const compareRunDir = opts['compare-run'] || cfg.compareRunDir || null;
       const bootMode = opts['boot-mode'] || cfg.bootMode || 'entry-navigate';
@@ -710,6 +713,7 @@ async function main() {
         allowHosts,
         replayMocksPath,
         uxAudit,
+        cpuProfile,
         bootMode,
         requestCodec: cfg.requestCodec || null,
         sharedDefaults: loadedCfg
@@ -935,7 +939,7 @@ async function main() {
       return;
     }
 
-    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--ux-audit] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
+    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
   } catch (err) {
     console.error(`BLOCKED: ${err.message}`);
     process.exitCode = 2;

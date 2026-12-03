@@ -13,6 +13,15 @@ import { WECHAT_DEVICE_PRESETS, resolveDeviceProfile, listDevicePresets } from '
 import { runDeviceMatrix, generateDeviceMatrixHtml } from './core/device-matrix.mjs';
 import { auditBrowserDomUx, buildUxScorecard, computeStateDiff } from './core/ux-audit.mjs';
 import { buildAiRunSummary } from './core/ai-summary.mjs';
+import {
+  computeRouteCoverage,
+  buildPageFlowGraph,
+  buildTimelineWaterfall,
+  detectRedundantSetData,
+  detectNetworkAnomalies,
+  loadRouteWxmlBindings,
+  summarizeCpuProfile
+} from './core/observability.mjs';
 import { initMiniProgramProject, detectMiniProgramArtifact } from './core/init.mjs';
 
 export {
@@ -41,6 +50,13 @@ export {
   buildUxScorecard,
   computeStateDiff,
   buildAiRunSummary,
+  computeRouteCoverage,
+  buildPageFlowGraph,
+  buildTimelineWaterfall,
+  detectRedundantSetData,
+  detectNetworkAnomalies,
+  loadRouteWxmlBindings,
+  summarizeCpuProfile,
   initMiniProgramProject,
   detectMiniProgramArtifact
 };

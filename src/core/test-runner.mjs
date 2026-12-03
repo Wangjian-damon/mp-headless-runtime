@@ -27,6 +27,7 @@ import { createBrowserVisualProvider } from '../providers/browser-visual.mjs';
 import { createOfficialIdeProvider } from '../providers/official-ide.mjs';
 import { createHybridProvider } from '../providers/hybrid.mjs';
 import { computeStateDiff } from './ux-audit.mjs';
+import { startCpuProfiler, recordRouteTransitionIfChanged, finalizeCaseObservability, finalizeRunObservability } from './observability.mjs';
 import {
   TEARDOWN_NAV_REJECTION_RE,
   summarizeRunUx,
@@ -345,7 +346,8 @@ export async function runProgrammaticTests({
   requestCodec = null,
   defaultRoute = null,
   uxAudit = false,
-  bootMode = 'entry-navigate'
+  bootMode = 'entry-navigate',
+  cpuProfile = false
 }) {
   if (bootMode !== 'entry-navigate' && bootMode !== 'direct') {
     throw new Error(`invalid bootMode: ${bootMode} (expected entry-navigate | direct)`);
@@ -487,6 +489,8 @@ async function importSpecFile(absPath, stamp) {
 
   const runStart = performance.now();
   const globalDeadline = globalTimeoutMs > 0 ? Date.now() + globalTimeoutMs : Infinity;
+  const cpuProfilerHandle = cpuProfile ? await startCpuProfiler() : null;
+  let runObs = null;
 
   const materializedCases = [];
   const results = [];
@@ -667,6 +671,7 @@ async function importSpecFile(absPath, stamp) {
           caseId: tc.id,
           ac: tc.ac,
           route: effectiveRoute,
+          routeTransitions: [],
           iteration,
           attempt,
           retryCount: attempt,
@@ -724,6 +729,7 @@ async function importSpecFile(absPath, stamp) {
           },
           stepPrefix: '',
           initialRoute: effectiveRoute,
+          lastTrackedRoute: effectiveRoute,
           session: null,
           inTeardown: false,
           clearedRequestCount: 0,
@@ -855,6 +861,7 @@ async function importSpecFile(absPath, stamp) {
               caseResult.routing = ctx.session.__routingMeta;
               caseResult.providerUsed = ctx.session.__routingMeta.providerUsed;
             }
+            ctx.lastTrackedRoute = (await ctx.session.routeInfo().catch(() => null))?.route || ctx.initialRoute;
             timings.loadMs += performance.now() - loadStart;
             if (caps.runtimeIdentity) {
               try {
@@ -895,13 +902,16 @@ async function importSpecFile(absPath, stamp) {
               beforeToast = JSON.stringify(await session.toastInfo().catch(() => null));
             }
             const beforeShotPath = ctx.prevFrameShot || null;
+            const stepStartAt = Date.now();
             const t0 = performance.now();
             const targetLabel = describeLocator(stepPayload) || stepPayload.expected || stepPayload.route || op;
             const res = await executorFn(session);
             const dur = Math.round((performance.now() - t0) * 100) / 100;
             timings.interactionMs += performance.now() - t0;
+            const afterRtNow = (await session.routeInfo().catch(() => null))?.route || null;
+            ctx.lastTrackedRoute = recordRouteTransitionIfChanged(caseResult.routeTransitions, ctx.lastTrackedRoute, afterRtNow, op, stepIdx);
             if (isTap) {
-              const afterRoute = (await session.routeInfo().catch(() => null))?.route || null;
+              const afterRoute = afterRtNow;
               const afterSetData = typeof session.setDataTelemetry === 'function' ? (await session.setDataTelemetry()).length : 0;
               const afterReq = (await session.requestLog().catch(() => [])).length;
               const afterModal = (await session.modalLogs().catch(() => [])).length;
@@ -934,6 +944,7 @@ async function importSpecFile(absPath, stamp) {
             caseResult.steps.push({
               index: stepIdx,
               op,
+              startedAt: stepStartAt,
               target: ctx.stepPrefix ? `${ctx.stepPrefix} :: ${targetLabel}` : targetLabel,
               status: 'PASS',
               durationMs: dur,
@@ -977,7 +988,9 @@ async function importSpecFile(absPath, stamp) {
           }
         };
 
+        const caseStartAt = Date.now();
         const caseStart = performance.now();
+        let rawSetDataLog = [];
         const pageHandle = buildPageHandle(ctx);
         const mpController = buildMpController(ctx);
         const baseFixtures = { mp: mpController, page: pageHandle };
@@ -1097,6 +1110,7 @@ async function importSpecFile(absPath, stamp) {
                 const rawNet = await ctx.session.requestLog();
                 collectSensitiveValues(rawNet, runSecretValues);
                 caseResult.networkLogs = redactNetworkLogs(rawNet);
+                rawSetDataLog = typeof ctx.session.setDataTelemetry === 'function' ? await ctx.session.setDataTelemetry().catch(() => []) : [];
               } catch {
                 // ignore
               }
@@ -1189,6 +1203,7 @@ async function importSpecFile(absPath, stamp) {
         }
 
         caseResult.durationMs = Math.round((performance.now() - caseStart) * 100) / 100;
+        finalizeCaseObservability(caseResult, { caseStartAt, setDataLog: rawSetDataLog });
         attemptSummaries.push({
           attempt,
           status: caseResult.status,
@@ -1352,6 +1367,7 @@ async function importSpecFile(absPath, stamp) {
         // ignore
       }
     }
+    runObs = await finalizeRunObservability({ digestRoot, results, cpuProfilerHandle, dir });
   }
   events.push(...globalEvents);
 
@@ -1403,6 +1419,9 @@ async function importSpecFile(absPath, stamp) {
     riskProfile,
     device: activeProvider.deviceProfile || null,
     uxSummary: summarizeRunUx(results),
+    routeCoverage: runObs.routeCoverage,
+    flowGraph: runObs.flowGraph,
+    cpuProfileSummary: runObs.cpuProfileSummary,
     hybridSummary: typeof activeProvider.getRoutingSummary === 'function' ? activeProvider.getRoutingSummary() : null,
     runtimeIdentity: {
       source: 'LIVE_APP_MODULE',

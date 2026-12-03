@@ -114,11 +114,48 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
   if (uxErrorsCount > 0) {
     nextActions.push(`Fix ${uxErrorsCount} error-level UX issue(s) in topUxIssues[] (e.g. ${topUxIssues[0].rule} on ${topUxIssues[0].selector || topUxIssues[0].route}).`);
   }
+  const perfWarnings = topUxIssues.filter((u) =>
+    u.rule === 'redundant-setdata' || u.rule === 'duplicate-network-request' || u.rule === 'serial-request-waterfall'
+  );
+  if (perfWarnings.length > 0) {
+    nextActions.push(`Optimize ${perfWarnings.length} Mini-Program performance warning(s) (${[...new Set(perfWarnings.map((p) => p.rule))].join(', ')}).`);
+  }
+  if (manifest.routeCoverage?.totalDeclaredRoutes > 0 && manifest.routeCoverage.uncoveredCount > 0 && manifest.routeCoverage.coveragePct < 50) {
+    nextActions.push(`Route coverage is ${manifest.routeCoverage.coveragePct}% (${manifest.routeCoverage.coveredCount}/${manifest.routeCoverage.totalDeclaredRoutes}); consider adding tests for uncovered routes.`);
+  }
   if (nextActions.length === 0) {
     nextActions.push('All executed cases passed with no error-level UX regressions.');
   }
 
   const verdict = gate?.layerVerdict || (failedRows.length === 0 ? 'PASS' : 'FAIL');
+
+  const compactRouteCoverage = manifest.routeCoverage?.totalDeclaredRoutes > 0
+    ? {
+        totalDeclaredRoutes: manifest.routeCoverage.totalDeclaredRoutes,
+        coveredCount: manifest.routeCoverage.coveredCount,
+        uncoveredCount: manifest.routeCoverage.uncoveredCount,
+        coveragePct: manifest.routeCoverage.coveragePct,
+        uncoveredRoutes: (manifest.routeCoverage.uncoveredRoutes || []).slice(0, 20)
+      }
+    : null;
+
+  const compactFlowGraph = manifest.flowGraph?.nodeCount > 0
+    ? {
+        nodeCount: manifest.flowGraph.nodeCount,
+        edgeCount: manifest.flowGraph.edgeCount,
+        totalTransitions: manifest.flowGraph.totalTransitions,
+        edges: (manifest.flowGraph.edges || []).slice(0, 20)
+      }
+    : null;
+
+  const compactCpuProfile = manifest.cpuProfileSummary
+    ? {
+        profilePath: manifest.cpuProfileSummary.profilePath || null,
+        totalDurationMs: manifest.cpuProfileSummary.totalDurationMs ?? null,
+        activeCpuMs: manifest.cpuProfileSummary.activeCpuMs ?? null,
+        topFunctions: (manifest.cpuProfileSummary.topFunctions || []).slice(0, 5)
+      }
+    : null;
 
   const rawSummary = {
     schemaVersion: 1,
@@ -138,6 +175,9 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
       skipped
     },
     uxSummary: manifest.uxSummary || null,
+    routeCoverage: compactRouteCoverage,
+    flowGraph: compactFlowGraph,
+    cpuProfileSummary: compactCpuProfile,
     failures,
     topUxIssues,
     suggestedStartupMocks,

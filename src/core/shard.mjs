@@ -4,6 +4,43 @@ import { randomUUID } from 'node:crypto';
 import { sha256, stableJson, toCsv } from './evidence.mjs';
 import { evaluateGate } from './gate.mjs';
 import { getRuntimeMetadata } from './runtime-meta.mjs';
+import { buildPageFlowGraph } from './observability.mjs';
+
+function mergeRouteCoverages(shards) {
+  const firstRc = shards.find((s) => s.manifest?.routeCoverage?.totalDeclaredRoutes > 0)?.manifest?.routeCoverage;
+  if (!firstRc) return null;
+  const declared = new Set([...(firstRc.coveredRoutes || []), ...(firstRc.uncoveredRoutes || [])]);
+  const covered = new Set();
+  const extra = new Set();
+  for (const s of shards) {
+    for (const r of s.manifest?.routeCoverage?.coveredRoutes || []) covered.add(r);
+    for (const r of s.manifest?.routeCoverage?.extraVisitedRoutes || []) extra.add(r);
+  }
+  const coveredRoutes = [...declared].filter((r) => covered.has(r)).sort();
+  const uncoveredRoutes = [...declared].filter((r) => !covered.has(r)).sort();
+  const totalDeclaredRoutes = declared.size;
+  const coveragePct = totalDeclaredRoutes > 0 ? Math.round((coveredRoutes.length / totalDeclaredRoutes) * 1000) / 10 : 0;
+  return {
+    totalDeclaredRoutes,
+    coveredCount: coveredRoutes.length,
+    uncoveredCount: uncoveredRoutes.length,
+    coveragePct,
+    coveredRoutes,
+    uncoveredRoutes,
+    extraVisitedRoutes: [...extra].sort(),
+    byPackage: (firstRc.byPackage || []).map((pkg) => {
+      const pkgUncovered = (pkg.uncoveredRoutes || []).filter((r) => !covered.has(r));
+      const pkgCovered = Math.max(0, pkg.total - pkgUncovered.length);
+      return {
+        package: pkg.package,
+        total: pkg.total,
+        covered: pkgCovered,
+        coveragePct: pkg.total > 0 ? Math.round((pkgCovered / pkg.total) * 1000) / 10 : 0,
+        uncoveredRoutes: pkgUncovered
+      };
+    })
+  };
+}
 
 const SEALED_FILES = [
   'contract.json',
@@ -265,6 +302,8 @@ export async function mergeShardRuns({ shardDirs, outDir, gateOptions = {} }) {
     recordedMocks: null,
     wxApiStubsUsed: allWxStubs,
     riskProfile: first.manifest.riskProfile,
+    routeCoverage: mergeRouteCoverages(shards),
+    flowGraph: buildPageFlowGraph(mergedResults),
     runtimeIdentity: {
       source: 'LIVE_APP_MODULE',
       expectedNonce: first.manifest.runtimeIdentity?.expectedNonce ?? null,

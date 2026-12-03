@@ -23,6 +23,12 @@ import { getRuntimeMetadata } from './runtime-meta.mjs';
 import { runTasksInWorkerPool } from './worker-pool.mjs';
 import { computeStateDiff } from './ux-audit.mjs';
 import {
+  startCpuProfiler,
+  recordRouteTransitionIfChanged,
+  finalizeCaseObservability,
+  finalizeRunObservability
+} from './observability.mjs';
+import {
   TEARDOWN_NAV_REJECTION_RE,
   summarizeRunUx,
   interpolateVars,
@@ -322,6 +328,7 @@ export function createTaskExecutor({
 
     let session = null;
     let rawNetworkLogs = [];
+    let rawSetDataLog = [];
     const caseSecretValues = new Set();
     collectSensitiveValues(tc.route, caseSecretValues);
     collectSensitiveValues(tc.mocks, caseSecretValues);
@@ -332,6 +339,7 @@ export function createTaskExecutor({
       caseId: tc.id,
       ac: tc.ac,
       route: tc.route,
+      routeTransitions: [],
       iteration,
       attempt,
       retryCount: attempt,
@@ -356,6 +364,7 @@ export function createTaskExecutor({
       extractedVars: {},
       durationMs: 0
     };
+    const caseStartAt = Date.now();
     const caseStart = performance.now();
     const effectiveTimeoutMs = typeof tc.timeoutMs === 'number' && tc.timeoutMs > 0 ? tc.timeoutMs : caseTimeoutMs;
 
@@ -424,13 +433,16 @@ export function createTaskExecutor({
         }
 
         let prevNetCount = 0;
+        let lastTrackedRoute = (await session.routeInfo().catch(() => null))?.route || tc.route;
         for (const [stepIdx, rawStep] of tc.steps.entries()) {
           if (timedOut) return;
           const step = interpolateVars(rawStep, vars);
+          const stepStartAt = Date.now();
           const stepStart = performance.now();
           const stepRecord = {
             index: stepIdx,
             op: step.op,
+            startedAt: stepStartAt,
             target:
               step.name ||
               step.text ||
@@ -532,6 +544,18 @@ export function createTaskExecutor({
           if (timedOut) return;
           stepRecord.durationMs = Math.round((performance.now() - stepStart) * 100) / 100;
           caseResult.steps.push(stepRecord);
+          try {
+            const afterRt = (await session.routeInfo())?.route;
+            lastTrackedRoute = recordRouteTransitionIfChanged(
+              caseResult.routeTransitions,
+              lastTrackedRoute,
+              afterRt,
+              step.op,
+              stepIdx
+            );
+          } catch {
+            // ignore route tracking error
+          }
           await captureStepTraceFrame(session, stepIdx, stepRecord, prevNetCount);
           if (timedOut) return;
           try {
@@ -544,6 +568,7 @@ export function createTaskExecutor({
         if (timedOut) return;
         // Capture case-level network, storage, pageData, and diagnostics snapshots for HTML report & trace
         rawNetworkLogs = await session.requestLog();
+        rawSetDataLog = typeof session.setDataTelemetry === 'function' ? await session.setDataTelemetry().catch(() => []) : [];
         const rawStorageSnap = await session.storageSnapshot();
         collectSensitiveValues(rawNetworkLogs, caseSecretValues);
         collectSensitiveValues(rawStorageSnap, caseSecretValues);
@@ -690,6 +715,7 @@ export function createTaskExecutor({
             caseResult.networkLogs = redactNetworkLogs(rawNetworkLogs);
             caseResult.storageFinal = sanitizeStateForTrace(catchRawStorage);
             caseResult.diagnostics = redactSensitiveData(await session.diagnostics(), 0, { maxDepth: 10, maxStringLength: 2000 });
+            rawSetDataLog = typeof session.setDataTelemetry === 'function' ? await session.setDataTelemetry().catch(() => []) : [];
           } catch {
             // ignore secondary error
           }
@@ -718,6 +744,7 @@ export function createTaskExecutor({
       }
 
       caseResult.durationMs = Math.round((performance.now() - caseStart) * 100) / 100;
+      finalizeCaseObservability(caseResult, { caseStartAt, setDataLog: rawSetDataLog });
       return {
         caseResult,
         rawNetworkLogs,
@@ -1006,7 +1033,8 @@ export async function runContract({
   configPath = null,
   projectName = null,
   uxAudit = false,
-  bootMode = null
+  bootMode = null,
+  cpuProfile = false
 }) {
   const composedContract = resolveContractDefaults(contract, sharedDefaults);
   validateContract(composedContract);
@@ -1111,12 +1139,14 @@ export async function runContract({
     tasks.length >= Math.max(8, effectiveConcurrency * 2) ||
     artifactBefore.files >= 50;
   const useWorkerPool =
+    !cpuProfile &&
     effectiveConcurrency > 1 &&
     tasks.length >= 2 &&
     (parallelMode === 'workers' || (parallelMode === 'auto' && autoPrefersWorkers)) &&
     canRunInWorkerPool(provider, effectiveContract, runtimeOptions, requestCodec, configPath);
 
   const effectiveParallelMode = effectiveConcurrency <= 1 ? 'serial' : useWorkerPool ? 'workers' : 'async';
+  const cpuProfilerHandle = cpuProfile ? await startCpuProfiler() : null;
 
   let taskOutputs = new Array(tasks.length);
   let globalEvents = [];
@@ -1124,8 +1154,10 @@ export async function runContract({
   let totalInteractionMs = 0;
   let totalScreenshotMs = 0;
   let workerPids = [];
+  let runObservability = null;
 
-  if (useWorkerPool) {
+  try {
+    if (useWorkerPool) {
     const poolResult = await runTasksInWorkerPool({
       tasks,
       workerCount: effectiveConcurrency,
@@ -1210,6 +1242,16 @@ export async function runContract({
     totalLoadMs = t.loadMs;
     totalInteractionMs = t.interactionMs;
     totalScreenshotMs = t.screenshotMs;
+    }
+  } catch (runErr) {
+    if (cpuProfilerHandle?.session) {
+      try {
+        cpuProfilerHandle.session.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    throw runErr;
   }
 
   // Merge per-task outputs in strict deterministic contract order
@@ -1229,6 +1271,8 @@ export async function runContract({
     runtimeIdentities.push(...out.runtimeIdentities);
   }
   events.push(...globalEvents);
+
+  runObservability = await finalizeRunObservability({ digestRoot, results, cpuProfilerHandle, dir });
 
   const artifactAfter = await digestTree(digestRoot);
   const totalMs = Math.round((performance.now() - runStart) * 100) / 100;
@@ -1285,6 +1329,9 @@ export async function runContract({
     riskProfile,
     device: provider.deviceProfile || null,
     uxSummary: summarizeRunUx(results),
+    routeCoverage: runObservability?.routeCoverage || null,
+    flowGraph: runObservability?.flowGraph || null,
+    cpuProfileSummary: runObservability?.cpuProfileSummary || null,
     hybridSummary: typeof provider.getRoutingSummary === 'function' ? provider.getRoutingSummary() : null,
     runtimeIdentity: {
       source: 'LIVE_APP_MODULE',

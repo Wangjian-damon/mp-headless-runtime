@@ -4,6 +4,12 @@ import { evaluateGate } from './gate.mjs';
 import { redactForEvidence, redactNetworkLogs, redactString, sanitizeStateForTrace } from './redaction.mjs';
 import { REPORT_CSS } from './report/report-styles.mjs';
 import { renderReportClientScript } from './report/report-client-script.mjs';
+import {
+  renderRouteCoverageCard,
+  renderFlowGraphSvg,
+  renderTimelineWaterfallHtml,
+  renderCpuFlameSummaryHtml
+} from './report/report-charts.mjs';
 
 function esc(val) {
   return String(val ?? '')
@@ -577,7 +583,8 @@ export async function generateHtmlReport(runDir, options = {}) {
         : '';
 
     const maxStepMs = Math.max(1, ...(r.steps || []).map((s) => Number(s.durationMs) || 0));
-    const waterfallHtml = (r.steps || []).length
+    const timelineHtml = renderTimelineWaterfallHtml(r.timeline);
+    const waterfallHtml = timelineHtml || ((r.steps || []).length
       ? `<div class="wf-list">${(r.steps || [])
           .map((st) => {
             const pct = Math.max(2, Math.min(100, Math.round(((Number(st.durationMs) || 0) / maxStepMs) * 100)));
@@ -589,7 +596,7 @@ export async function generateHtmlReport(runDir, options = {}) {
             </div>`;
           })
           .join('')}</div>`
-      : '<div class="empty-note">无步骤耗时记录</div>';
+      : '<div class="empty-note">无步骤耗时记录</div>');
 
     const uxPanelHtml = `<div class="ux-panel">
       ${uxAuditData ? `<div class="ux-score-bar">
@@ -622,7 +629,7 @@ export async function generateHtmlReport(runDir, options = {}) {
                 )
                 .join('')
             : '<div class="empty-note">✅ 未检出触控热区、对比度、安全区、裂图或 setData 性能问题。</div>'}
-          <h4 style="margin-top:14px">步骤耗时瀑布流 (Waterfall)</h4>
+          <h4 style="margin-top:14px">步骤耗时瀑布流 &amp; 网络 / setData 联合时间轴 (Timeline Waterfall)</h4>
           ${waterfallHtml}
         </div>
       </div>
@@ -630,11 +637,12 @@ export async function generateHtmlReport(runDir, options = {}) {
 
     const safeNetworkLogs = redactNetworkLogs(r.networkLogs || []);
     const netRows = safeNetworkLogs.length
-      ? `<table class="net-table"><thead><tr><th>Method</th><th>URL</th><th>Matched</th><th>Status</th><th>Request / Response Preview（已自动脱敏）</th></tr></thead><tbody>${safeNetworkLogs.map((n) => `<tr>
+      ? `<table class="net-table"><thead><tr><th>Method</th><th>URL</th><th>Matched</th><th>Status</th><th>耗时</th><th>Request / Response Preview（已自动脱敏）</th></tr></thead><tbody>${safeNetworkLogs.map((n) => `<tr>
           <td><code>${esc(n.method)}</code></td>
           <td class="url-cell"><code>${esc(n.url)}</code></td>
           <td>${n.matched ? '✅' : '❌'}</td>
           <td>${esc(n.statusCode ?? '-')}</td>
+          <td>${typeof n.durationMs === 'number' ? `${n.durationMs}ms` : '-'}</td>
           <td>${n.data ? `<div class="io-label">Req:</div><pre class="json-mini">${esc(fmtJson(n.data).slice(0, 260))}</pre>` : ''}<div class="io-label">Res:</div><pre class="json-mini">${esc(fmtJson(n.responseData).slice(0, 360))}</pre></td>
         </tr>`).join('')}</tbody></table>`
       : '<div class="empty-note">无网络请求记录</div>';
@@ -785,7 +793,15 @@ export async function generateHtmlReport(runDir, options = {}) {
         <div class="kpi-val" style="color:${manifest.uxSummary.avgScore >= 85 ? 'var(--pass)' : manifest.uxSummary.avgScore >= 65 ? 'var(--warn)' : 'var(--fail)'}">${manifest.uxSummary.avgScore} <span style="font-size:14px">(${esc(manifest.uxSummary.grade)})</span></div>
         <div class="kpi-sub">严重 ${manifest.uxSummary.totalErrors} · 建议 ${manifest.uxSummary.totalWarnings} · setData峰值 ${(manifest.uxSummary.maxSetDataBytes / 1024).toFixed(1)}KB</div>
       </div>` : ''}
+      ${manifest.routeCoverage?.totalDeclaredRoutes > 0 ? `<div class="kpi">
+        <div class="kpi-label">页面路由覆盖率</div>
+        <div class="kpi-val" style="color:${manifest.routeCoverage.coveragePct >= 80 ? 'var(--pass)' : manifest.routeCoverage.coveragePct >= 50 ? 'var(--warn)' : 'var(--fail)'}">${manifest.routeCoverage.coveragePct}%</div>
+        <div class="kpi-sub">已覆盖 ${manifest.routeCoverage.coveredCount} / 共 ${manifest.routeCoverage.totalDeclaredRoutes} 个声明页面</div>
+      </div>` : ''}
     </div>
+
+    ${renderRouteCoverageCard(manifest.routeCoverage)}
+    ${renderFlowGraphSvg(manifest.flowGraph)}
 
     ${runDiff ? `<div class="trend-card">
       <strong>📈 基线趋势对比（对比基线 <code>${esc(runDiff.prevRunId)}</code>）</strong>
@@ -854,6 +870,7 @@ export async function generateHtmlReport(runDir, options = {}) {
   <!-- ================= VIEW 2: DEVELOPER / MACHINE AUDIT VIEW ================= -->
   <div id="view-dev" class="hidden">
     ${gate.reasons?.length ? `<div class="dev-error-banner"><strong>Gate 原始拒绝原因 (${gate.reasons.length})：</strong><br/>${gate.reasons.map(esc).join('<br/>')}</div>` : ''}
+    ${renderCpuFlameSummaryHtml(manifest.cpuProfileSummary)}
 
     <div class="toolbar">
       <button class="filter-btn active" onclick="filterCases('ALL', this)">全部 (${results.length})</button>
@@ -891,6 +908,7 @@ export async function generateHtmlReport(runDir, options = {}) {
         <span class="machine-pill">seal.json</span>
         <span class="machine-pill">junit.xml</span>
         <span class="machine-pill">pr-summary.md</span>
+        ${manifest.cpuProfileSummary?.profilePath ? `<span class="machine-pill">${esc(manifest.cpuProfileSummary.profilePath)}</span>` : ''}
       </div>
     </div>
   </div>

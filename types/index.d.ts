@@ -198,6 +198,9 @@ export interface ProjectConfig {
   sharedStorage?: Record<string, unknown>;
   sharedMocks?: MocksConfig;
   beforeSteps?: ContractStep[];
+  uxAudit?: boolean | Record<string, unknown>;
+  cpuProfile?: boolean;
+  bootMode?: 'entry-navigate' | 'direct';
 }
 
 export interface MpTestConfig extends Omit<ProjectConfig, 'name'> {
@@ -336,6 +339,26 @@ export function buildAiRunSummary(opts?: {
   gate?: GateResult | null;
   extraSecretValues?: Iterable<string> | null;
 }): Record<string, unknown>;
+export function computeRouteCoverage(miniprogramRoot: string, results?: Array<Record<string, unknown>>): Promise<Record<string, unknown>>;
+export function buildPageFlowGraph(results?: Array<Record<string, unknown>>): Record<string, unknown>;
+export function buildTimelineWaterfall(opts?: {
+  caseStartAt?: number | null;
+  caseDurationMs?: number;
+  steps?: Array<Record<string, unknown>>;
+  networkLogs?: Array<Record<string, unknown>>;
+  setDataLog?: Array<Record<string, unknown>>;
+}): Record<string, unknown>;
+export function detectRedundantSetData(opts?: {
+  setDataLog?: Array<Record<string, unknown>>;
+  routeWxmlBindings?: Record<string, unknown> | null;
+  options?: Record<string, unknown>;
+}): Array<Record<string, unknown>>;
+export function detectNetworkAnomalies(
+  requestLogs?: Array<Record<string, unknown>>,
+  options?: Record<string, unknown>
+): Array<Record<string, unknown>>;
+export function loadRouteWxmlBindings(miniprogramRoot: string, routes?: string[]): Promise<Record<string, unknown>>;
+export function summarizeCpuProfile(profile: Record<string, unknown>, profilePath?: string | null): Record<string, unknown> | null;
 export function detectMiniProgramArtifact(cwd?: string): Promise<{ artifactPath: string; miniprogramRoot: string; hint: string } | null>;
 export function initMiniProgramProject(opts?: {
   cwd?: string;

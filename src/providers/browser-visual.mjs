@@ -10,6 +10,7 @@ import {
 } from './visual/dom-checks.mjs';
 import { resolveDeviceProfile } from '../core/devices.mjs';
 import { auditBrowserDomUx, buildUxScorecard } from '../core/ux-audit.mjs';
+import { buildRouteWxmlBindingsFromVirtualFiles } from '../core/observability.mjs';
 import { registerCleanup } from '../core/lifecycle.mjs';
 import {
   loadVirtualFilesAndAssets,
@@ -676,10 +677,19 @@ export function createBrowserVisualProvider(options = {}) {
             safeAreaBottom: opts.safeAreaBottom ?? safeAreaInsets.bottom ?? 0
           });
           const setDataLog = logicSession.setDataTelemetry ? await logicSession.setDataTelemetry() : [];
+          const requestLogs = logicSession.requestLog ? await logicSession.requestLog() : [];
+          const routeInfoNow = await logicSession.routeInfo().catch(() => null);
+          const touchedRoutes = [
+            ...(routeInfoNow?.routes || []),
+            ...setDataLog.map((e) => e?.route).filter(Boolean)
+          ];
+          const routeWxmlBindings = buildRouteWxmlBindingsFromVirtualFiles(virtualFiles, touchedRoutes);
           return buildUxScorecard({
             domAudit,
             setDataLog,
             interactionMetrics: Array.isArray(opts.interactionMetrics) ? opts.interactionMetrics : [],
+            requestLogs,
+            routeWxmlBindings,
             options: opts
           });
         },

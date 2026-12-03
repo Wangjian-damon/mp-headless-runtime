@@ -2,6 +2,25 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [0.19.0] - 2026-12-03
+
+### Added (Report 3.0 Observability & Deep Mini-Program Performance Audits)
+- **Page Route Coverage (`computeRouteCoverage`, `src/core/observability.mjs`)**:
+  - Automatically compares all declared routes in `app.json` (`pages` + `subPackages` / `subpackages`) against visited routes across both `runContract` and `runProgrammaticTests` (plus multi-shard `mergeShardRuns`).
+  - Renders a visual **Route Coverage Card** (with main/subPackage breakdown pills and uncovered route gaps) in `report.html`, compact coverage metrics in `ai-summary.json`, and coverage summary lines in `pr-summary.md`.
+- **Page Interaction Flow Graph (`buildPageFlowGraph` + inline SVG `renderFlowGraphSvg`, `src/core/report/report-charts.mjs`)**:
+  - Tracks real runtime route transitions (`routeTransitions[]`) across every step/action (`tap`, `switchTab`, `back`, `navigateTo`) and renders a zero-dependency layered inline SVG directed flowchart with pass/fail node states, visit counts, average duration, and trigger labels.
+- **3-Lane Millisecond Timeline Waterfall (`buildTimelineWaterfall` + `wx.request` timing)**:
+  - Records exact `startedAt`, `endedAt`, and `durationMs` on both mocked and passthrough `wx.request` calls (`src/core/network-mocks.mjs`, `src/providers/headless-logic.mjs`) plus exact per-key `setData` byte telemetry (`src/core/shims/framework-shims.mjs`).
+  - Aligns **Steps**, **`wx.request` Network**, and **`setData` Bridge Pulses** on a unified millisecond swimlane waterfall inside every case in `report.html` and adds a request latency column to the network table.
+- **WeChat MiniTest Signature Performance Audits (`src/core/observability.mjs`, `src/core/ux-audit.mjs`)**:
+  - **`redundant-setdata`**: Cross-checks per-key `setData` writes against route WXML `{{...}}` bindings (skipping Taro/UniApp framework internal keys like `root`, `$eS`, `uP`, `r0`, `_internal` and Taro template wrappers) to flag unused fields wasting bridge bandwidth.
+  - **`duplicate-network-request`**: Flags identical `METHOD + normalizedUrl` endpoints fired `>= 3` times within a single case.
+  - **`serial-request-waterfall`**: Detects `>= 3` strictly sequential timed requests (`>= 120ms` span) that can be parallelized with `Promise.all` (while ignoring concurrent overlapping requests).
+- **Opt-In V8 CPU Flamegraph Profiler (`--cpu-profile` / `cpuProfile: true`)**:
+  - Zero-dependency `node:inspector/promises` sampling profiler (OFF by default for zero CI overhead).
+  - Writes standard Chrome DevTools / Speedscope `profiles/cpu-profile.cpuprofile` and renders an inline **Top Hot Functions Flame Bar Chart** in `report.html`, `manifest.cpuProfileSummary`, `ai-summary.json`, and `pr-summary.md`.
+
 ## [0.18.0] - 2026-12-03
 
 ### Added (Public Readiness, 30-Second Onboarding & Ecosystem Compatibility)

@@ -257,6 +257,9 @@ export function runProgrammaticTests(opts: {
   sharedDefaults?: { sharedStorage?: Record<string, unknown>; sharedMocks?: MocksConfig } | null;
   requestCodec?: RequestCodec | null;
   defaultRoute?: string | null;
+  uxAudit?: boolean | Record<string, unknown>;
+  bootMode?: 'entry-navigate' | 'direct';
+  cpuProfile?: boolean;
 }): Promise<{
   dir: string;
   runId: string;

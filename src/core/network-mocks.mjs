@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { redactSensitiveData, redactUrl } from './redaction.mjs';
 
 export { redactSensitiveData };
@@ -64,6 +65,7 @@ export function installSessionInterceptors(session, {
   allowHosts = [],
   explicitRules = [],
   passthroughLogs = [],
+  mockRequestTimings = [],
   wxApiMocks = null,
   usedWxStubs = []
 } = {}) {
@@ -97,17 +99,62 @@ export function installSessionInterceptors(session, {
     }
   }
 
-  // 2. Real async HTTP passthrough for unmatched wx.request calls
-  if (networkMode === 'passthrough') {
+  // 2. Wrap wx.request for timing telemetry (mock + passthrough) and optional real HTTP passthrough
+  if (typeof wx.request === 'function') {
     const originalRequest = wx.request.bind(wx);
+    const invokeTimedOriginal = (option = {}) => {
+      const url = String(option.url || '');
+      const method = normalizeMethod(option.method);
+      const startedAt = Date.now();
+      const t0 = performance.now();
+      const timingRec = { url, method, startedAt, endedAt: startedAt, durationMs: 0 };
+      mockRequestTimings.push(timingRec);
+      let finalized = false;
+      const finishTiming = () => {
+        if (finalized) return;
+        finalized = true;
+        timingRec.endedAt = Date.now();
+        timingRec.durationMs = Math.round((performance.now() - t0) * 10) / 10;
+      };
+      const wrappedOption = {
+        ...option,
+        success(res) {
+          finishTiming();
+          option.success?.(res);
+        },
+        fail(err) {
+          finishTiming();
+          option.fail?.(err);
+        },
+        complete(res) {
+          finishTiming();
+          option.complete?.(res);
+        }
+      };
+      const ret = originalRequest(wrappedOption);
+      // If simulator resolved synchronously without invoking callbacks (e.g. fire-and-forget), ensure non-negative end
+      if (!finalized) {
+        timingRec.endedAt = Date.now();
+        timingRec.durationMs = Math.round((performance.now() - t0) * 10) / 10;
+      }
+      return ret;
+    };
+
     wx.request = (option = {}) => {
+      if (networkMode !== 'passthrough') {
+        return invokeTimedOriginal(option);
+      }
+
       const url = String(option.url || '');
       const method = normalizeMethod(option.method);
 
       // Explicit mocks always take precedence so tests can selectively override endpoints
       if (explicitRules.some((r) => matchesExplicitRule(r, option))) {
-        return originalRequest(option);
+        return invokeTimedOriginal(option);
       }
+
+      const reqStartedAt = Date.now();
+      const reqPerfStart = performance.now();
 
       if (!isHostAllowed(url, allowHosts)) {
         const err = {
@@ -122,7 +169,10 @@ export function installSessionInterceptors(session, {
           passthrough: true,
           blocked: true,
           statusCode: null,
-          responseData: null
+          responseData: null,
+          startedAt: reqStartedAt,
+          endedAt: Date.now(),
+          durationMs: 0
         });
         queueMicrotask(() => {
           option.fail?.(err);
@@ -231,7 +281,10 @@ export function installSessionInterceptors(session, {
               statusCode: resp.status,
               responseHeader: respHeader,
               responseData: '',
-              chunks: recordedChunks
+              chunks: recordedChunks,
+              startedAt: reqStartedAt,
+              endedAt: Date.now(),
+              durationMs: Math.round((performance.now() - reqPerfStart) * 10) / 10
             });
             const resObj = { data: '', statusCode: resp.status, header: respHeader, errMsg: 'request:ok' };
             option.success?.(resObj);
@@ -259,7 +312,10 @@ export function installSessionInterceptors(session, {
             passthrough: true,
             statusCode: resp.status,
             responseHeader: respHeader,
-            responseData: parsedData
+            responseData: parsedData,
+            startedAt: reqStartedAt,
+            endedAt: Date.now(),
+            durationMs: Math.round((performance.now() - reqPerfStart) * 10) / 10
           });
           const resObj = {
             data: parsedData,
@@ -279,7 +335,10 @@ export function installSessionInterceptors(session, {
             passthrough: true,
             statusCode: null,
             responseData: null,
-            error: String(err?.message || err)
+            error: String(err?.message || err),
+            startedAt: reqStartedAt,
+            endedAt: Date.now(),
+            durationMs: Math.round((performance.now() - reqPerfStart) * 10) / 10
           });
           const failObj = { errMsg: `request:fail ${err?.message || err}` };
           option.fail?.(failObj);

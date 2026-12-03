@@ -107,6 +107,25 @@ export async function generatePrSummary(runDir, gateOptions = {}) {
     `- **验证层级**：\`${manifest.provider}\`（\`${manifest.evidenceLevel}\`） · **门禁状态**：\`${gate.layerVerdict}\``
   ];
 
+  if (manifest.routeCoverage?.totalDeclaredRoutes > 0) {
+    const rc = manifest.routeCoverage;
+    const missSample = (rc.uncoveredRoutes || []).slice(0, 4).map((r) => `\`${r}\``).join('、');
+    lines.push(
+      `- **页面路由覆盖率**：**${rc.coveredCount}/${rc.totalDeclaredRoutes} (${rc.coveragePct}%)**${missSample ? ` · 未覆盖示例：${missSample}${rc.uncoveredCount > 4 ? ` 等 ${rc.uncoveredCount} 页` : ''}` : ' · 全量覆盖'}`
+    );
+  }
+  if (manifest.flowGraph?.nodeCount > 0) {
+    lines.push(
+      `- **页面交互流转**：覆盖 **${manifest.flowGraph.nodeCount}** 个路由节点 · **${manifest.flowGraph.totalTransitions}** 次跨页跳转`
+    );
+  }
+  if (manifest.cpuProfileSummary?.topFunctions?.length > 0) {
+    const top1 = manifest.cpuProfileSummary.topFunctions[0];
+    lines.push(
+      `- **V8 CPU 热点剖析**：活跃 JS CPU **${manifest.cpuProfileSummary.activeCpuMs}ms** · Top1 \`${top1.functionName}\` (${top1.selfTimeMs}ms / ${top1.selfPct}%) · 火焰图文件 \`${manifest.cpuProfileSummary.profilePath}\``
+    );
+  }
+
   if (manifest.capabilityPreflight && !manifest.capabilityPreflight.compatible) {
     const cp = manifest.capabilityPreflight;
     lines.push(

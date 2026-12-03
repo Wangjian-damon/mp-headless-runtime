@@ -227,6 +227,7 @@ export function createHeadlessLogicProvider() {
       ];
       const mockRules = buildRequestMockRules(explicitRawMocks);
       const passthroughLogs = [];
+      const mockRequestTimings = [];
       const usedWxStubs = [];
       const mergedWxApiMocks = {
         ...(runtimeOptions.wxApiMocks || {}),
@@ -275,6 +276,7 @@ export function createHeadlessLogicProvider() {
               allowHosts: runtimeOptions.allowHosts || [],
               explicitRules: explicitRawMocks,
               passthroughLogs,
+              mockRequestTimings,
               wxApiMocks: Object.keys(mergedWxApiMocks).length ? mergedWxApiMocks : null,
               usedWxStubs
             });
@@ -650,17 +652,40 @@ export function createHeadlessLogicProvider() {
           await settleMs(ms);
         },
         async requestLog() {
-          const mockLogs = session.getRequestLogs().map((r) => ({
-            url: r.url,
-            method: r.method,
-            header: r.header ?? {},
-            matched: r.matched,
-            passthrough: false,
-            data: r.data ?? null,
-            statusCode: r.response?.statusCode ?? null,
-            responseHeader: r.response?.header ?? null,
-            responseData: r.response?.data ?? null
-          }));
+          const usedTimingIdx = new Set();
+          const mockLogs = session.getRequestLogs().map((r, idx) => {
+            let timing = null;
+            if (mockRequestTimings[idx] && mockRequestTimings[idx].url === r.url && !usedTimingIdx.has(idx)) {
+              timing = mockRequestTimings[idx];
+              usedTimingIdx.add(idx);
+            } else {
+              for (let j = 0; j < mockRequestTimings.length; j += 1) {
+                if (!usedTimingIdx.has(j) && mockRequestTimings[j].url === r.url) {
+                  timing = mockRequestTimings[j];
+                  usedTimingIdx.add(j);
+                  break;
+                }
+              }
+            }
+            return {
+              url: r.url,
+              method: r.method,
+              header: r.header ?? {},
+              matched: r.matched,
+              passthrough: false,
+              data: r.data ?? null,
+              statusCode: r.response?.statusCode ?? null,
+              responseHeader: r.response?.header ?? null,
+              responseData: r.response?.data ?? null,
+              ...(timing
+                ? {
+                    startedAt: timing.startedAt,
+                    endedAt: timing.endedAt,
+                    durationMs: timing.durationMs
+                  }
+                : {})
+            };
+          });
           return [...mockLogs, ...passthroughLogs];
         },
         async usedWxStubs() {

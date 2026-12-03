@@ -12,6 +12,8 @@
  *  - Interaction responsiveness latency (INP-like) & dead-tap advisory
  */
 
+import { detectRedundantSetData, detectNetworkAnomalies } from './observability.mjs';
+
 export function computeStateDiff(prevObj, nextObj, maxEntries = 24) {
   const prev = prevObj && typeof prevObj === 'object' ? prevObj : {};
   const next = nextObj && typeof nextObj === 'object' ? nextObj : {};
@@ -365,6 +367,8 @@ export function buildUxScorecard({
   domAudit = null,
   setDataLog = [],
   interactionMetrics = [],
+  requestLogs = [],
+  routeWxmlBindings = null,
   options = {}
 } = {}) {
   const ignoreSet = new Set(Array.isArray(options.ignoreRules) ? options.ignoreRules : []);
@@ -463,6 +467,25 @@ export function buildUxScorecard({
     }
   }
 
+  // WeChat MiniTest signature performance audits (v0.19.0)
+  let redundantSetDataCount = 0;
+  if (!ignoreSet.has('redundant-setdata') && routeWxmlBindings) {
+    const redundantIssues = detectRedundantSetData({ setDataLog, routeWxmlBindings, options });
+    redundantSetDataCount = redundantIssues.length;
+    issues.push(...redundantIssues);
+  }
+  let duplicateRequestCount = 0;
+  let serialWaterfallCount = 0;
+  if (Array.isArray(requestLogs) && requestLogs.length > 0) {
+    const netIssues = detectNetworkAnomalies(requestLogs, options);
+    for (const ni of netIssues) {
+      if (ignoreSet.has(ni.rule)) continue;
+      if (ni.rule === 'duplicate-network-request') duplicateRequestCount += 1;
+      if (ni.rule === 'serial-request-waterfall') serialWaterfallCount += 1;
+      issues.push(ni);
+    }
+  }
+
   const errorCount = issues.filter((i) => i.severity === 'error').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
   // Per-rule capped deduction (Lighthouse-style): prevents one repeated CSS pattern on a huge
@@ -515,7 +538,10 @@ export function buildUxScorecard({
       setDataOversizedCalls: oversizedCalls,
       setDataMaxBurst100ms: maxBurst,
       maxTapLatencyMs: Math.round(maxTapLatencyMs * 10) / 10,
-      deadTapCount
+      deadTapCount,
+      redundantSetDataCount,
+      duplicateRequestCount,
+      serialWaterfallCount
     },
     issues
   };

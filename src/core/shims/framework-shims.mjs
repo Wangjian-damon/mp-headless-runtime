@@ -524,17 +524,27 @@ export function installUniAppVmGlobalsShim(session) {
         (route, patch) => {
           if (session.__mpSetDataLog.length >= 2000) return;
           let bytes = 0;
+          const keys = Object.keys(patch).slice(0, 20);
+          const keyBytes = {};
           try {
             bytes = Buffer.byteLength(JSON.stringify(patch), 'utf8');
+            for (const k of keys) {
+              try {
+                keyBytes[k] = Buffer.byteLength(JSON.stringify(patch[k]), 'utf8');
+              } catch {
+                keyBytes[k] = 0;
+              }
+            }
           } catch {
             bytes = 0;
           }
           session.__mpSetDataLog.push({
             at: Date.now(),
             route: String(route || session.currentPageInstance?.route || ''),
-            keys: Object.keys(patch).slice(0, 20),
+            keys,
             keyCount: Object.keys(patch).length,
-            bytes
+            bytes,
+            keyBytes
           });
         }
       ]
