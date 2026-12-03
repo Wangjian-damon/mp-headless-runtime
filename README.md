@@ -12,7 +12,7 @@
 [![CI (三端矩阵)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.20.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.21.0-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -60,8 +60,9 @@
 ## 核心能力亮点
 
 - **三栈真实产物与主流组件库只读保真（零 `node_modules` 魔改，`artifactBefore.sha256 === artifactAfter.sha256`）**：
-  - 全面覆盖 **原生小程序**、**Taro 3/4（`dist/weapp`）**、**UniApp Vue 2/3（`dist/build/mp-weixin`）**，并完成 **`@vant/weapp@1.11.7`**、**`tdesign-miniprogram@1.18.0`**、**`weui-miniprogram@1.5.6`** 实测验证（全部 `0` `wx.*` API 缺口），同时已在 15MB / 381 路由企业级生产包完成全量实战验证。
-  - 内置 WXML 注释清理（防止 `<include>` 内打断 `wx:if`/`wx:elif`/`wx:else` 链）、`<template data="{{a, b}}"/>` ES6 简写展开、WXS 分词级 `.constructor` 与 `getRegExp(pattern[, flags])` 语义对齐、Taro 动态/重复 `id` 与 `selectComponent('#id')` 同步、自定义组件宿主点击委派（Vant `bind:click` / TDesign `catch:tap`）、`virtualHost: true`（`display: contents`）与 `<block>` 文本几何投影、`<picker>` 原生 `change`/`detail`、`[hidden]` 显隐与命中穿透投影、UniApp Vue 3 作用域插槽 / `:class` 数组表达式 / `externalClasses`（`data-v-*`），以及 30+ 常用冷启动 `wx.*` API。
+  - 全面覆盖 **原生小程序**、**Taro 3/4（`dist/weapp`）**、**UniApp Vue 2/3（`dist/build/mp-weixin`）**，已完成 **`@vant/weapp@1.11.7`**、**`tdesign-miniprogram@1.18.0`**、**`weui-miniprogram@1.5.6`** 全量实测（`0` `wx.*` 缺口），并端到端跑通三大标杆开源小程序：**`EastWorld/wechat-app-mall`**（21.9k★ / 97 路由）、**`wechat-miniprogram/miniprogram-demo`**（7.2k★ / 356 路由）、**`Tencent/tdesign-miniprogram-starter-retail`**（29 路由 / `custom-tab-bar` / 免构建 npm）以及 15MB / 381 路由企业级生产包。
+  - **免微信开发者工具虚拟 `miniprogram_npm` 映射与真实微信模块解析**：Linux CI 执行 `npm ci` 后无需打开开发者工具点击「构建 npm」，内存只读直连 `node_modules/<pkg>/<pkg.miniprogram || main>`；同时支持微信裸本地/根路径 `require('config.js')`、`require('/utils/auth')` 与 `custom-tab-bar` 样式投影 + 灵动岛/胶囊几何精准对齐。
+  - 内置 WXML 注释清理（防止 `<include>` 内打断 `wx:if`/`wx:elif`/`wx:else` 链）、`<template data="{{a, b}}"/>` ES6 简写展开、WXS 分词级 `.constructor` 与 `getRegExp(pattern[, flags])` 语义对齐、Taro 动态/重复 `id` 与 `selectComponent('#id')` 同步、自定义组件宿主点击委派（Vant `bind:click` / TDesign `catch:tap`）、`virtualHost: true`（`display: contents`）与 `<block>` 文本几何投影、`<picker>` 原生 `change`/`detail`、`[hidden]` 显隐与命中穿透投影、UniApp Vue 3 作用域插槽 / `:class` 数组表达式 / `externalClasses`（`data-v-*`），以及 45+ 常用冷启动 `wx.*` API。
 - **Playwright 风格编程式测试框架（`mp-headless-runtime/test`、原生 `.spec.ts` / `.spec.mjs` & `npx mp-headless init`）**：
   - **30 秒零配置上手（`npx mp-headless init`）**：自动识别编译产物与框架栈、自动兜底冷启动接口、立刻产出首页实拍 Report 2.0 + UX 体验体检报告，并生成可直接跑绿的 `mp-test.config.mjs` 与 `mp-tests/smoke.spec.{ts,mjs}`。
   - 支持标准 JS/TS `.spec.ts` / `.spec.mjs`：`test`、`test.describe`、`beforeEach`/`afterEach`、`test.use`、`test.step`、`test.extend(...)` 自定义 Fixture、链式 `Locator`（`locator`、`getByText`、`getByPlaceholder`、`getByRole`、`.within`、`.first`、`.nth`、`.waitFor`、`.boundingBox`、`.screenshot`）、`page.waitForSelector`，以及自动重试断言 `expect(page)` / `expect(locator)`（`toHaveText`、`toHaveNoOverflow`、`toMatchScreenshot`、`toHaveCSS`、`toBeInViewport`、`toBeDisabled`、`toBeChecked`、`toHaveValue`、`toHaveAttribute`、`toPassUxAudit`）与 `expect.soft`。

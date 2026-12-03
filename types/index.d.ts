@@ -306,7 +306,11 @@ export interface SuiteBuilder {
   run(opts: {
     artifact: string;
     outDir?: string;
-    provider?: ProviderName;
+    provider?: ProviderName | Record<string, unknown>;
+    device?: string | Record<string, unknown>;
+    viewport?: { width: number; height: number };
+    uxAudit?: boolean;
+    cpuProfile?: boolean;
     concurrency?: number;
     retries?: number;
     caseTimeoutMs?: number;

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createBrowserVirtualFiles } from '../../core/simulator-adapter.mjs';
 import { resolveMiniprogramRootReadOnly } from '../../core/artifact-resolver.mjs';
+import { createVirtualNpmResolver } from '../../core/shims/module-overlay.mjs';
 
 const IMAGE_MIME = {
   '.png': 'image/png',
@@ -24,23 +25,28 @@ async function resolveMiniprogramRoot(projectRoot) {
 export async function loadVirtualFilesAndAssets(root) {
   const mpRoot = await resolveMiniprogramRoot(root);
   const textEntries = [];
+  const existingRels = new Set();
   const assetDataUris = new Map();
 
-  async function walk(dir) {
+  async function walk(dir, baseDir = mpRoot, relPrefix = '') {
     for (const e of await fs.readdir(dir, { withFileTypes: true })) {
       if (e.name === '.DS_Store' || e.name === 'node_modules' || e.name === '.git') continue;
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) {
-        await walk(abs);
+        await walk(abs, baseDir, relPrefix);
       } else if (e.isFile()) {
-        const rel = path.relative(mpRoot, abs).split(path.sep).join('/');
+        const subRel = path.relative(baseDir, abs).split(path.sep).join('/');
+        const rel = relPrefix ? `${relPrefix}/${subRel}` : subRel;
+        if (existingRels.has(rel)) continue;
         const ext = path.extname(e.name).toLowerCase();
         if (['.wxss', '.wxml', '.json', '.js', '.wxs', '.css'].includes(ext)) {
+          existingRels.add(rel);
           textEntries.push([rel, await fs.readFile(abs, 'utf8')]);
         } else if (IMAGE_MIME[ext]) {
           const buf = await fs.readFile(abs);
           // Inline assets up to 1MB so local mini-program images render offline in Chromium
           if (buf.length <= 1024 * 1024) {
+            existingRels.add(rel);
             assetDataUris.set(rel, `data:${IMAGE_MIME[ext]};base64,${buf.toString('base64')}`);
           }
         }
@@ -48,6 +54,14 @@ export async function loadVirtualFilesAndAssets(root) {
     }
   }
   await walk(mpRoot);
+
+  // Virtual miniprogram_npm projection for native projects that ran `npm install` without WeChat DevTools "构建 npm"
+  const virtualNpm = createVirtualNpmResolver(mpRoot);
+  for (const pkg of virtualNpm.listPackages()) {
+    if (!pkg.mpDir) continue;
+    await walk(pkg.mpDir, pkg.mpDir, `miniprogram_npm/${pkg.name}`);
+  }
+
   return {
     mpRoot,
     virtualFiles: createBrowserVirtualFiles(textEntries),
@@ -754,5 +768,29 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
   }
   visit('app');
   visit(route);
+  // Implicit custom-tab-bar component mounted by WeChat when app.json sets tabBar.custom = true
+  try {
+    const appJsonRaw = virtualFiles.get('app.json');
+    if (typeof appJsonRaw === 'string') {
+      const appCfg = JSON.parse(appJsonRaw);
+      if (appCfg?.tabBar?.custom) {
+        const ctbWxssPath = 'custom-tab-bar/index.wxss';
+        const ctbWxss = virtualFiles.get(ctbWxssPath);
+        if (typeof ctbWxss === 'string' && !visited.has('wxss:custom-tab-bar')) {
+          visited.add('wxss:custom-tab-bar');
+          const expanded = expandWxssImports(virtualFiles, ctbWxss, ctbWxssPath);
+          const baseCss = inlineCssUrls(
+            rewriteWechatCssTags(rewriteHostSelectors(convertRpx(expanded), 'custom-tab-bar')),
+            'custom-tab-bar',
+            assetDataUris
+          );
+          chunks.push(`/* custom-tab-bar: ${ctbWxssPath} */\n${baseCss}`);
+        }
+        visit('custom-tab-bar/index');
+      }
+    }
+  } catch {
+    // ignore invalid app.json
+  }
   return chunks.join('\n');
 }

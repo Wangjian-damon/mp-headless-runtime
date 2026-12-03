@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { loadProject } from '../simulator-adapter.mjs';
 import { transformWxsSemantics } from './wxs-shim.mjs';
+import { createVirtualNpmResolver, rewriteWechatLocalJsSpecifiers } from './module-overlay.mjs';
 
 /**
  * Normalizes a single WXML opening tag's attribute list to match real WeChat `wcc` semantics:
@@ -762,6 +764,29 @@ export function wrapArtifactSourceForWxmlFidelity(
   const textCache = new Map();
   const binaryCache = new Map();
   const normRoot = miniprogramRootPath ? path.resolve(miniprogramRootPath) : null;
+  const virtualNpm = createVirtualNpmResolver(normRoot);
+
+  function hasFileEffective(filePath) {
+    if (cacheAllReads && hasCache.has(filePath)) return hasCache.get(filePath);
+    let exists = baseSource.has(filePath);
+    if (!exists) {
+      exists = Boolean(virtualNpm.resolve(filePath));
+    }
+    if (cacheAllReads) hasCache.set(filePath, exists);
+    return exists;
+  }
+
+  function readRawTextEffective(filePath) {
+    const raw = baseSource.readText(filePath);
+    if (raw !== undefined) return raw;
+    const mapped = virtualNpm.resolve(filePath);
+    if (!mapped) return undefined;
+    try {
+      return fs.readFileSync(mapped, 'utf8');
+    } catch {
+      return undefined;
+    }
+  }
 
   function maybeMergeGlobalUsingComponents(filePath, raw) {
     if (!globalUsingComponents || typeof filePath !== 'string' || !filePath.toLowerCase().endsWith('.json')) {
@@ -794,7 +819,7 @@ export function wrapArtifactSourceForWxmlFidelity(
     // Optional page/component .json missing on disk: inherit global usingComponents only if sibling .wxml/.js exists
     if (raw === undefined) {
       const stem = filePath.slice(0, -5);
-      if (baseSource.has(`${stem}.wxml`) || baseSource.has(`${stem}.js`)) {
+      if (hasFileEffective(`${stem}.wxml`) || hasFileEffective(`${stem}.js`)) {
         return JSON.stringify({ usingComponents: globalUsingComponents });
       }
     }
@@ -803,50 +828,55 @@ export function wrapArtifactSourceForWxmlFidelity(
 
   return {
     has(filePath) {
-      if (cacheAllReads) {
-        if (hasCache.has(filePath)) return hasCache.get(filePath);
-        const exists = baseSource.has(filePath);
-        hasCache.set(filePath, exists);
-        return exists;
-      }
-      return baseSource.has(filePath);
+      return hasFileEffective(filePath);
     },
     readText(filePath) {
       const lower = typeof filePath === 'string' ? filePath.toLowerCase() : '';
       const isWxml = lower.endsWith('.wxml');
       const isWxs = lower.endsWith('.wxs');
+      const isJs = lower.endsWith('.js');
       const isJson = Boolean(globalUsingComponents && lower.endsWith('.json'));
-      if (isWxml || isWxs || isJson || cacheAllReads) {
+      if (isWxml || isWxs || isJs || isJson || cacheAllReads) {
         if (textCache.has(filePath)) return textCache.get(filePath);
-        const raw = baseSource.readText(filePath);
+        const raw = readRawTextEffective(filePath);
         let out = raw;
         if (isWxml && typeof raw === 'string') {
           const siblingJs =
             raw.includes('slot="{{') || raw.includes("slot='{{")
-              ? baseSource.readText(`${filePath.slice(0, -5)}.js`)
+              ? readRawTextEffective(`${filePath.slice(0, -5)}.js`)
               : null;
           out = normalizeWxmlFidelity(raw, { siblingJs });
         } else if (isWxs && typeof raw === 'string') {
           out = transformWxsSemantics(raw);
+        } else if (isJs && typeof raw === 'string') {
+          out = rewriteWechatLocalJsSpecifiers(raw, filePath, normRoot, hasFileEffective);
         } else if (isJson) {
           out = maybeMergeGlobalUsingComponents(filePath, raw);
         }
         textCache.set(filePath, out);
         return out;
       }
-      return baseSource.readText(filePath);
+      return readRawTextEffective(filePath);
     },
     readBinary(filePath) {
-      if (cacheAllReads) {
-        if (binaryCache.has(filePath)) {
-          const cached = binaryCache.get(filePath);
-          return cached instanceof ArrayBuffer ? cached.slice(0) : cached;
-        }
-        const raw = baseSource.readBinary?.(filePath);
-        binaryCache.set(filePath, raw);
-        return raw instanceof ArrayBuffer ? raw.slice(0) : raw;
+      if (cacheAllReads && binaryCache.has(filePath)) {
+        const cached = binaryCache.get(filePath);
+        return cached instanceof ArrayBuffer ? cached.slice(0) : cached;
       }
-      return baseSource.readBinary?.(filePath);
+      let raw = baseSource.readBinary?.(filePath);
+      if (raw === undefined) {
+        const mapped = virtualNpm.resolve(filePath);
+        if (mapped) {
+          try {
+            const buf = fs.readFileSync(mapped);
+            raw = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          } catch {
+            raw = undefined;
+          }
+        }
+      }
+      if (cacheAllReads) binaryCache.set(filePath, raw);
+      return raw instanceof ArrayBuffer ? raw.slice(0) : raw;
     }
   };
 }

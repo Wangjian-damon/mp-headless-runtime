@@ -331,15 +331,23 @@ export function createSuite(name) {
       return validateContract(resolveContractDefaults(contract));
     },
     async run({ artifact, outDir = 'runs', provider = 'headless-logic', gateOptions = {}, ...opts }) {
+      const visualProviderOpts = {
+        ...(opts.device !== undefined ? { device: opts.device } : {}),
+        ...(opts.viewport !== undefined ? { viewport: opts.viewport } : {}),
+        ...(opts.deviceScaleFactor !== undefined ? { deviceScaleFactor: opts.deviceScaleFactor } : {}),
+        ...(opts.colorScheme !== undefined ? { colorScheme: opts.colorScheme } : {}),
+        ...(opts.fontScale !== undefined ? { fontScale: opts.fontScale } : {}),
+        ...(opts.playwrightTrace !== undefined ? { playwrightTrace: opts.playwrightTrace } : {})
+      };
       const prov =
         typeof provider === 'object' && provider !== null
           ? provider
           : provider === 'browser-visual'
-          ? createBrowserVisualProvider()
+          ? createBrowserVisualProvider(visualProviderOpts)
           : provider === 'official-ide'
           ? createOfficialIdeProvider()
           : provider === 'hybrid'
-          ? createHybridProvider()
+          ? createHybridProvider(visualProviderOpts)
           : createHeadlessLogicProvider();
       const res = await runContract({ artifact, contract: this.toContract(), outDir, provider: prov, ...opts });
       const gate = await evaluateGate(res.dir, gateOptions);

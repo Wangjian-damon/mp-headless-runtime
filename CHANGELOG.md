@@ -2,6 +2,23 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [0.21.0] - 2026-12-03
+
+### Added & Fixed (Real-World Open-Source Mini Program Field Testing)
+Verified end-to-end (`inspect`, `init`, multi-page `browser-visual` + `--ux-audit`, and Report 3.0 HTML with `artifactBefore.sha256 === artifactAfter.sha256`) against 3 landmark open-source WeChat Mini Programs: **`EastWorld/wechat-app-mall`** (21.9k★, 97 routes, `@vant/weapp` + `apifm-wxapi`), **`wechat-miniprogram/miniprogram-demo`** (7.2k★, 356 routes, 11 subpackages), and **`Tencent/tdesign-miniprogram-starter-retail`** (29 routes, 5 subpackages, `custom-tab-bar`, `tdesign-miniprogram`).
+
+- **Zero-DevTools Virtual `miniprogram_npm` Overlay (`src/core/shims/module-overlay.mjs`, `src/core/shims/wxml-overlay.mjs`, `src/providers/visual/wxss-projector.mjs`)**:
+  - Added read-only in-memory `createVirtualNpmResolver()` that resolves missing `miniprogram_npm/<pkg>/...` (and `<subpkg>/miniprogram_npm/<pkg>/...`) modules, custom components, WXML, WXSS, WXS, and assets directly from `node_modules/<pkg>/<pkg.miniprogram || pkg.main || .>` for both scoped (`@scope/pkg`) and unscoped packages.
+  - Native WeChat Mini Programs using npm UI libraries (e.g. `tdesign-miniprogram`, `@vant/weapp`, `dayjs`) can now run directly on Linux CI after `npm ci` without ever opening WeChat DevTools to click "构建 npm", while strictly preserving read-only artifact integrity (`miniprogram_npm/` is never written to disk).
+- **WeChat Bare Local & Root-Relative JS Specifier Normalization (`src/core/shims/module-overlay.mjs`, `src/core/shims/wxml-overlay.mjs`)**:
+  - Added `rewriteWechatLocalJsSpecifiers()` to rewrite verified WeChat bare local (`require('config.js')`, `require('utils/auth')`) and root-relative (`require('/utils/auth')`, `import cfg from '/config.js'`, `require.async('/...')`) specifiers to canonical relative `./` or `../` paths in memory — preserving singleton `moduleCache` identity across callers while never shadowing installed `miniprogram_npm` packages.
+- **`custom-tab-bar` Visual Projection & Chrome Fidelity (`src/providers/visual/wxss-projector.mjs`, `src/providers/browser-visual.mjs`)**:
+  - When `app.json` declares `tabBar.custom === true`, `browser-visual` now suppresses the synthetic `.mp-simulated-tabbar` overlay (preventing double tab bars) and `collectComponentStyles()` automatically projects `custom-tab-bar/index.wxss` together with its transitive `usingComponents` styles.
+- **Notch/Tablet Capsule Geometry & Built-In `wx.*` Runtime APIs (`src/core/shims/runtime-wx-shims.mjs`, `src/sdk.mjs`)**:
+  - Populated missing `session.systemInfo.statusBarHeight` (derived from `safeArea.top` / `safeAreaInsets.top` / `20`), `fontSizeSetting: 16`, and `theme: 'light'`, and aligned `wx.getMenuButtonBoundingClientRect()` dynamically with `statusBarHeight` & `windowWidth` (e.g., `iphone-15-pro`: `statusBarHeight: 59`, `menuButton.top: 63`, `navHeight: 99` instead of `NaN` or negative offset).
+  - Added built-in callback + Promise shims for `wx.getExtConfigSync`, `wx.getExtConfig`, `wx.getAccountInfoSync`, `wx.getNetworkType`, `wx.onNetworkStatusChange`/`offNetworkStatusChange`, `wx.getUserInfo`, `wx.createInnerAudioContext`, TabBar APIs (`setTabBarStyle`, `setTabBarItem`, `showTabBar`, `hideTabBar`, `setTabBarBadge`, `removeTabBarBadge`, `showTabBarRedDot`, `hideTabBarRedDot`), and Share Menu APIs (`showShareMenu`, `hideShareMenu`, `updateShareMenu`).
+  - Forwarded `device`, `viewport`, `deviceScaleFactor`, `colorScheme`, `fontScale`, and `playwrightTrace` options from `createSuite().run()` when using string `'browser-visual'` or `'hybrid'` providers.
+
 ## [0.20.0] - 2026-12-03
 
 ### Added (Report 3.0 CI Quality Gate Thresholds & AI Coverage Self-Healing)

@@ -136,7 +136,7 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     session.__eventDetailPatched = true;
   }
 
-  // P1-3: Realistic systemInfo baseline (overrides @mpcore/simulator's '0.0.0' default)
+  // P1-3: Realistic systemInfo baseline (overrides @mpcore/simulator's '0.0.0' default & fills missing statusBarHeight)
   if (session.systemInfo && typeof session.systemInfo === 'object') {
     if (!session.systemInfo.SDKVersion || session.systemInfo.SDKVersion === '0.0.0') {
       session.systemInfo.SDKVersion = DEFAULT_SYSTEM_INFO_BASELINE.SDKVersion;
@@ -149,6 +149,16 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     }
     if (systemInfo && typeof systemInfo === 'object') {
       Object.assign(session.systemInfo, systemInfo);
+    }
+    if (typeof session.systemInfo.statusBarHeight !== 'number' || !Number.isFinite(session.systemInfo.statusBarHeight)) {
+      session.systemInfo.statusBarHeight =
+        session.systemInfo.safeArea?.top ?? session.systemInfo.safeAreaInsets?.top ?? 20;
+    }
+    if (typeof session.systemInfo.fontSizeSetting !== 'number') {
+      session.systemInfo.fontSizeSetting = 16;
+    }
+    if (!session.systemInfo.theme) {
+      session.systemInfo.theme = 'light';
     }
   }
 
@@ -163,6 +173,34 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       return val === undefined ? '' : val;
     };
     wx.__getStorageSyncPatched = true;
+  }
+
+  // v0.21.0: Align wx.getMenuButtonBoundingClientRect() with session.systemInfo (statusBarHeight & windowWidth)
+  // so custom-navbar height formulas stay physically accurate across notch/Dynamic Island phones and tablets.
+  if (!wx.__menuButtonRectPatched) {
+    const origGetMenuButton =
+      typeof wx.getMenuButtonBoundingClientRect === 'function'
+        ? wx.getMenuButtonBoundingClientRect.bind(wx)
+        : null;
+    wx.getMenuButtonBoundingClientRect = () => {
+      const base = origGetMenuButton ? origGetMenuButton() : {};
+      const sys = session.systemInfo || {};
+      const statusBarHeight = Number.isFinite(sys.statusBarHeight)
+        ? sys.statusBarHeight
+        : Number(sys.safeArea?.top ?? sys.safeAreaInsets?.top ?? 20);
+      const windowWidth = Number.isFinite(sys.windowWidth) && sys.windowWidth > 0 ? sys.windowWidth : 375;
+      const width = Number.isFinite(base?.width) && base.width > 0 ? base.width : 87;
+      const height = Number.isFinite(base?.height) && base.height > 0 ? base.height : 32;
+      const top =
+        Number.isFinite(base?.top) && base.top >= statusBarHeight + 4
+          ? base.top
+          : statusBarHeight + 4;
+      const right = Math.max(width, windowWidth - 12);
+      const left = Math.max(0, right - width);
+      const bottom = top + height;
+      return { width, height, top, right, bottom, left };
+    };
+    wx.__menuButtonRectPatched = true;
   }
 
   // P1-2: wx.getUpdateManager built-in shim
@@ -261,11 +299,88 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     'hideKeyboard',
     'makePhoneCall',
     'preloadAssets',
-    'previewMedia'
+    'previewMedia',
+    'setTabBarStyle',
+    'setTabBarItem',
+    'showTabBar',
+    'hideTabBar',
+    'setTabBarBadge',
+    'removeTabBarBadge',
+    'showTabBarRedDot',
+    'hideTabBarRedDot',
+    'showShareMenu',
+    'hideShareMenu',
+    'updateShareMenu'
   ]) {
     if (typeof wx[okApi] !== 'function') {
       wx[okApi] = (option) => invokeAsyncWxDefault(okApi, null, option);
     }
+  }
+  if (typeof wx.getExtConfigSync !== 'function') {
+    wx.getExtConfigSync = () => ({});
+  }
+  if (typeof wx.getExtConfig !== 'function') {
+    wx.getExtConfig = (option) => invokeAsyncWxDefault('getExtConfig', () => ({ extConfig: {} }), option);
+  }
+  if (typeof wx.getAccountInfoSync !== 'function') {
+    const appId = session.project?.projectConfig?.appid || 'touristappid';
+    wx.getAccountInfoSync = () => ({
+      miniProgram: { appId, envVersion: 'develop', version: '' },
+      plugin: {}
+    });
+  }
+  if (typeof wx.getNetworkType !== 'function') {
+    wx.getNetworkType = (option) =>
+      invokeAsyncWxDefault('getNetworkType', () => ({ networkType: 'wifi', signalStrength: -40 }), option);
+  }
+  if (typeof wx.getUserInfo !== 'function') {
+    wx.getUserInfo = (option) =>
+      invokeAsyncWxDefault(
+        'getUserInfo',
+        () => ({
+          userInfo: {
+            nickName: '微信用户',
+            avatarUrl: '',
+            gender: 0,
+            country: '',
+            province: '',
+            city: '',
+            language: 'zh_CN'
+          },
+          rawData: '{}',
+          signature: '',
+          encryptedData: '',
+          iv: ''
+        }),
+        option
+      );
+  }
+  if (typeof wx.createInnerAudioContext !== 'function') {
+    wx.createInnerAudioContext = () => {
+      const ctx = {
+        src: '',
+        startTime: 0,
+        autoplay: false,
+        loop: false,
+        obeyMuteSwitch: true,
+        volume: 1,
+        playbackRate: 1,
+        duration: 0,
+        currentTime: 0,
+        paused: true,
+        buffered: 0,
+        play() { ctx.paused = false; },
+        pause() { ctx.paused = true; },
+        stop() { ctx.paused = true; ctx.currentTime = 0; },
+        seek(pos) { if (typeof pos === 'number') ctx.currentTime = pos; },
+        destroy() { ctx.paused = true; }
+      };
+      for (const ev of ['Canplay', 'Play', 'Pause', 'Stop', 'Ended', 'TimeUpdate', 'Error', 'Waiting', 'Seeking', 'Seeked']) {
+        ctx[`on${ev}`] = () => {};
+        ctx[`off${ev}`] = () => {};
+      }
+      return ctx;
+    };
   }
   if (typeof wx.getUserProfile !== 'function') {
     wx.getUserProfile = (option) =>
@@ -354,6 +469,8 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
   for (const noopApi of [
     'onMemoryWarning',
     'offMemoryWarning',
+    'onNetworkStatusChange',
+    'offNetworkStatusChange',
     'onKeyboardHeightChange',
     'offKeyboardHeightChange',
     'onThemeChange',

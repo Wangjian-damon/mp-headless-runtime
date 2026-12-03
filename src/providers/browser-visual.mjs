@@ -326,7 +326,7 @@ export function createBrowserVisualProvider(options = {}) {
         const extraCss = testCase.injectVisualCss || '';
         const extraHtml = testCase.injectVisualHtml || '';
         let tabBarHtml = '';
-        if (appTabBar && Array.isArray(appTabBar.list) && appTabBar.list.length > 0) {
+        if (appTabBar && !appTabBar.custom && Array.isArray(appTabBar.list) && appTabBar.list.length > 0) {
           const normRoute = route.replace(/^\//, '');
           const isTabPage = appTabBar.list.some((item) => String(item.pagePath || '').replace(/^\//, '') === normRoute);
           const tabSnap = await logicSession.tabBarSnapshot();
