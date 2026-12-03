@@ -131,6 +131,15 @@ const SENSITIVE_ADJACENT_PAIRS = new Set([
 
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const ESCAPED_KV_STR_RE = /\\"([A-Za-z_][A-Za-z0-9_-]{1,40})\\"\s*:\s*\\"([^"\\\r\n]{1,512})\\"/g;
+const ESCAPED_KV_NUM_RE = /\\"([A-Za-z_][A-Za-z0-9_-]{1,40})\\"\s*:\s*(-?\d{3,32})\b/g;
+const COLON_KV_STR_RE = /(^|[^A-Za-z0-9_$-])(["']?)([A-Za-z_][A-Za-z0-9_-]{1,40})\2(\s*:\s*)(["'])([^"'\\\r\n]{1,512})\5/g;
+const COLON_KV_NUM_RE = /(^|[^A-Za-z0-9_$-])(["']?)([A-Za-z_][A-Za-z0-9_-]{1,40})\2(\s*:\s*)(-?\d{3,32})\b/g;
+const ATTR_KV_RE = /(^|[\s<;,])([A-Za-z_][A-Za-z0-9_.-]{1,40})=(["'])([^"'<>\r\n]{1,512})\3/g;
+const QUERY_KV_RE = /(^|[?&\s;,])([A-Za-z0-9_.-]{1,40})=([^&\s#"',;<>]+)/g;
+
+const SENSITIVE_KEY_CACHE = new Map();
+const MAX_SENSITIVE_KEY_CACHE = 4096;
 
 function splitKeySegments(key) {
   return String(key || '')
@@ -150,20 +159,39 @@ function splitKeySegments(key) {
  */
 export function isSensitiveKey(key) {
   if (typeof key !== 'string' || !key) return false;
+  const cached = SENSITIVE_KEY_CACHE.get(key);
+  if (cached !== undefined) return cached;
+
+  let sensitive = false;
   const segs = splitKeySegments(key);
-  if (segs.length === 0) return false;
   for (let i = 0; i < segs.length; i += 1) {
-    if (SENSITIVE_SINGLE_SEGMENTS.has(segs[i])) return true;
+    if (SENSITIVE_SINGLE_SEGMENTS.has(segs[i])) {
+      sensitive = true;
+      break;
+    }
     if (i + 1 < segs.length && SENSITIVE_ADJACENT_PAIRS.has(`${segs[i]}_${segs[i + 1]}`)) {
-      return true;
+      sensitive = true;
+      break;
     }
   }
-  return false;
+  if (key.length <= 128) {
+    if (SENSITIVE_KEY_CACHE.size >= MAX_SENSITIVE_KEY_CACHE) {
+      SENSITIVE_KEY_CACHE.clear();
+    }
+    SENSITIVE_KEY_CACHE.set(key, sensitive);
+  }
+  return sensitive;
 }
 
 export function redactUrl(urlStr) {
   if (typeof urlStr !== 'string' || !urlStr) return urlStr;
-  let redacted = urlStr.replace(BEARER_RE, '$1 [REDACTED]').replace(JWT_RE, '[REDACTED_JWT]');
+  let redacted = urlStr;
+  if (redacted.length >= 7 && (redacted.includes(' ') || redacted.includes('\t')) && (redacted.includes('b') || redacted.includes('B'))) {
+    redacted = redacted.replace(BEARER_RE, '$1 [REDACTED]');
+  }
+  if (redacted.length >= 29 && redacted.includes('eyJ')) {
+    redacted = redacted.replace(JWT_RE, '[REDACTED_JWT]');
+  }
   const qIdx = redacted.indexOf('?');
   if (qIdx === -1) return redacted;
   const base = redacted.slice(0, qIdx);
@@ -196,47 +224,64 @@ export function redactUrl(urlStr) {
  * WXML/HTML attributes, and inline query strings) in strictly O(n) time.
  */
 function redactInlineSensitivePatterns(str) {
-  let val = str.replace(BEARER_RE, '$1 [REDACTED]').replace(JWT_RE, '[REDACTED_JWT]');
+  if (str.length < 5) return str;
+  const hasColon = str.includes(':');
+  const hasEq = str.includes('=');
+  const hasJwt = str.length >= 29 && str.includes('eyJ');
+  const hasBearerCandidate =
+    str.length >= 7 &&
+    (str.includes(' ') || str.includes('\t') || str.includes('\n')) &&
+    (str.includes('b') || str.includes('B'));
+
+  if (!hasColon && !hasEq && !hasJwt && !hasBearerCandidate) {
+    return str;
+  }
+
+  let val = str;
+  if (hasBearerCandidate) {
+    val = val.replace(BEARER_RE, '$1 [REDACTED]');
+  }
+  if (hasJwt) {
+    val = val.replace(JWT_RE, '[REDACTED_JWT]');
+  }
 
   // 1. Escaped JSON string values: \"open_id\":\"secret\" or \"operNo\":1000000001
-  if (val.includes('\\"')) {
+  if (hasColon && val.includes('\\"')) {
     val = val.replace(
-      /\\"([A-Za-z_][A-Za-z0-9_-]{1,40})\\"\s*:\s*\\"([^"\\\r\n]{1,512})\\"/g,
+      ESCAPED_KV_STR_RE,
       (m, k, v) => (isSensitiveKey(k) && v !== '[REDACTED]' ? `\\"${k}\\":\\"[REDACTED]\\"` : m)
     );
     val = val.replace(
-      /\\"([A-Za-z_][A-Za-z0-9_-]{1,40})\\"\s*:\s*(-?\d{3,32})\b/g,
+      ESCAPED_KV_NUM_RE,
       (m, k) => (isSensitiveKey(k) ? `\\"${k}\\":\\"[REDACTED]\\"` : m)
     );
   }
 
   // 2. Standard JSON / JS-object / util.inspect key: "value" or key: 'value' or key: 1000000001
-  if (val.includes(':')) {
-    val = val.replace(
-      /(^|[^A-Za-z0-9_$-])(["']?)([A-Za-z_][A-Za-z0-9_-]{1,40})\2(\s*:\s*)(["'])([^"'\\\r\n]{1,512})\5/g,
-      (m, prefix, q1, k, sep, q2, v) => {
+  if (hasColon) {
+    if (val.includes('"') || val.includes("'")) {
+      val = val.replace(COLON_KV_STR_RE, (m, prefix, q1, k, sep, q2, v) => {
         if (!isSensitiveKey(k) || v === '[REDACTED]') return m;
         return `${prefix}${q1}${k}${q1}${sep}${q2}[REDACTED]${q2}`;
-      }
-    );
-    val = val.replace(
-      /(^|[^A-Za-z0-9_$-])(["']?)([A-Za-z_][A-Za-z0-9_-]{1,40})\2(\s*:\s*)(-?\d{3,32})\b/g,
-      (m, prefix, q1, k, sep) => {
-        if (!isSensitiveKey(k)) return m;
-        const redactedVal = q1 === '"' ? '"[REDACTED]"' : "'[REDACTED]'";
-        return `${prefix}${q1}${k}${q1}${sep}${redactedVal}`;
-      }
-    );
+      });
+    }
+    val = val.replace(COLON_KV_NUM_RE, (m, prefix, q1, k, sep) => {
+      if (!isSensitiveKey(k)) return m;
+      const redactedVal = q1 === '"' ? '"[REDACTED]"' : "'[REDACTED]'";
+      return `${prefix}${q1}${k}${q1}${sep}${redactedVal}`;
+    });
   }
 
   // 3. Quoted attributes (open_id="secret") and query-string / form-urlencoded key=val
-  if (val.includes('=')) {
+  if (hasEq) {
+    if (val.includes('"') || val.includes("'")) {
+      val = val.replace(
+        ATTR_KV_RE,
+        (m, sep, k, q, v) => (isSensitiveKey(k) && v !== '[REDACTED]' ? `${sep}${k}=${q}[REDACTED]${q}` : m)
+      );
+    }
     val = val.replace(
-      /(^|[\s<;,])([A-Za-z_][A-Za-z0-9_.-]{1,40})=(["'])([^"'<>\r\n]{1,512})\3/g,
-      (m, sep, k, q, v) => (isSensitiveKey(k) && v !== '[REDACTED]' ? `${sep}${k}=${q}[REDACTED]${q}` : m)
-    );
-    val = val.replace(
-      /(^|[?&\s;,])([A-Za-z0-9_.-]{1,40})=([^&\s#"',;<>]+)/g,
+      QUERY_KV_RE,
       (m, sep, k, v) => (isSensitiveKey(k) && v !== '[REDACTED]' ? `${sep}${k}=[REDACTED]` : m)
     );
   }

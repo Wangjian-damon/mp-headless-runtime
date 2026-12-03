@@ -125,6 +125,23 @@ export async function generatePrSummary(runDir, gateOptions = {}) {
       `- **V8 CPU 热点剖析**：活跃 JS CPU **${manifest.cpuProfileSummary.activeCpuMs}ms** · Top1 \`${top1.functionName}\` (${top1.selfTimeMs}ms / ${top1.selfPct}%) · 火焰图文件 \`${manifest.cpuProfileSummary.profilePath}\``
     );
   }
+  if (gate.summary?.qualityThresholds && Object.keys(gate.summary.qualityThresholds).length > 0) {
+    const qt = gate.summary.qualityThresholds;
+    const parts = [];
+    if (qt.minRouteCoverage) {
+      parts.push(`路由覆盖率 ${qt.minRouteCoverage.actual ?? 'N/A'}% (阈值 >=${qt.minRouteCoverage.required}%) ${qt.minRouteCoverage.pass ? '✅' : '❌'}`);
+    }
+    if (qt.minUxScore) {
+      parts.push(`UX 评分 ${qt.minUxScore.actual ?? 'N/A'} (阈值 >=${qt.minUxScore.required}) ${qt.minUxScore.pass ? '✅' : '❌'}`);
+    }
+    if (qt.maxUxErrors) {
+      parts.push(`UX 严重问题 ${qt.maxUxErrors.actual ?? 'N/A'} (上限 <=${qt.maxUxErrors.allowed}) ${qt.maxUxErrors.pass ? '✅' : '❌'}`);
+    }
+    if (qt.failOnPerfWarnings) {
+      parts.push(`性能告警 ${qt.failOnPerfWarnings.count} 项 ${qt.failOnPerfWarnings.pass ? '✅' : '❌'}`);
+    }
+    lines.push(`- **质量门禁阈值**：${parts.join(' · ')}`);
+  }
 
   if (manifest.capabilityPreflight && !manifest.capabilityPreflight.compatible) {
     const cp = manifest.capabilityPreflight;

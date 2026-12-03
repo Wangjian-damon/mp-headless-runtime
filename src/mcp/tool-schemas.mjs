@@ -161,7 +161,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'mp_ux_audit',
     description:
-      'Run a live Mini Program UX Audit on the active page in a browser-visual session (horizontal overflow, tap target size, WCAG color contrast, tiny font, safe-area overlap, broken/distorted images, setData payload & burst profiling). Returns a compact Lighthouse-style scorecard, actionable CSS/WXML fix suggestions, and optional inline PNG screenshot.',
+      'Run a live Mini Program UX & MiniTest-grade Performance Audit on the active page in a browser-visual session (horizontal overflow, tap target size, WCAG color contrast, tiny font, safe-area overlap, broken/distorted images, setData payload/burst/redundant-setdata, duplicate-network-request, and serial-request-waterfall). Returns a compact Lighthouse-style scorecard, perfAudit breakdown, actionable CSS/WXML fix suggestions, and optional inline PNG screenshot.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -222,6 +222,12 @@ export const MCP_TOOL_DEFINITIONS = [
         strictMocks: { type: 'boolean' },
         failOnFlaky: { type: 'boolean' },
         enforceRiskRouting: { type: 'boolean' },
+        uxAudit: { type: 'boolean', description: 'Run automated UX & MiniTest performance audit per case (requires provider="browser-visual").' },
+        cpuProfile: { type: 'boolean', description: 'Capture opt-in V8 CPU profile (profiles/cpu-profile.cpuprofile) and top hot functions.' },
+        minRouteCoverage: { type: 'number', description: 'Fail gate if app.json route coverage percentage is below this threshold (0-100).' },
+        minUxScore: { type: 'number', description: 'Fail gate if average UX audit score is below this threshold (0-100; requires uxAudit=true).' },
+        maxUxErrors: { type: 'integer', description: 'Fail gate if total error-level UX issues exceed this limit (requires uxAudit=true).' },
+        failOnPerfWarnings: { type: 'boolean', description: 'Fail gate if any Mini-Program performance warning (redundant-setdata, duplicate-network-request, serial-request-waterfall, oversized/high-frequency setData) is detected.' },
         caseTimeoutMs: { type: 'integer' }
       }
     }

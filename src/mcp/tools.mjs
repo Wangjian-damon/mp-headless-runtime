@@ -544,14 +544,27 @@ export function createMcpToolset(options = {}) {
 
     const safeAudit = redactSensitiveData(audit, 0, { maxDepth: 8, maxStringLength: 500 });
     const topIssues = (safeAudit.issues || []).slice(0, 20);
+    const perfIssues = topIssues.filter((i) => i.category === 'performance');
+    const perfAudit = {
+      redundantSetDataCount: safeAudit.telemetry?.redundantSetDataCount ?? 0,
+      duplicateRequestCount: safeAudit.telemetry?.duplicateRequestCount ?? 0,
+      serialWaterfallCount: safeAudit.telemetry?.serialWaterfallCount ?? 0,
+      setDataOversizedCalls: safeAudit.telemetry?.setDataOversizedCalls ?? 0,
+      setDataMaxBurst100ms: safeAudit.telemetry?.setDataMaxBurst100ms ?? 0,
+      issues: perfIssues.slice(0, 10)
+    };
     const nextActions = [];
     const errIssues = topIssues.filter((i) => i.severity === 'error');
     if (errIssues.length > 0) {
       nextActions.push(`Fix ${errIssues.length} error-level UX issue(s), starting with ${errIssues[0].rule} on ${errIssues[0].selector || routeInfo.route || 'page'}.`);
-    } else if ((safeAudit.warningCount || 0) > 0) {
+    }
+    if (perfIssues.length > 0) {
+      nextActions.push(`Optimize ${perfIssues.length} performance issue(s) (${[...new Set(perfIssues.map((p) => p.rule))].join(', ')}).`);
+    }
+    if (nextActions.length === 0 && (safeAudit.warningCount || 0) > 0) {
       nextActions.push(`Review ${safeAudit.warningCount} warning-level UX suggestion(s) to improve UX score (${safeAudit.score}/100).`);
-    } else {
-      nextActions.push('Page passes all Mini Program UX audit checks cleanly.');
+    } else if (nextActions.length === 0) {
+      nextActions.push('Page passes all Mini Program UX & performance audit checks cleanly.');
     }
 
     const payload = {
@@ -563,6 +576,7 @@ export function createMcpToolset(options = {}) {
       errorCount: safeAudit.errorCount,
       warningCount: safeAudit.warningCount,
       telemetry: safeAudit.telemetry || {},
+      perfAudit,
       issues: topIssues,
       nextActions
     };
@@ -640,12 +654,18 @@ export function createMcpToolset(options = {}) {
       trace: args.trace ?? (providerName === 'browser-visual' ? 'retain-on-failure' : 'off'),
       acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
       caseFilter: Array.isArray(args.cases) && args.cases.length ? args.cases : null,
-      strictMocks: Boolean(args.strictMocks)
+      strictMocks: Boolean(args.strictMocks),
+      uxAudit: Boolean(args.uxAudit),
+      cpuProfile: Boolean(args.cpuProfile)
     });
     const gateOpts = {
       strictMocks: Boolean(args.strictMocks),
       failOnFlaky: Boolean(args.failOnFlaky),
-      enforceRiskRouting: Boolean(args.enforceRiskRouting)
+      enforceRiskRouting: Boolean(args.enforceRiskRouting),
+      ...(typeof args.minRouteCoverage === 'number' ? { minRouteCoverage: args.minRouteCoverage } : {}),
+      ...(typeof args.minUxScore === 'number' ? { minUxScore: args.minUxScore } : {}),
+      ...(typeof args.maxUxErrors === 'number' ? { maxUxErrors: args.maxUxErrors } : {}),
+      ...(args.failOnPerfWarnings ? { failOnPerfWarnings: true } : {})
     };
     const gate = await evaluateGate(res.dir, gateOpts);
     const html = await generateHtmlReport(res.dir);
@@ -683,6 +703,8 @@ export function createMcpToolset(options = {}) {
       prSummary: prPath,
       summary: gate.summary,
       reasons: gate.reasons,
+      routeCoverage: aiSummary.routeCoverage,
+      suggestedCoverageTests: aiSummary.suggestedCoverageTests,
       failures,
       aiSummary
     });

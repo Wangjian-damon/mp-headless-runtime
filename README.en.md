@@ -12,7 +12,7 @@
 [![CI (3-OS Matrix)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.19.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.20.0-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -71,7 +71,7 @@ Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-lar
   - Reuses `playwright-core` `devices`, `colorScheme`, `locator.screenshot()`, `locator.boundingBox()`, and native `context.tracing` (`--playwright-trace` → `.zip`).
   - Built-in WeChat presets (`mp-headless devices`): `iphone-15-pro`, `iphone-se`, `iphone-se-compact`, `android-360`, `pixel-7`, `ipad-mini`, `wechat-dark`, `wechat-large-font` + `--devices a,b,c` side-by-side matrix runner.
   - **Report 3.0 Observability (zero-dependency offline HTML)**: automatic **Page Route Coverage** (`app.json` main + subPackages vs executed routes), inline SVG **Page Interaction Flow Graph**, **3-Lane Millisecond Timeline Waterfall** (Steps + timed `wx.request` + `setData` pulses), one-stop **Failure Root-Cause Diagnosis Card**, and opt-in **V8 CPU Flamegraph Profiler** (`--cpu-profile` → Chrome DevTools `.cpuprofile` + inline hot-function flame bars).
-  - **Automated UX & Mini-Program Performance Audits (`--ux-audit` / `expect(page).toPassUxAudit()`)**: touch target size, WCAG color contrast (placeholder/disabled exempt), tiny font readability, safe-area/fixed-bar overlap, broken/distorted images, accessible names, `setData` payload (>256KB) / burst / **redundant unbound keys (`redundant-setdata`)**, **duplicate endpoint requests (`duplicate-network-request`)**, **serial request waterfall (`serial-request-waterfall`)**, tap latency, and dead-tap detection—with Lighthouse-style per-rule capped scoring.
+  - **Automated UX & Mini-Program Performance Audits + Enforceable CI Gate Thresholds (`--ux-audit` / `--min-route-coverage` / `--min-ux-score` / `--max-ux-errors` / `--fail-on-perf-warnings`)**: touch target size, WCAG color contrast (placeholder/disabled exempt), tiny font readability, safe-area/fixed-bar overlap, broken/distorted images, accessible names, `setData` payload (>256KB) / burst / **redundant unbound keys (`redundant-setdata`)**, **duplicate endpoint requests (`duplicate-network-request`)**, **serial request waterfall (`serial-request-waterfall`)**, tap latency, and dead-tap detection—with Lighthouse-style per-rule capped scoring and configurable CI/MCP gate thresholds + `suggestedCoverageTests` for AI self-healing.
 - **Multi-Core Worker Pool & CI Sharding**:
   - `--concurrency N` (`--parallel-mode auto|workers|async`), `--retries N` (`FLAKY` classification + `--fail-on-flaky`), `expectedFail` (known-gap tracking with expiry), `--shard K/N` + cryptographically verified `merge-reports`, JUnit XML, and `pr-summary.md`.
 - **AI-Native MCP Server (13 Tools, 95%+ Token Compression & `ai-summary.json`)**:

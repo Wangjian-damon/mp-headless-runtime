@@ -2,6 +2,27 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [0.20.0] - 2026-12-03
+
+### Added (Report 3.0 CI Quality Gate Thresholds & AI Coverage Self-Healing)
+- **Enforceable Report 3.0 Quality Gate Thresholds (`src/core/gate.mjs`, `src/cli.mjs`, `types/index.d.ts`, `src/core/ci-export.mjs`)**:
+  - Added 4 opt-in CI gate thresholds (100% backwards compatible when omitted) usable in `mp-test.config.mjs`, CLI (`run` / `test` / `gate` / `merge-reports` / `policy`), SDK `evaluateGate()`, and MCP `mp_verify_gate`:
+    - `minRouteCoverage` (`--min-route-coverage N`): fails gate with `ROUTE_COVERAGE_BELOW_THRESHOLD` when `app.json` route coverage falls below `N%`.
+    - `minUxScore` (`--min-ux-score N`): fails gate with `UX_SCORE_BELOW_THRESHOLD` (or `UX_AUDIT_REQUIRED_FOR_THRESHOLD` if UX audit was not run).
+    - `maxUxErrors` (`--max-ux-errors N`): fails gate with `UX_ERRORS_EXCEEDED` when error-level UX issues exceed `N`.
+    - `failOnPerfWarnings` (`--fail-on-perf-warnings`): fails gate with `PERF_WARNINGS_DETECTED` when any MiniTest-grade performance warning (`redundant-setdata`, `duplicate-network-request`, `serial-request-waterfall`, `setdata-payload-large`, `setdata-high-frequency`) is detected.
+  - Surfaced structured `qualityThresholds` results in `gate.summary`, `pr-summary.md`, and `ai-summary.json`.
+- **AI Coverage Self-Healing & Performance Breakdown (`src/core/ai-summary.mjs`, `src/mcp/tools.mjs`, `src/mcp/tool-schemas.mjs`)**:
+  - `buildAiRunSummary()` now emits `suggestedCoverageTests[]` (uncovered routes grouped by package with ready-to-use `suggestedCaseId` and MCP launch hints), `qualityThresholds`, `gateReasons`, and targeted `nextActions`.
+  - `mp_verify_gate` accepts `uxAudit`, `cpuProfile`, `minRouteCoverage`, `minUxScore`, `maxUxErrors`, and `failOnPerfWarnings`, and returns `routeCoverage` + `suggestedCoverageTests` directly for Cursor / Claude Code / Codex self-healing loops.
+  - `mp_ux_audit` now exposes a dedicated `perfAudit` breakdown (`redundantSetDataCount`, `duplicateRequestCount`, `serialWaterfallCount`, `issues[]`).
+
+### Performance (Dogfooded from `--cpu-profile` Flamegraph)
+- **Redaction Hot-Path & WXML Binding Caching (`src/core/redaction.mjs`, `src/core/observability.mjs`)**:
+  - Added bounded memoization cache (`4096` entries) in `isSensitiveKey()`, pre-compiled inline redaction regexes, and added mathematically lossless fast-path guards in `redactInlineSensitivePatterns()` / `redactUrl()` (zero security behavior change, verified by full redaction suites).
+  - Added per-run `WeakMap` caching for `buildRouteWxmlBindingsFromVirtualFiles()` so multi-case UX audits never re-parse the same route WXML repeatedly.
+  - Measured **-12.4% active JS CPU** on the 9-case Taro suite via `--cpu-profile` (`2524ms` → `2211ms`), completely eliminating `splitKeySegments`, `isSensitiveKey`, and `extractWxmlBoundIdentifiers` from the Top CPU hotspots.
+
 ## [0.19.0] - 2026-12-03
 
 ### Added (Report 3.0 Observability & Deep Mini-Program Performance Audits)

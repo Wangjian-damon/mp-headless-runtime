@@ -12,7 +12,7 @@
 [![CI (三端矩阵)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.19.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.20.0-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -73,7 +73,7 @@
   - 复用 `playwright-core` 内置 `devices`、`colorScheme`、`locator.screenshot()`、`locator.boundingBox()` 与原生 `context.tracing`（`--playwright-trace`）。
   - 内置 8 款微信/移动端预设（`mp-headless devices`：`iphone-15-pro`、`iphone-se`、`iphone-se-compact`、`android-360`、`pixel-7`、`ipad-mini`、`wechat-dark`、`wechat-large-font`）。
   - **Report 3.0 专业可视化（零额外依赖单文件离线 HTML）**：自动产出 **页面路由覆盖率**（对比 `app.json` 主包与分包声明路由）、**SVG 页面交互流转图（Page Flow Graph）**、**Steps + `wx.request` + `setData` 三泳道联合毫秒瀑布图**、**一站式失败根因诊断卡**，以及按需开启的 **V8 CPU 热点剖析**（`--cpu-profile` 导出标准 `.cpuprofile` 火焰图 + 热点条形图）。
-  - **自动化小程序 UX & MiniTest 级性能审计（`--ux-audit` / `expect(page).toPassUxAudit()`）**：热区尺寸、WCAG 对比度（自动豁免 placeholder / disabled 控件）、极小字号、安全区/吸底遮挡、裂图/拉伸、无障碍名称、`setData` 单次体积（>256KB）/高频突发/**冗余未绑定字段（`redundant-setdata`）**、**重复网络请求（`duplicate-network-request`）**、**串行请求瀑布阻塞（`serial-request-waterfall`）**、`tap` 响应延迟与死点击检测，采用 Lighthouse 风格按规则封顶计分。
+  - **自动化小程序 UX & MiniTest 级性能审计 + 可卡点 CI 门禁阈值（`--ux-audit` / `--min-route-coverage` / `--min-ux-score` / `--max-ux-errors` / `--fail-on-perf-warnings`）**：热区尺寸、WCAG 对比度（自动豁免 placeholder / disabled 控件）、极小字号、安全区/吸底遮挡、裂图/拉伸、无障碍名称、`setData` 单次体积（>256KB）/高频突发/**冗余未绑定字段（`redundant-setdata`）**、**重复网络请求（`duplicate-network-request`）**、**串行请求瀑布阻塞（`serial-request-waterfall`）**、`tap` 响应延迟与死点击检测，采用 Lighthouse 风格按规则封顶计分，并可在 `mp-test.config.mjs` / CLI / MCP 直接配置硬门禁阈值。
 - **真多核并行池与 CI 分片归并**：
   - `--concurrency N`（多进程 Worker 池 + Chromium 复用）、`--retries N`（`FLAKY` 归类 + `--fail-on-flaky`）、`expectedFail`（已知缺口标记与过期治理）、`--shard K/N` + SHA-256 验签合并 `merge-reports`、JUnit XML 与 `pr-summary.md`。
 - **AI 原生 MCP Server（13 工具，95%+ Token 压缩 + `ai-summary.json`）**：

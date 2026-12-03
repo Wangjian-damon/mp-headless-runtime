@@ -414,9 +414,16 @@ export async function loadRouteWxmlBindings(miniprogramRoot, routes = []) {
   return result;
 }
 
+const VIRTUAL_WXML_BINDINGS_CACHE = new WeakMap();
+
 export function buildRouteWxmlBindingsFromVirtualFiles(virtualFiles, routes = []) {
   const result = {};
   if (!(virtualFiles instanceof Map)) return result;
+  let routeCache = VIRTUAL_WXML_BINDINGS_CACHE.get(virtualFiles);
+  if (!routeCache) {
+    routeCache = new Map();
+    VIRTUAL_WXML_BINDINGS_CACHE.set(virtualFiles, routeCache);
+  }
   const uniqueRoutes = [...new Set((routes || []).map(normalizeRoutePath).filter(Boolean))];
   const resolveVirtualWxml = (relPosix, depth = 0, visited = new Set()) => {
     if (depth > 3 || visited.has(relPosix)) return '';
@@ -436,15 +443,25 @@ export function buildRouteWxmlBindingsFromVirtualFiles(virtualFiles, routes = []
   };
 
   for (const rt of uniqueRoutes) {
+    if (routeCache.has(rt)) {
+      const cached = routeCache.get(rt);
+      if (cached) result[rt] = cached;
+      continue;
+    }
     const relWxml = `${rt.slice(1)}.wxml`;
     const source = resolveVirtualWxml(relWxml);
-    if (!source) continue;
+    if (!source) {
+      routeCache.set(rt, null);
+      continue;
+    }
     const parsed = extractWxmlBoundIdentifiers(source);
     const isTaroWrapper = /taro_tmpl|data=["']\{\{\s*root\s*:\s*root\s*\}\}["']/.test(source);
-    result[rt] = {
+    const entry = {
       bindings: parsed.bindings,
       hasDynamicSpread: parsed.hasDynamicSpread || isTaroWrapper
     };
+    routeCache.set(rt, entry);
+    result[rt] = entry;
   }
   return result;
 }

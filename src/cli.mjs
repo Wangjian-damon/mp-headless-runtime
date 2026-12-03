@@ -29,6 +29,7 @@ import { runDeviceMatrix } from './core/device-matrix.mjs';
 import { initMiniProgramProject } from './core/init.mjs';
 import { redactSensitiveData, redactString, redactUrl } from './core/redaction.mjs';
 import { installSignalHandlers } from './core/lifecycle.mjs';
+import { buildAiRunSummary } from './core/ai-summary.mjs';
 
 // P1-4: Keep process.stdout strictly reserved for machine-parseable CLI JSON/Markdown output.
 // Any console.log/info/debug/warn emitted by loaded mini-program code goes cleanly to stderr.
@@ -83,6 +84,25 @@ function parseList(str) {
   if (!str || typeof str !== 'string') return null;
   const items = str.split(',').map((s) => s.trim()).filter(Boolean);
   return items.length ? items : null;
+}
+
+function parseOptionalNumber(val) {
+  if (val === undefined || val === null || val === '' || val === false) return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function extractQualityGateOpts(opts = {}, cfg = {}) {
+  const minRouteCoverage = parseOptionalNumber(opts['min-route-coverage'] ?? cfg.minRouteCoverage);
+  const minUxScore = parseOptionalNumber(opts['min-ux-score'] ?? cfg.minUxScore);
+  const maxUxErrors = parseOptionalNumber(opts['max-ux-errors'] ?? cfg.maxUxErrors);
+  const failOnPerfWarnings = Boolean(opts['fail-on-perf-warnings'] ?? cfg.failOnPerfWarnings);
+  return {
+    ...(minRouteCoverage !== undefined ? { minRouteCoverage } : {}),
+    ...(minUxScore !== undefined ? { minUxScore } : {}),
+    ...(maxUxErrors !== undefined ? { maxUxErrors } : {}),
+    ...(failOnPerfWarnings ? { failOnPerfWarnings: true } : {})
+  };
 }
 
 async function renderMarkdownReport(runDir) {
@@ -548,7 +568,7 @@ async function main() {
 
       const provider = getProvider(providerName, opts);
 
-      const { dir } = await runContract({
+      const { dir, manifest: runManifest, results: runResults } = await runContract({
         artifact: artifactPath,
         contract,
         outDir,
@@ -591,7 +611,8 @@ async function main() {
         expectedNonce,
         strictMocks,
         enforceRiskRouting,
-        failOnFlaky
+        failOnFlaky,
+        ...extractQualityGateOpts(opts, cfg)
       };
       const gate = await evaluateGate(dir, gateOpts);
       const md = await renderMarkdownReport(dir);
@@ -606,6 +627,7 @@ async function main() {
       await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
       await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
       await fs.writeFile(path.join(dir, 'gate.json'), stableJson(gate), { flag: 'wx' });
+      await fs.writeFile(path.join(dir, 'ai-summary.json'), stableJson(buildAiRunSummary({ manifest: runManifest, results: runResults, gate })));
 
       if (opts.junit) {
         await fs.mkdir(path.dirname(path.resolve(opts.junit)), { recursive: true });
@@ -693,7 +715,7 @@ async function main() {
       }
 
       const provider = getProvider(providerName, opts);
-      const { dir } = await runProgrammaticTests({
+      const { dir, manifest: testManifest, results: testResults } = await runProgrammaticTests({
         artifact,
         files,
         suiteName,
@@ -726,7 +748,8 @@ async function main() {
       const gateOpts = {
         strictMocks,
         enforceRiskRouting,
-        failOnFlaky
+        failOnFlaky,
+        ...extractQualityGateOpts(opts, cfg)
       };
       const gate = await evaluateGate(dir, gateOpts);
       const md = await renderMarkdownReport(dir);
@@ -741,6 +764,7 @@ async function main() {
       await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
       await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
       await fs.writeFile(path.join(dir, 'gate.json'), stableJson(gate), { flag: 'wx' });
+      await fs.writeFile(path.join(dir, 'ai-summary.json'), stableJson(buildAiRunSummary({ manifest: testManifest, results: testResults, gate })));
 
       if (opts.junit) {
         await fs.mkdir(path.dirname(path.resolve(opts.junit)), { recursive: true });
@@ -768,7 +792,8 @@ async function main() {
         expectedNonce: opts['expected-nonce'] || null,
         strictMocks: Boolean(opts['strict-mocks']),
         enforceRiskRouting: Boolean(opts['enforce-risk-routing']),
-        failOnFlaky: Boolean(opts['fail-on-flaky'])
+        failOnFlaky: Boolean(opts['fail-on-flaky']),
+        ...extractQualityGateOpts(opts)
       };
       const { dir, gate } = await mergeShardRuns({ shardDirs, outDir, gateOptions: gateOpts });
       const md = await renderMarkdownReport(dir);
@@ -807,7 +832,8 @@ async function main() {
         gateOptions: {
           requireRuntimeIdentity: Boolean(opts['require-identity']),
           expectedNonce: opts['expected-nonce'] || null,
-          strictMocks: Boolean(opts['strict-mocks'])
+          strictMocks: Boolean(opts['strict-mocks']),
+          ...extractQualityGateOpts(opts)
         }
       });
       writeCliOutput(stableJson(verdict));
@@ -823,7 +849,8 @@ async function main() {
         strictMocks: Boolean(opts['strict-mocks']),
         enforceRiskRouting: Boolean(opts['enforce-risk-routing']),
         strictDirName: Boolean(opts['strict-dir-name']),
-        failOnFlaky: Boolean(opts['fail-on-flaky'])
+        failOnFlaky: Boolean(opts['fail-on-flaky']),
+        ...extractQualityGateOpts(opts)
       });
       if (opts.write) {
         const outFile = path.join(opts.run, `gate-recheck-${randomUUID()}.json`);

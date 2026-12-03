@@ -120,8 +120,42 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
   if (perfWarnings.length > 0) {
     nextActions.push(`Optimize ${perfWarnings.length} Mini-Program performance warning(s) (${[...new Set(perfWarnings.map((p) => p.rule))].join(', ')}).`);
   }
-  if (manifest.routeCoverage?.totalDeclaredRoutes > 0 && manifest.routeCoverage.uncoveredCount > 0 && manifest.routeCoverage.coveragePct < 50) {
-    nextActions.push(`Route coverage is ${manifest.routeCoverage.coveragePct}% (${manifest.routeCoverage.coveredCount}/${manifest.routeCoverage.totalDeclaredRoutes}); consider adding tests for uncovered routes.`);
+
+  // Build actionable uncovered-route test suggestions for AI coding agents
+  const routePkgMap = new Map();
+  for (const pkg of manifest.routeCoverage?.byPackage || []) {
+    for (const r of pkg.uncoveredRoutes || []) {
+      routePkgMap.set(r, pkg.package);
+    }
+  }
+  const suggestedCoverageTests = (manifest.routeCoverage?.uncoveredRoutes || [])
+    .slice(0, 10)
+    .map((route) => {
+      const slug = route.replace(/^\/+/, '').replace(/[^A-Za-z0-9]+/g, '-').toUpperCase().slice(0, 36);
+      return {
+        route,
+        package: routePkgMap.get(route) || 'main',
+        suggestedCaseId: `TC-COV-${slug}`,
+        hint: `Inspect with mp_launch({ route: "${route}" }) or add a test case asserting primary UI & interactions on ${route}.`
+      };
+    });
+
+  const gateReasons = Array.isArray(gate?.reasons) ? gate.reasons.slice(0, 15) : [];
+  if (gateReasons.some((r) => r.startsWith('ROUTE_COVERAGE_BELOW_THRESHOLD'))) {
+    nextActions.push(
+      `Route coverage gate failed (${manifest.routeCoverage?.coveragePct ?? 0}%). Add tests for uncovered routes in suggestedCoverageTests[] (start with ${suggestedCoverageTests[0]?.route || 'uncovered pages'}).`
+    );
+  } else if (manifest.routeCoverage?.totalDeclaredRoutes > 0 && manifest.routeCoverage.uncoveredCount > 0 && manifest.routeCoverage.coveragePct < 50) {
+    nextActions.push(`Route coverage is ${manifest.routeCoverage.coveragePct}% (${manifest.routeCoverage.coveredCount}/${manifest.routeCoverage.totalDeclaredRoutes}); consider adding tests for uncovered routes in suggestedCoverageTests[].`);
+  }
+  if (gateReasons.some((r) => r.startsWith('UX_AUDIT_REQUIRED_FOR_THRESHOLD'))) {
+    nextActions.push('Re-run with --provider browser-visual --ux-audit so UX quality gate thresholds can be evaluated.');
+  }
+  if (gateReasons.some((r) => r.startsWith('UX_SCORE_BELOW_THRESHOLD') || r.startsWith('UX_ERRORS_EXCEEDED'))) {
+    nextActions.push('Fix the top UX regressions in topUxIssues[] to satisfy configured minUxScore / maxUxErrors gate thresholds.');
+  }
+  if (gateReasons.some((r) => r.startsWith('PERF_WARNINGS_DETECTED'))) {
+    nextActions.push('Resolve performance warnings (redundant-setdata / duplicate-network-request / serial-request-waterfall / setdata-payload-large) to pass failOnPerfWarnings gate.');
   }
   if (nextActions.length === 0) {
     nextActions.push('All executed cases passed with no error-level UX regressions.');
@@ -178,9 +212,12 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
     routeCoverage: compactRouteCoverage,
     flowGraph: compactFlowGraph,
     cpuProfileSummary: compactCpuProfile,
+    qualityThresholds: gate?.summary?.qualityThresholds || null,
+    gateReasons,
     failures,
     topUxIssues,
     suggestedStartupMocks,
+    suggestedCoverageTests,
     nextActions
   };
 

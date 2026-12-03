@@ -12,6 +12,14 @@ const SEALED_FILES = [
   'evidence-index.json'
 ];
 
+const PERF_WARNING_RULES = new Set([
+  'redundant-setdata',
+  'duplicate-network-request',
+  'serial-request-waterfall',
+  'setdata-payload-large',
+  'setdata-high-frequency'
+]);
+
 export async function evaluateGate(runDir, options = {}) {
   const reasons = [];
   const bad = (code) => reasons.push(code);
@@ -206,6 +214,93 @@ export async function evaluateGate(runDir, options = {}) {
       }
     }
 
+    // Report 3.0 Quality Gate Thresholds (v0.20.0, opt-in)
+    const qualityThresholds = {};
+    const hasMinRouteCoverage =
+      typeof options.minRouteCoverage === 'number' &&
+      Number.isFinite(options.minRouteCoverage) &&
+      options.minRouteCoverage > 0;
+    const hasMinUxScore =
+      typeof options.minUxScore === 'number' &&
+      Number.isFinite(options.minUxScore) &&
+      options.minUxScore > 0;
+    const hasMaxUxErrors =
+      typeof options.maxUxErrors === 'number' &&
+      Number.isFinite(options.maxUxErrors) &&
+      options.maxUxErrors >= 0;
+    const failOnPerfWarnings = Boolean(options.failOnPerfWarnings);
+
+    if (hasMinRouteCoverage) {
+      const rc = manifest.routeCoverage;
+      const actualPct = rc && rc.totalDeclaredRoutes > 0 ? Number(rc.coveragePct) || 0 : null;
+      const passCov = actualPct !== null && actualPct >= options.minRouteCoverage;
+      qualityThresholds.minRouteCoverage = {
+        required: options.minRouteCoverage,
+        actual: actualPct,
+        pass: passCov
+      };
+      if (actualPct === null) {
+        bad(`ROUTE_COVERAGE_UNAVAILABLE:required>=${options.minRouteCoverage}%`);
+      } else if (!passCov) {
+        bad(`ROUTE_COVERAGE_BELOW_THRESHOLD:${actualPct}%<${options.minRouteCoverage}%`);
+      }
+    }
+
+    if (hasMinUxScore) {
+      const ux = manifest.uxSummary;
+      const audited = Boolean(ux && ux.auditedCases > 0);
+      const actualScore = audited ? Number(ux.avgScore) : null;
+      const passScore = audited && actualScore >= options.minUxScore;
+      qualityThresholds.minUxScore = {
+        required: options.minUxScore,
+        actual: actualScore,
+        pass: passScore
+      };
+      if (!audited) {
+        bad(`UX_AUDIT_REQUIRED_FOR_THRESHOLD:minUxScore=${options.minUxScore}`);
+      } else if (!passScore) {
+        bad(`UX_SCORE_BELOW_THRESHOLD:${actualScore}<${options.minUxScore}`);
+      }
+    }
+
+    if (hasMaxUxErrors) {
+      const ux = manifest.uxSummary;
+      const audited = Boolean(ux && ux.auditedCases > 0);
+      const actualErrors = audited ? Number(ux.totalErrors) || 0 : null;
+      const passErr = audited && actualErrors <= options.maxUxErrors;
+      qualityThresholds.maxUxErrors = {
+        allowed: options.maxUxErrors,
+        actual: actualErrors,
+        pass: passErr
+      };
+      if (!audited) {
+        bad(`UX_AUDIT_REQUIRED_FOR_THRESHOLD:maxUxErrors=${options.maxUxErrors}`);
+      } else if (!passErr) {
+        bad(`UX_ERRORS_EXCEEDED:${actualErrors}>${options.maxUxErrors}`);
+      }
+    }
+
+    if (failOnPerfWarnings) {
+      const perfIssues = [];
+      for (const r of results) {
+        for (const iss of r.uxAudit?.issues || []) {
+          if (PERF_WARNING_RULES.has(iss.rule)) {
+            perfIssues.push({ caseId: r.caseId, rule: iss.rule, selector: iss.selector || null });
+          }
+        }
+      }
+      const uniqueRules = [...new Set(perfIssues.map((p) => p.rule))];
+      qualityThresholds.failOnPerfWarnings = {
+        enabled: true,
+        count: perfIssues.length,
+        rules: uniqueRules,
+        pass: perfIssues.length === 0
+      };
+      if (perfIssues.length > 0) {
+        bad(`PERF_WARNINGS_DETECTED:${perfIssues.length}:${uniqueRules.join(',')}`);
+      }
+    }
+
     const ok = reasons.length === 0;
     const isBlocked = blockedCases > 0;
     const evidenceLevel = manifest.evidenceLevel;
@@ -252,6 +347,7 @@ export async function evaluateGate(runDir, options = {}) {
         passedAssertions,
         shard: manifest.shard ?? null,
         riskProfile: manifest.riskProfile ?? null,
+        ...(Object.keys(qualityThresholds).length > 0 ? { qualityThresholds } : {}),
         runtimeIdentity: manifest.runtimeIdentity,
         timings: manifest.timings
       }

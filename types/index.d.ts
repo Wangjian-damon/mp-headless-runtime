@@ -201,6 +201,10 @@ export interface ProjectConfig {
   uxAudit?: boolean | Record<string, unknown>;
   cpuProfile?: boolean;
   bootMode?: 'entry-navigate' | 'direct';
+  minRouteCoverage?: number;
+  minUxScore?: number;
+  maxUxErrors?: number;
+  failOnPerfWarnings?: boolean;
 }
 
 export interface MpTestConfig extends Omit<ProjectConfig, 'name'> {
@@ -214,6 +218,10 @@ export interface GateOptions {
   enforceRiskRouting?: boolean;
   strictDirName?: boolean;
   failOnFlaky?: boolean;
+  minRouteCoverage?: number;
+  minUxScore?: number;
+  maxUxErrors?: number;
+  failOnPerfWarnings?: boolean;
 }
 
 export interface GateResult {
