@@ -1,0 +1,6 @@
+<view class="video-page">
+  <text class="v-status">状态:{{status}}</text>
+  <video id="demoVideo" duration="5" bindplay="onPlay" bindended="onEnded" style="width: 100%; height: 200px;"></video>
+  <button class="btn-play" bindtap="onTapPlay">播放</button>
+  <button class="btn-end" bindtap="onTapEnd">跳到结尾</button>
+</view>

@@ -1,0 +1,5 @@
+{
+  "appid": "touristappid",
+  "projectname": "uniapp-demo",
+  "miniprogramRoot": "dist/build/mp-weixin"
+}

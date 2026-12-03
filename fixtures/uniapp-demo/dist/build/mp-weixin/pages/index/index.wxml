@@ -1,0 +1,19 @@
+<wxs src="./fmt.wxs" module="fmt" />
+<view class="u-page">
+  <view class="u-row">
+    <text class="u-title">UniApp 订单中心</text>
+    <uni-badge id="order-count-badge" text="{{orders.length + '笔'}}" />
+  </view>
+  <input class="u-input" placeholder="筛选订单号" value="{{keyword}}" data-event-opts="{{[['input',[['onSearch',['$event']]]]]}}" bindinput="__e" />
+  <block wx:for="{{filteredOrders}}" wx:key="id">
+    <view class="u-card">
+      <view wx:if="{{false}}">HIDDEN_BRANCH</view>
+      <!-- UniApp 条件注释 -->
+      <view wx:elif="{{fmt.isValidPrice(item.amount)}}" class="u-row">
+        <text>{{item.id}} · ¥{{item.amount}}</text>
+        <text>{{fmt.formatStatus(item)}}</text>
+      </view>
+      <button class="u-open-btn" data-event-opts="{{[['tap',[['openDetail',[item.id]]]]]}}" bindtap="__e">查看订单 {{item.id}}</button>
+    </view>
+  </block>
+</view>

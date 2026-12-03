@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Q&A & Usage Discussions / 使用答疑与交流讨论
+    url: https://github.com/Wangjian-damon/mp-headless-runtime/discussions
+    about: Ask questions, share CI setups, or discuss AI MCP workflows / 提问、分享 CI 实践或交流 AI MCP 工作流

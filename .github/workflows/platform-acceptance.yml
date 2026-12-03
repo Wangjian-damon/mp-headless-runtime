@@ -1,0 +1,94 @@
+name: Cross-Platform Acceptance (Windows x64 / macOS / Linux)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+jobs:
+  platform-acceptance:
+    name: Acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium (Playwright-core)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            npx playwright-core install --with-deps chromium
+          else
+            npx playwright-core install chromium
+          fi
+
+      - name: Engineering lint & architecture guardrails
+        run: npm run check
+
+      - name: Run Doctor
+        run: node src/cli.mjs doctor
+
+      - name: Run Full Offline-Safe Test Suite
+        shell: bash
+        run: |
+          TEST_FILES=$(ls tests/*.test.mjs | grep -v e05-e06-identity-mutation.test.mjs)
+          node --test --test-concurrency=1 $TEST_FILES
+
+      - name: Run 6-Gate Platform Acceptance & Generate Reviewer Report
+        run: node src/cli.mjs accept-platform --out acceptance-out
+
+      - name: Verify 0-Network Offline Bundle Build & Install
+        run: npm run pack:offline
+
+      - name: Publish Acceptance Summary to GitHub Step Summary
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "acceptance-out/acceptance-summary.json";
+            if (!fs.existsSync(p)) process.exit(0);
+            const s = JSON.parse(fs.readFileSync(p, "utf8"));
+            const icon = s.overallOk ? "✅" : "❌";
+            const lines = [
+              `## ${icon} Platform Acceptance Report · \`${s.environment.platform}/${s.environment.arch}\` (${process.env.RUNNER_OS})`,
+              "",
+              `- **Verdict**: \`${s.verdict}\` (Required **${s.stats.requiredPassed}/${s.stats.requiredTotal}**, Elapsed **${(s.totalMs / 1000).toFixed(2)}s**)`,
+              `- **Environment**: Node \`${s.environment.nodeVersion}\` · Runtime \`v${s.environment.runtimeVersion}\``,
+              `- **Visual Browser**: \`${s.environment.browserExecutable || "Playwright Chromium"}\` (Screenshots **${s.stats.screenshotsCaptured}**)`,
+              "",
+              "| Check | Status | Duration | Summary |",
+              "|---|---|---|---|",
+              ...s.checks.map((c) => `| ${c.title} | ${c.status === "PASS" ? "✅ PASS" : c.status === "INFO" ? "ℹ️ INFO" : "❌ FAIL"} | ${c.durationMs}ms | ${c.summary} |`),
+              "",
+              "> Download artifact \`platform-acceptance-${process.env.MATRIX_OS}\` and open \`acceptance-report.html\` to inspect full screenshots and sign-off checklist."
+            ];
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+
+      - name: Upload Reviewer HTML & Machine Audit Summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-acceptance-${{ matrix.os }}
+          path: |
+            acceptance-out/acceptance-report.html
+            acceptance-out/acceptance-summary.json
+          retention-days: 14

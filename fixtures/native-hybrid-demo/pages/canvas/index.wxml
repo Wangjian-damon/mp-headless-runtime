@@ -1,0 +1,5 @@
+<view class="canvas-page">
+  <text class="status">{{status}}</text>
+  <canvas type="2d" id="demoCanvas" style="width: 300px; height: 150px;"></canvas>
+  <button class="btn-draw" bindtap="onDraw">绘制海报</button>
+</view>

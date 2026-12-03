@@ -1,0 +1,33 @@
+name: Component Library / wx.* API Compatibility / 组件库或 API 兼容申请
+description: Request compatibility support for a WeChat component library, WXML/WXS syntax, or wx.* API / 申请适配特定组件库、语法或 wx.* API
+title: "[Compat]: "
+labels: ["compatibility", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help us expand real-world ecosystem coverage! Run `npx mp-headless inspect --artifact <dir>` to automatically list detected `wx.*` gaps.
+        欢迎提交生态适配需求！可先运行 `npx mp-headless inspect --artifact <目录>` 快速导出缺失的 `wx.*` API 列表。
+  - type: input
+    id: library
+    attributes:
+      label: UI Library / Framework & Version / 组件库或框架及版本
+      placeholder: "e.g. @vant/weapp@1.11.7, wot-design-uni@1.x, Taro 4.x"
+    validations:
+      required: true
+  - type: textarea
+    id: api-or-syntax
+    attributes:
+      label: Missing wx.* APIs, WXML/WXS syntax, or component behaviors / 缺失的 API、语法或组件行为
+      placeholder: |
+        - Missing API(s): e.g. `wx.xxx`
+        - Component & behavior: e.g. `<van-calendar>` confirm event not firing
+    validations:
+      required: true
+  - type: textarea
+    id: inspect-output
+    attributes:
+      label: "`mp-headless inspect` summary (optional, sanitized) / 探测摘要（可选，请脱敏）"
+      render: json
+    validations:
+      required: false

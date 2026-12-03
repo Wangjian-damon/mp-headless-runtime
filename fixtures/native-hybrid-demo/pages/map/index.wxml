@@ -1,0 +1,5 @@
+<view class="map-page">
+  <text class="map-center">{{center}}</text>
+  <map id="demoMap" latitude="{{lat}}" longitude="{{lng}}" scale="15" markers="{{markers}}" style="width: 100%; height: 220px;"></map>
+  <button class="btn-move" bindtap="onMove">移至上海</button>
+</view>

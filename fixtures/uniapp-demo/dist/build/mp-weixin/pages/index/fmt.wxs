@@ -1,0 +1,9 @@
+var priceRe = getRegExp('^\d+(\.\d{1,2})?$');
+function formatStatus(item) {
+  if (!item || item.constructor !== 'Object') return '未知';
+  return item.paid ? '已支付' : '待支付';
+}
+function isValidPrice(v) {
+  return priceRe.test(String(v));
+}
+module.exports = { formatStatus: formatStatus, isValidPrice: isValidPrice };

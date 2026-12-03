@@ -1,0 +1,147 @@
+# GitLab CI 模板：微信小程序无头质量门禁（PR 10 条冒烟 + 夜间全量 + 发版策略门禁）
+# 将本文件合并至业务仓库的 .gitlab-ci.yml，并按需修改 ARTIFACT_DIR / CONTRACT_PATH / SMOKE_CASES。
+
+stages:
+  - build
+  - mp_pr_smoke
+  - mp_nightly_full
+  - mp_release_gate
+
+variables:
+  ARTIFACT_DIR: "dist/weapp"
+  CONTRACT_PATH: "tests/mp-contract.json"
+  REPLAY_MOCKS: "" # 可选：离线回放 mock 文件路径，例如 tests/mocks-combined.json
+  RUNTIME_DIR: "mp-headless-runtime"
+  # PR 阶段快速冒烟（推荐 10 条核心主链路用例，~1 分钟内完成）；留空则跑全量
+  SMOKE_CASES: "TC01,TC02,TC03,TC04,TC05,TC06,TC07,TC08,TC09,TC10"
+  # 试运行阶段设为 "true"（只出报告不阻断合入）；观察 1 周误报收敛后改为 "false" 开启硬门禁
+  SHADOW_MODE: "true"
+
+# 1. PR 快速冒烟门禁（MR 触发，~1 分钟反馈）
+mp_pr_smoke_gate:
+  stage: mp_pr_smoke
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  allow_failure: true # 开启硬门禁时改为 false
+  script:
+    - mkdir -p mp-artifacts
+    - node "${RUNTIME_DIR}/src/cli.mjs" doctor
+    - |
+      set +e
+      EXTRA_ARGS=""
+      if [ -n "${SMOKE_CASES}" ]; then EXTRA_ARGS="${EXTRA_ARGS} --case ${SMOKE_CASES}"; fi
+      if [ -n "${REPLAY_MOCKS}" ]; then EXTRA_ARGS="${EXTRA_ARGS} --replay-mocks ${REPLAY_MOCKS}"; fi
+      # Provider 矩阵：含 screenshot/layoutAssert/visible/visualDiff 的契约必须用 browser-visual；
+      # 纯逻辑契约可用 headless-logic，--fail-fast-unsupported 可在开跑前拦截能力错配。
+      node "${RUNTIME_DIR}/src/cli.mjs" run \
+        --artifact "${ARTIFACT_DIR}" \
+        --contract "${CONTRACT_PATH}" \
+        --provider browser-visual \
+        --fail-fast-unsupported \
+        --strict-mocks \
+        ${EXTRA_ARGS} \
+        --out mp-runs \
+        --junit mp-artifacts/junit.xml \
+        --pr-summary mp-artifacts/pr-summary.md \
+        > mp-artifacts/run-result.json
+      RUN_EXIT=$?
+      set -e
+      RUN_DIR=$(node -e "const r=require('./mp-artifacts/run-result.json'); console.log(r.dir || '');")
+      if [ -n "$RUN_DIR" ]; then
+        cp "${RUN_DIR}/report.html" mp-artifacts/report.html
+        node "${RUNTIME_DIR}/src/cli.mjs" policy --run "${RUN_DIR}" --mode pr > mp-artifacts/policy-pr.json || true
+      fi
+      cat mp-artifacts/pr-summary.md || true
+      if [ "${SHADOW_MODE}" != "true" ] && [ "${RUN_EXIT}" -ne 0 ]; then
+        exit "${RUN_EXIT}"
+      fi
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - mp-artifacts/report.html
+      - mp-artifacts/pr-summary.md
+      - mp-artifacts/run-result.json
+      - mp-artifacts/policy-pr.json
+    reports:
+      junit: mp-artifacts/junit.xml
+
+# 2. 夜间全量回归门禁（在 GitLab CI/CD -> Schedules 配置每日凌晨定时触发）
+mp_nightly_full_gate:
+  stage: mp_nightly_full
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $RUN_FULL_SUITE == "true"'
+  script:
+    - mkdir -p mp-artifacts
+    - |
+      EXTRA_ARGS=""
+      if [ -n "${REPLAY_MOCKS}" ]; then EXTRA_ARGS="${EXTRA_ARGS} --replay-mocks ${REPLAY_MOCKS}"; fi
+      node "${RUNTIME_DIR}/src/cli.mjs" run \
+        --artifact "${ARTIFACT_DIR}" \
+        --contract "${CONTRACT_PATH}" \
+        --provider browser-visual \
+        --concurrency 4 \
+        --strict-mocks \
+        ${EXTRA_ARGS} \
+        --out mp-runs \
+        --junit mp-artifacts/junit-nightly.xml \
+        --pr-summary mp-artifacts/nightly-summary.md \
+        > mp-artifacts/nightly-run.json
+      RUN_DIR=$(node -e "const r=require('./mp-artifacts/nightly-run.json'); console.log(r.dir || '');")
+      if [ -n "$RUN_DIR" ]; then
+        cp "${RUN_DIR}/report.html" mp-artifacts/nightly-report.html
+        cp "${RUN_DIR}/assertions.csv" mp-artifacts/assertions.csv
+        cp "${RUN_DIR}/seal.json" mp-artifacts/seal.json
+      fi
+      cat mp-artifacts/nightly-summary.md || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - mp-artifacts/nightly-report.html
+      - mp-artifacts/nightly-summary.md
+      - mp-artifacts/assertions.csv
+      - mp-artifacts/seal.json
+      - mp-artifacts/nightly-run.json
+    reports:
+      junit: mp-artifacts/junit-nightly.xml
+
+# 3. 发版策略门禁（Tag 触发，高风险原生能力自动要求官方模拟器 diff 证据）
+mp_release_policy_gate:
+  stage: mp_release_gate
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+/'
+  script:
+    - mkdir -p mp-artifacts
+    - |
+      EXTRA_ARGS=""
+      if [ -n "${REPLAY_MOCKS}" ]; then EXTRA_ARGS="${EXTRA_ARGS} --replay-mocks ${REPLAY_MOCKS}"; fi
+      # Provider 矩阵：含 screenshot/layoutAssert/visible/visualDiff 的契约必须用 browser-visual；
+      # 纯逻辑契约可用 headless-logic，--fail-fast-unsupported 可在开跑前拦截能力错配。
+      node "${RUNTIME_DIR}/src/cli.mjs" run \
+        --artifact "${ARTIFACT_DIR}" \
+        --contract "${CONTRACT_PATH}" \
+        --provider browser-visual \
+        --fail-fast-unsupported \
+        --strict-mocks \
+        ${EXTRA_ARGS} \
+        --out mp-runs \
+        --junit mp-artifacts/junit-release.xml \
+        --pr-summary mp-artifacts/release-summary.md \
+        > mp-artifacts/release-run.json
+      RUN_DIR=$(node -e "const r=require('./mp-artifacts/release-run.json'); console.log(r.dir);")
+      cp "${RUN_DIR}/report.html" mp-artifacts/release-report.html
+      if [ -f "mp-artifacts/official-diff.json" ]; then
+        node "${RUNTIME_DIR}/src/cli.mjs" policy --run "${RUN_DIR}" --mode release --diff mp-artifacts/official-diff.json
+      else
+        node "${RUNTIME_DIR}/src/cli.mjs" policy --run "${RUN_DIR}" --mode release
+      fi
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - mp-artifacts/release-report.html
+      - mp-artifacts/release-summary.md
+    reports:
+      junit: mp-artifacts/junit-release.xml

@@ -1,0 +1,1 @@
+"use strict";Object.defineProperty(exports,Symbol.toStringTag,{value:"Module"});const e=require("./common/vendor.js");Math;const t={onLaunch(){this.globalData={framework:"uniapp-vue3",bootedAt:Date.now()}},onShow(){}};function o(){const o=e.createSSRApp(t),a=e.createPinia();return o.use(a),{app:o,pinia:a}}o().app.mount("#app"),exports.createApp=o;

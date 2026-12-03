@@ -1,0 +1,2 @@
+page { background: #ffffff; color: #0f172a; font-size: 14px; padding: 14px; }
+button { min-height: 44px; margin-top: 10px; }

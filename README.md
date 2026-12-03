@@ -1,0 +1,317 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/social-preview.png" alt="mp-headless-runtime — Playwright-grade headless E2E runtime & AI MCP Server for WeChat Mini Programs" width="100%" />
+</p>
+
+# `mp-headless-runtime`
+
+**微信小程序界的 Playwright + AI MCP 闭环验证引擎：免微信开发者工具、免扫码养肉鸡，Linux / macOS / Windows CI 直跑原生 / Taro / UniApp 真实编译产物，自带多端暗黑/大字 UX 矩阵、交互式 Report 2.0 与全链路零明文脱敏。**
+
+**简体中文** | [English](./README.en.md) · [更新日志](./CHANGELOG.md) · [交流讨论区](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+
+[![CI (三端矩阵)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
+[![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Version](https://img.shields.io/badge/version-0.18.0-0ea5e9.svg)](./CHANGELOG.md)
+[![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
+
+---
+
+> **为什么需要它？**
+> - **对前端与测试团队**：微信开发者工具没有 Linux 版、CI 自动化得养肉鸡且扫码登录态动辄掉线、官方 `miniprogram-automator` 跑近百条用例要近半小时；`mp-headless-runtime` 让你在 Linux CI 里 **5 分钟跑完 98 条用例（提速 5.4 倍）**，并输出带点击落点、状态 Diff 和大字模式溢出标注的交互式审批报告。
+> - **对 AI Coding 玩家（Cursor / Claude Code / Codex）**：Web 有 Playwright MCP，而 AI 写完小程序代码一直「看不见、点不了」；一行 `npx -y mp-headless-mcp` 给 AI 装上「小程序眼睛」，让它自己无头渲染、自己点按钮、自己看截图和 UX 审计并自动修复。
+>
+> `mp-headless-runtime` 直接以**只读方式**运行你**自有工程的真实编译产物**（**原生微信小程序**、**Taro 3/4 `dist/weapp`**、**UniApp Vue 2/3 `dist/build/mp-weixin`**），数秒覆盖约 90% 常规与洁净室桥接路由，并通过 `--provider hybrid` 将严格原生 / Skyline 路由自动分流至微信官方开发者工具（`miniprogram-automator`），与真机发版复验形成互补。
+
+### 一眼看懂：对比传统微信开发者工具自动化
+
+| 对比维度 | 官方 `miniprogram-automator` | `mp-headless-runtime` |
+|---|---|---|
+| **运行环境与登录态** | 依赖微信开发者工具 GUI + 扫码登录（CI 需养肉鸡且会掉线） | **免开发者工具、免登录** — Linux / macOS / Windows CI 纯命令行直跑 |
+| **实测回归速度** | 约 28 分 22 秒（真实 98 用例 Taro + Vue 3 工程） | **5 分 12 秒（提速 5.4 倍）**，支持多核并发池与 CI 分片 |
+| **首次上手成本** | 需手工配 CLI 端口、登录与用例脚手架 | **`npx mp-headless init`** — 30 秒自动识别项目、出 UX 报告与 `.spec.ts` |
+| **生态与组件库** | 官方模拟器 | 实测通过 **原生 / Taro 3&4 / UniApp Vue 2&3** + **`@vant/weapp`、`tdesign-miniprogram`、`weui-miniprogram`**（`0` `wx.*` 缺口） |
+| **多端与体验审计** | 单一模拟器视口 | 4 端矩阵同屏对比（**iPhone SE / 15 Pro / 暗黑 / 22px 微信关怀大字版**）+ UX 体验评分卡 |
+| **AI 编程闭环** | 需人工切窗口查看结果 | 内置 **13 工具 MCP Server**（`npx -y mp-headless-mcp`，含实时 `mp_ux_audit` 与精简 `ai-summary.json`），让 Cursor / Claude Code 自己看截图、查 UX、修 Bug |
+| **企业安全与内网** | 需手工清洗日志 | **全链路 0 明文自动脱敏** + SHA-256 防篡改 `seal.json` 门禁 + 纯离线内网 `.zip` 包 |
+| **严格原生 / Skyline** | 官方模拟器 / 真机 | **`--provider hybrid`** 自动将严格原生/支付/Skyline 路由分流回官方工具 |
+
+---
+
+## 效果预览
+
+### 1. HTML Report 2.0 — 审批者业务总览 & UX 体验评分卡
+包含防事后篡改 SHA-256 封签结论、UX 综合体验评分（Lighthouse 风格按规则封顶扣分 + `setData` 峰值追踪）、被测产物指纹与实拍页面截图，全部内联为单个离线可打开的 `report.html`。
+
+![Report 2.0 审批与业务总览](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-overview.png)
+
+### 2. 交互式 Trace Viewer — 胶片时间轴、点击落点红点 & `setData` Diff
+逐步回放每一次交互：支持 **Before 点击前 / Action 落点（红色精准坐标标点） / After 点击后** 一键切换、单步 `setData` 状态变更 Diff、脱敏网络请求增量与 WXML 快照；同时支持 `--playwright-trace` 导出标准 `.zip`，可直接用 `npx playwright show-trace` 打开。
+
+![Report 2.0 交互式 Trace Viewer](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-trace-viewer.png)
+
+### 3. 多机型响应式、暗黑模式与微信关怀大字版矩阵（`matrix-report.html`）
+一次命令横跨 `iphone-se`、`iphone-15-pro`、`wechat-dark`、`wechat-large-font`（22px 微信关怀大字模式）同屏比对截图、耗时、溢出与 UX 分数，快速暴露大字版横向溢出与小屏截断问题。
+
+![多机型响应式矩阵报告](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/device-matrix.png)
+
+---
+
+## 核心能力亮点
+
+- **三栈真实产物与主流组件库只读保真（零 `node_modules` 魔改，`artifactBefore.sha256 === artifactAfter.sha256`）**：
+  - 全面覆盖 **原生小程序**、**Taro 3/4（`dist/weapp`）**、**UniApp Vue 2/3（`dist/build/mp-weixin`）**，并完成 **`@vant/weapp@1.11.7`**、**`tdesign-miniprogram@1.18.0`**、**`weui-miniprogram@1.5.6`** 实测验证（全部 `0` `wx.*` API 缺口），同时已在 15MB / 381 路由企业级生产包完成全量实战验证。
+  - 内置 WXML 注释清理（防止 `<include>` 内打断 `wx:if`/`wx:elif`/`wx:else` 链）、`<template data="{{a, b}}"/>` ES6 简写展开、WXS 分词级 `.constructor` 与 `getRegExp(pattern[, flags])` 语义对齐、Taro 动态/重复 `id` 与 `selectComponent('#id')` 同步、自定义组件宿主点击委派（Vant `bind:click` / TDesign `catch:tap`）、`virtualHost: true`（`display: contents`）与 `<block>` 文本几何投影、`<picker>` 原生 `change`/`detail`、`[hidden]` 显隐与命中穿透投影、UniApp Vue 3 作用域插槽 / `:class` 数组表达式 / `externalClasses`（`data-v-*`），以及 30+ 常用冷启动 `wx.*` API。
+- **Playwright 风格编程式测试框架（`mp-headless-runtime/test`、原生 `.spec.ts` / `.spec.mjs` & `npx mp-headless init`）**：
+  - **30 秒零配置上手（`npx mp-headless init`）**：自动识别编译产物与框架栈、自动兜底冷启动接口、立刻产出首页实拍 Report 2.0 + UX 体验体检报告，并生成可直接跑绿的 `mp-test.config.mjs` 与 `mp-tests/smoke.spec.{ts,mjs}`。
+  - 支持标准 JS/TS `.spec.ts` / `.spec.mjs`：`test`、`test.describe`、`beforeEach`/`afterEach`、`test.use`、`test.step`、`test.extend(...)` 自定义 Fixture、链式 `Locator`（`locator`、`getByText`、`getByPlaceholder`、`getByRole`、`.within`、`.first`、`.nth`、`.waitFor`、`.boundingBox`、`.screenshot`）、`page.waitForSelector`，以及自动重试断言 `expect(page)` / `expect(locator)`（`toHaveText`、`toHaveNoOverflow`、`toMatchScreenshot`、`toHaveCSS`、`toBeInViewport`、`toBeDisabled`、`toBeChecked`、`toHaveValue`、`toHaveAttribute`、`toPassUxAudit`）与 `expect.soft`。
+  - 支持 **`bootMode: 'entry-navigate' | 'direct'`**：默认 `entry-navigate` 先走 `app.json` 入口页生命周期（保留登录守卫与全局上下文初始化）再跳转业务路由；无需入口页初始化时可通过 `--boot-mode direct` 获得极致冷启动提速。
+- **洁净室原生组件桥接 & `--provider hybrid` 双引擎自动分流**：
+  - MIT 洁净室桥接 `<canvas type="2d">` / 旧版 `<canvas>`（在 Chromium 原生 Skia `<canvas>` 逐条重放真实像素 + `wx.canvasToTempFilePath`）、`<map>`（`wx.createMapContext` + 实时 SVG 点线圆投影）、`<video>`（状态机 + 弹幕 + 离线播放器 UI），以及 Skyline `wx.worklet` / `applyAnimatedStyle` 防崩溃垫片。
+  - `--provider hybrid`（`--hybrid-policy smart|strict`、`--hybrid-fallback`）按路由风险自动将常规与桥接页分流至本地高速无头引擎，将严格原生/硬件/支付/Skyline 路由（`camera`、`live-player`、`plugin://`、`renderer: "skyline"`、`wx.requestPayment`）自动路由到微信官方开发者工具（`miniprogram-automator`），最终合并产出统一封签的 **`PASS_HYBRID`** 报告。
+- **多端矩阵、小程序专项 UX 审计与 Report 2.0**：
+  - 复用 `playwright-core` 内置 `devices`、`colorScheme`、`locator.screenshot()`、`locator.boundingBox()` 与原生 `context.tracing`（`--playwright-trace`）。
+  - 内置 8 款微信/移动端预设（`mp-headless devices`：`iphone-15-pro`、`iphone-se`、`iphone-se-compact`、`android-360`、`pixel-7`、`ipad-mini`、`wechat-dark`、`wechat-large-font`）。
+  - 自动化小程序 UX 审计（`--ux-audit` / `expect(page).toPassUxAudit()`）：热区尺寸、WCAG 对比度、极小字号、安全区/吸底遮挡、裂图/拉伸、无障碍名称、`setData` 单次体积（>256KB）与高频突发、`tap` 响应延迟与死点击检测，采用 Lighthouse 风格按规则封顶计分。
+- **真多核并行池与 CI 分片归并**：
+  - `--concurrency N`（多进程 Worker 池 + Chromium 复用）、`--retries N`（`FLAKY` 归类 + `--fail-on-flaky`）、`expectedFail`（已知缺口标记与过期治理）、`--shard K/N` + SHA-256 验签合并 `merge-reports`、JUnit XML 与 `pr-summary.md`。
+- **AI 原生 MCP Server（13 工具，95%+ Token 压缩 + `ai-summary.json`）**：
+  - 零额外依赖 stdio JSON-RPC 2.0 MCP 服务（`mp-headless-mcp` / `node src/cli.mjs mcp`）：`mp_launch`（温热缓存池 + LRU/TTL 内存治理）、`mp_snapshot`（语义 WXML 树与稳定 `[ref=e1]`）、`mp_act`、`mp_inspect_state`、`mp_network`、`mp_screenshot`、**`mp_ux_audit`（实时 DOM/对比度/热区/setData UX 体检与修复建议）**、`mp_mock`、`mp_diagnose`（一键白屏与缺 Mock 诊断）、`mp_export_contract`（交互轨迹一键冻结为回归契约）、`mp_verify_gate`（内置返回极简 `ai-summary.json` 供 AI 自愈）、`mp_inspect_artifact`、`mp_close`。
+- **防篡改质量门禁 & 全链路敏感信息脱敏**：
+  - `seal.json` 对被测产物、契约、结果、截图、Trace 全量 SHA-256 封签；支持只读 `gate` 复核与 `policy --mode pr|release` 两级放行策略。
+  - 全链路 0 明文自动脱敏覆盖 `results.json`、Trace（含 `stateDiff` / `pageData` / `networkDelta` / `diagnostics` / `wxml`）、`events.jsonl`、`assertions.csv`、`report.html`、`inspect` 与 MCP 输出，覆盖 Token、Cookie、`openid`/`union_id`/`sessionId`、手机号/卡号/证件号以及企业客户号与操作员号（`custNo`、`customerNo`、`custId`、`cifNo`、`acctNo`、`certNo`、`operNo`、`staffNo`、`empNo`，含嵌套/截断 JSON 字符串与控制台日志）。
+
+---
+
+## 快速上手（30 秒零配置体验）
+
+### 1. 安装并一键初始化（`init`）
+
+```bash
+# 在你的小程序工程中安装（需要 Node.js >= 22）
+npm install -D mp-headless-runtime
+
+# 自动探测编译产物（dist/weapp / dist/build/mp-weixin / 原生目录），
+# 立刻产出首页实拍 UX 体检报告（Report 2.0）并生成可直接跑绿的起步用例！
+npx mp-headless init
+
+# 立即运行生成的起步测试
+npx mp-headless test --config mp-test.config.mjs
+```
+
+> **手头暂时没有小程序项目？10 秒本地试玩内置 Taro 示例：**
+> ```bash
+> git clone https://github.com/Wangjian-damon/mp-headless-runtime.git && cd mp-headless-runtime && npm ci
+> node src/cli.mjs run --artifact fixtures/taro-app/dist/weapp --contract fixtures/contracts/taro-8ac.json --provider browser-visual --ux-audit --trace on --out runs
+> # 在浏览器打开 runs/<runId>/report.html 即可体验交互式 Report 2.0！
+> ```
+> 默认自动复用本机已安装的 Chrome / Edge（也可通过环境变量 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定路径），离线/内网机器无需额外交网下载 Playwright 浏览器。
+
+### 2. 探测任意编译产物并自动生成起步测试
+
+```bash
+npx mp-headless inspect \
+  --artifact dist/weapp \
+  --generate-contract /tmp/starter.json \
+  --generate-spec /tmp/starter.spec.mjs
+```
+
+`inspect` 会自动扫描页面、分包、原生组件风险画像、静态 `wx.*` API 缺口，并输出去重后的 **`startupSummary`**（冷启动缺失 Mock 接口汇总、`suggestedStartupMocks` 模板与大 WXML 页面耗时提示）。
+
+### 3. 编写并运行 Playwright 风格测试（`mp-headless-runtime/test`）
+
+```js
+import { test, expect } from 'mp-headless-runtime/test';
+
+test.describe('工单审批主干流程', () => {
+  test.beforeEach(async ({ mp }) => {
+    await mp.mockRequest(/\/orders\?/, {
+      items: [
+        { id: 'WO-101', title: '核心网关扩容', status: 'pending', priority: 'high', amount: 8800, owner: '陈工' }
+      ]
+    });
+    await mp.mockRequest(/\/orders\/approve/, { ok: true }, { method: 'POST' });
+  });
+
+  test('快速审批工单并校验排版与 UX 体验', { ac: 'AC-01' }, async ({ page }) => {
+    await expect(page).toHaveText('WO-101 · 核心网关扩容');
+
+    await test.step('执行快速审批', async () => {
+      await page.getByText('快速审批 WO-101').tap();
+      await expect(page).toHaveToast('已快速审批 WO-101');
+      await expect(page).toHaveRequest('/orders/approve', { method: 'POST', bodyContains: { id: 'WO-101' } });
+    });
+
+    await expect(page).toHaveNoOverflow();
+    await expect(page).toPassUxAudit({ minScore: 70, maxErrors: 0 });
+  });
+});
+```
+
+执行并输出 Report 2.0、UX 审计与原生 Playwright `.zip` Trace：
+
+```bash
+npx mp-headless test \
+  --artifact dist/weapp \
+  --spec path/to/approval.spec.mjs \
+  --provider browser-visual \
+  --ux-audit \
+  --trace retain-on-failure \
+  --playwright-trace \
+  --out runs
+```
+
+### 4. 多端响应式 / 暗黑 / 关怀大字矩阵（`--devices`）
+
+```bash
+# 查看内置微信与移动端机型预设
+npx mp-headless devices
+
+# 一次运行 4 端矩阵并生成 matrix-report.html
+npx mp-headless test \
+  --artifact dist/weapp \
+  --spec path/to/approval.spec.mjs \
+  --devices iphone-se,iphone-15-pro,wechat-dark,wechat-large-font \
+  --ux-audit \
+  --out runs
+```
+
+### 5. 双引擎混合自动分流（`--provider hybrid`）
+
+```bash
+# smart 策略：常规与 canvas/map/video 走本地无头；严格原生/Skyline 自动路由官方 IDE（支持无 IDE 降级）
+npx mp-headless test \
+  --artifact fixtures/native-hybrid-demo \
+  --spec fixtures/contracts/hybrid-eval.spec.mjs \
+  --provider hybrid \
+  --hybrid-policy smart \
+  --hybrid-fallback \
+  --ux-audit \
+  --trace on \
+  --out runs
+```
+
+### 6. 接入 AI Coding Agent（MCP Server）
+
+在 **Claude Code**、**Cursor**、**Codex**、**Windsurf** 或 **Antigravity** 中添加 MCP 配置：
+
+```json
+{
+  "mcpServers": {
+    "miniprogram": {
+      "command": "npx",
+      "args": ["-y", "mp-headless-mcp"]
+    }
+  }
+}
+```
+
+> 零外网 / 离线内网环境请改为指向本地安装路径：`"command": "node", "args": ["/path/to/mp-headless-runtime/src/mcp/index.mjs"]`。
+
+典型 AI 自主验证闭环：
+1. `mp_launch({ artifact: "./dist/weapp", provider: "browser-visual", mocks: [...] })` → 返回 `sessionId` 与带 `[ref=e1]` 标识的语义快照。
+2. `mp_act({ sessionId, action: "tap", ref: "e4" })` → 返回增量快照与新触发的 `wx.request`。
+3. `mp_diagnose({ sessionId })` → 一键定位白屏、未匹配 Mock、异常报错根因。
+4. `mp_screenshot({ sessionId, layoutCheck: "noHorizontalOverflow" })` → 返回实拍 PNG 与布局结论。
+5. `mp_export_contract({ sessionId, outPath: "./tests/flow.json" })` → 将探索轨迹直接固化为回归契约。
+6. `mp_verify_gate({ artifact: "./dist/weapp", contractPath: "./tests/flow.json", strictMocks: true })` → 产出 `seal.json` 与 `report.html`。
+
+### 7. 契约回归、交互录制、CI 分片与只读门禁
+
+```bash
+# 多核并发跑冻结契约 + 失败重试 + 失败留痕 Trace + 严格 Mock
+npx mp-headless run \
+  --artifact dist/weapp \
+  --contract tests/contract.json \
+  --provider browser-visual \
+  --concurrency 4 \
+  --retries 1 \
+  --trace retain-on-failure \
+  --strict-mocks \
+  --out runs
+
+# CI 多机分片与加密验签归并
+npx mp-headless run --artifact dist/weapp --contract contract.json --shard 1/2 --out runs
+npx mp-headless run --artifact dist/weapp --contract contract.json --shard 2/2 --out runs
+npx mp-headless merge-reports --runs runs/<shard-1-id>,runs/<shard-2-id> --out runs
+
+# 交互式 Chromium 录制器（点选页面自动生成 contract.json + JS spec）
+npx mp-headless record --artifact dist/weapp --out recorded.json --spec recorded.mjs
+
+# 只读 SHA-256 门禁复核与两级放行策略
+npx mp-headless gate --run runs/<run-uuid> --strict-mocks
+npx mp-headless policy --run runs/<run-uuid> --mode pr
+
+# 从源码仓库运行工程静态检查与全部自动化回归测试（24 个测试集 / 77 项用例）
+npm run check && npm test
+```
+
+---
+
+## 已实测兼容的框架与主流公开组件库
+
+| 框架 / 组件库 | 实测版本 | 状态 | 验证范围 |
+|---|---|---|---|
+| **原生微信小程序** | 标准 `app.json` + `miniprogram_npm` | 已验证 | WXML / WXS / `<template>` 简写 / 分包 / 自定义组件 |
+| **Taro** | `3.5.7`（Vue 3，15MB / 381 路由）与 `4.3`（React TS） | 已验证 | 动态/重复 `id`、`selectComponent('#id')`、原生 `<picker>` |
+| **UniApp** | Vue 3（Vite + Pinia + easycom）与 Vue 2 | 已验证 | 作用域插槽、`:class` 数组、`virtualHost`、`externalClasses`、Vue 状态摘要 |
+| **`@vant/weapp`** | `1.11.7` | 已验证（`0` `wx.*` 缺口） | `van-nav-bar`、`van-tabs`、`van-cell`、`van-field`、`van-switch`、`van-button`（`bind:click`）、`van-popup` |
+| **`tdesign-miniprogram`** | `1.18.0` | 已验证（`0` `wx.*` 缺口） | `t-navbar`、`t-tabs`、`t-cell`、`t-switch`、`t-tag`、`t-button`（`virtualHost: true`、`boundingBox`、元素截图） |
+| **`weui-miniprogram`** | `1.5.6` | 已验证（`0` `wx.*` 缺口） | `mp-navigation-bar`、`mp-cells`、`mp-badge`、`mp-dialog`（`<template>` 简写）、`mp-toptips` |
+
+---
+
+## 诚实能力与保真边界矩阵
+
+| 能力项 | `headless-logic` | `browser-visual` | `hybrid` | `official-ide` |
+|---|---|---|---|---|
+| 原生 / Taro / UniApp 逻辑、WXML、WXS、`selectComponent`、路由栈、`wx.request` Mock、Storage、Toast/Modal | 完整支持 | 完整支持 | 完整支持 | 完整支持 |
+| Chromium DOM/WXSS 投影（`rpx->px` 含内联 `style` 与 `<rich-text>`、`[hidden]`、`<image mode>`、`styleIsolation: "shared"`、`externalClasses`、`:host`、本地资源、TabBar、Lazy Sync）、命中可点击校验、溢出/遮挡/截断、遮罩 `visualDiff`、UX 审计、多机型矩阵 | `UNSUPPORTED`（诚实报错；CI 推荐加 `--fail-fast-unsupported`） | 完整支持（DOM 投影） | 完整支持（无头路由） | 官方模拟器 |
+| `<canvas type="2d">`、`<map>`（`MapContext`）、`<video>`（`VideoContext`）、Skyline `wx.worklet` | 逻辑垫片 + 风险提示 | 洁净室 Skia / SVG / 播放器 UI 投影 + 风险提示 | `smart`：本地桥接<br/>`strict`：自动分流 `official-ide` | 官方模拟器 |
+| 严格原生组件（`camera`、`live-player`、`live-pusher`、`web-view`、`plugin://`）、真实 `wx.login` / `wx.requestPayment`、Skyline 原生渲染 | 风险路由提醒 | 风险路由提醒 | 自动分流 `official-ide`（可选 `--hybrid-fallback`） | 官方模拟器 / 真机 |
+
+### 使用说明与最佳实践
+- **冷启动模式（`--boot-mode`）**：默认 `entry-navigate`（先执行 `app.json` 入口页，确保登录守卫与全局上下文生效后再跳转目标路由）；若确认无需入口页逻辑，可通过 `--boot-mode direct` 或单用例 `bootMode: 'direct'` 开启直达模式以进一步提速。
+- **UX 审计覆盖范围**：传入 `--ux-audit`（CLI）或 `uxAudit: true`（API / 多端矩阵）时，所有用例都会在结束前自动产出 UX 评分；若需在用例内卡阈值，调用 `await expect(page).toPassUxAudit(...)`。
+- **超大渲染树（编译后 WXML > 500KB）**：针对异步渲染/解析组件，优先使用 `await page.waitForSelector('#parser', { timeout: 20000 })` 或设置 `initialSettleMs >= 20000`；需注意 `waitForSelector` 仅等待组件 WXML/DOM 挂载与可见，不会替代业务侧 `init()` 调用（纯 `$nextTick` 产物仍需应用侧轮询初始化）。
+- **产物完整性**：门禁封签会对整个产物目录做 SHA-256 校验，请勿在运行期间向被测编译产物目录内写入任何自定义临时文件。
+
+---
+
+## 零外网离线部署包（企业内网）
+
+```bash
+npm run pack:offline
+```
+
+一键打包 `dist-offline/mp-headless-runtime-offline-v0.18.0.zip`（与 `.tar.gz`），内含：
+- 零外网 `npm-cache/`（构建时已自动验证纯离线安装）
+- `LICENSES.json` 与全量 `SHA256SUMS.txt`
+- `ci-templates/`（GitHub Actions、GitLab CI、Jenkins）
+- `pilot-kit/`（AI 编码工作流集成 Prompt、试点规则书、评测打分卡）
+- 跨平台离线安装与验收脚本（`install-offline.sh`、`install-offline.ps1`、`verify-windows.ps1`）
+
+---
+
+## 公开路线图与社区交流
+
+- [x] 原生 / Taro 3&4 / UniApp Vue 2&3 只读编译保真（零 `node_modules` 魔改）
+- [x] `@vant/weapp`、`tdesign-miniprogram`、`weui-miniprogram` 三大主流组件库实战通过
+- [x] 30 秒 `npx mp-headless init`、原生 `.spec.ts`、4 端 UX 矩阵、Report 2.0、12 工具 MCP Server
+- [x] 全链路 0 明文敏感脱敏、SHA-256 防篡改质量门禁、零外网企业离线包
+- [ ] 扩展更多公开生态组件库验证（`wot-design-uni`、`uview-plus`、`nutui-taro`）— [提交组件库兼容需求](https://github.com/Wangjian-damon/mp-headless-runtime/issues/new?template=compat_request.yml)
+- [ ] 视觉基线对比审批 CLI（`--update-snapshots` 交互式 Diff 复核）
+- [ ] 官方封装 GitHub Action（`setup-mp-headless`）与 PR 评论摘要卡片
+
+欢迎参与反馈、共建生态或分享你的 CI / AI 编程实践：
+- **使用答疑与经验交流**：[GitHub Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+- **Bug 反馈与组件库适配申请**：[GitHub Issues](https://github.com/Wangjian-damon/mp-headless-runtime/issues)
+- **安全漏洞披露**：见 [SECURITY.md](./SECURITY.md)
+
+---
+
+## 贡献、独立声明与开源协议
+
+- 研发原则、目录架构与本地调试流程见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+- 社区行为准则、安全政策与完整变更记录见 [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)、[SECURITY.md](./SECURITY.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+- **独立开源项目与使用边界声明**：`mp-headless-runtime` 是基于 MIT 协议的独立开源开发测试工具，与腾讯或微信无官方关联、背书或赞助关系。本仓库不包含任何微信专有运行时、闭源基础库或开发者工具二进制文件，全部无头能力均基于公网 MIT 开源依赖（`@mpcore/simulator`、`playwright-core`）及官方开源的 `miniprogram-automator` 以洁净室方式构建。本工具仅用于开发者及团队在本地/CI 阶段测试自有小程序编译产物，定位于与微信官方开发者工具及真机发版前复验形成互补，而非替代。
+- 基于 [MIT](./LICENSE) 协议开源。

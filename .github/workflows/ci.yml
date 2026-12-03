@@ -1,0 +1,60 @@
+name: CI (3-Stack Cross-Platform Matrix)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} · Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium (Playwright-core)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            npx playwright-core install --with-deps chromium
+          else
+            npx playwright-core install chromium
+          fi
+
+      - name: Engineering lint, export parity & architecture guardrails
+        run: npm run check
+
+      - name: TypeScript declaration (.d.ts) check
+        run: npx --yes -p typescript@5.8 tsc --noEmit --skipLibCheck --target ES2022 --module NodeNext --moduleResolution NodeNext types/index.d.ts types/test.d.ts types/mcp.d.ts
+
+      - name: Runtime doctor check
+        run: npm run doctor
+
+      - name: Run full 3-stack test suite (offline-safe across OSes)
+        shell: bash
+        run: |
+          TEST_FILES=$(ls tests/*.test.mjs | grep -v e05-e06-identity-mutation.test.mjs)
+          node --test --test-concurrency=1 $TEST_FILES
+
+      - name: Quick 3-stack benchmark smoke (Native + Taro + UniApp Vue 3)
+        run: node scripts/run-benchmarks.mjs --quick --no-write
+
+      - name: Verify npm package tarball cleanliness
+        run: npm pack --dry-run

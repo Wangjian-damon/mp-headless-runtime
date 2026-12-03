@@ -1,0 +1,10 @@
+{
+  "miniprogramRoot": "./",
+  "projectname": "native-demo",
+  "appid": "touristappid",
+  "setting": {
+    "es6": true,
+    "minified": false
+  },
+  "compileType": "miniprogram"
+}

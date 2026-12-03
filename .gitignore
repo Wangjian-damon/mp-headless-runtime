@@ -1,0 +1,10 @@
+node_modules/
+fixtures/taro-app/node_modules/
+fixtures/uniapp-vue3-app/node_modules/
+.swc/
+/runs/
+/report/
+/dist-offline/
+/acceptance-*/
+.DS_Store
+*.log

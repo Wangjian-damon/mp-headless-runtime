@@ -1,0 +1,9 @@
+<view class="container">
+  <text class="title">原生首页</text>
+  <text class="counter" data-testid="counter">{{count}}</text>
+  <text class="sentinel" data-testid="sentinel">{{sentinel}}</text>
+  <text class="remote" data-testid="remote">{{remoteTitle}}</text>
+  <button class="btn-inc" bindtap="onInc">增加</button>
+  <button class="btn-fetch" bindtap="onFetch">拉取数据</button>
+  <button class="btn-detail" bindtap="onOpenDetail">进入详情</button>
+</view>

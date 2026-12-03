@@ -1,0 +1,71 @@
+name: Bug Report / 问题反馈
+description: Report a crash, fidelity gap, or unexpected test failure / 报告崩溃、渲染保真差异或测试异常
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the fields below so we can reproduce and fix it quickly.
+        感谢反馈问题！请尽量填写以下信息，便于我们快速复现并修复（切勿粘贴真实生产 Token、手机号、客户号或敏感源码）。
+  - type: dropdown
+    id: stack
+    attributes:
+      label: Mini Program Stack / 小程序技术栈
+      options:
+        - Native WeChat Mini Program (原生小程序)
+        - Taro 3 / 4 (Vue 3)
+        - Taro 3 / 4 (React)
+        - UniApp (Vue 3)
+        - UniApp (Vue 2)
+        - Other (其他)
+    validations:
+      required: true
+  - type: checkboxes
+    id: ui-libs
+    attributes:
+      label: UI Component Library / 使用的组件库
+      options:
+        - label: "@vant/weapp"
+        - label: "tdesign-miniprogram"
+        - label: "weui-miniprogram"
+        - label: "wot-design-uni / uView / other"
+        - label: "None / Custom components only (无 / 纯自研组件)"
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider / 运行引擎
+      options:
+        - browser-visual
+        - headless-logic
+        - hybrid
+        - official-ide
+        - MCP Server (mp-headless-mcp)
+        - CLI (init / inspect / gate)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与预期行为
+      placeholder: Describe what you expected vs. what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction / 最小复现步骤与命令
+      placeholder: |
+        1. Command executed (e.g. `npx mp-headless test ...`)
+        2. Minimal WXML / WXSS / spec snippet (sanitized)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment (`npx mp-headless doctor` output) / 环境信息
+      render: text
+      placeholder: |
+        Paste output of `npx mp-headless doctor` (OS, Node version, runtime version, browser).
+    validations:
+      required: false

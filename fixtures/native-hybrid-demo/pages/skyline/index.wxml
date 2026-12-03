@@ -1,0 +1,5 @@
+<view class="skyline-page">
+  <text class="sky-val">Worklet:{{val}}</text>
+  <camera class="cam" device-position="back"></camera>
+  <button class="btn-run" bindtap="onRun">运行动画</button>
+</view>

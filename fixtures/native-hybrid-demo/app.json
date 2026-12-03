@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "pages/normal/index",
+    "pages/canvas/index",
+    "pages/map/index",
+    "pages/video/index",
+    "pages/skyline/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "Native & Hybrid Demo"
+  }
+}

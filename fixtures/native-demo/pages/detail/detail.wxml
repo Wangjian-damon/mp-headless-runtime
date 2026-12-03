@@ -1,0 +1,6 @@
+<view class="detail">
+  <text class="detail-title">详情页</text>
+  <text data-testid="detail-id">ID: {{itemId}}</text>
+  <text data-testid="detail-count">计数: {{fromCount}}</text>
+  <button bindtap="onBack">返回</button>
+</view>

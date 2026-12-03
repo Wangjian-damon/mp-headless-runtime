@@ -1,0 +1,4 @@
+<view class="u-detail">
+  <text class="detail-id">订单详情:{{orderId}}</text>
+  <button bindtap="goBack">返回列表</button>
+</view>

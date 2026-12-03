@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "pages/index/index",
+    "pages/detail/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "UniApp 订单中心"
+  },
+  "usingComponents": {
+    "uni-badge": "/components/uni-badge/uni-badge"
+  }
+}

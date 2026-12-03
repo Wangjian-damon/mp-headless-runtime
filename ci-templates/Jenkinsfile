@@ -1,0 +1,92 @@
+// 企业内网 Jenkins Declarative Pipeline 模板（支持 PR 10 条快速冒烟 + 夜间定时全量回归）
+// 兼容 Linux / macOS / Windows Agent（Windows Agent 可将 sh 替换为 bat/pwsh）
+pipeline {
+  agent any
+
+  // 每日凌晨 02:00 自动触发夜间全量回归；日常 PR/手动构建默认跑冒烟（SMOKE）
+  triggers {
+    cron('H 2 * * *')
+  }
+
+  parameters {
+    choice(name: 'SUITE_SCOPE', choices: ['smoke', 'full'], description: 'smoke: 10 条核心主链路冒烟 (~1分钟); full: 全量契约回归 (夜间/发版)')
+    booleanParam(name: 'SHADOW_MODE', defaultValue: true, description: '影子模式：仅生成审批报告不阻断构建')
+    choice(name: 'GATE_MODE', choices: ['pr', 'release'], description: '策略门禁级别：pr（日常合入）或 release（正式发版）')
+  }
+
+  environment {
+    ARTIFACT_DIR = 'dist/weapp'
+    CONTRACT_PATH = 'tests/mp-contract.json'
+    REPLAY_MOCKS = '' // 可选：离线回放 mock 文件路径，例如 tests/mocks-combined.json
+    SMOKE_CASES = 'TC01,TC02,TC03,TC04,TC05,TC06,TC07,TC08,TC09,TC10'
+    RUNTIME_DIR = 'mp-headless-runtime'
+  }
+
+  stages {
+    stage('Runtime Doctor') {
+      steps {
+        sh 'node "${RUNTIME_DIR}/src/cli.mjs" doctor'
+      }
+    }
+
+    stage('Mini Program Quality Gate') {
+      steps {
+        script {
+          // 定时器（TimerTrigger）自动切换为全量回归；其余按参数执行
+          def isNightlyTimer = currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').size() > 0
+          def effectiveScope = isNightlyTimer ? 'full' : params.SUITE_SCOPE
+          echo "[mp-quality-gate] Running scope=${effectiveScope} (nightlyTimer=${isNightlyTimer}, shadow=${params.SHADOW_MODE})"
+
+          sh 'mkdir -p mp-artifacts'
+          def filterArg = (effectiveScope == 'smoke' && env.SMOKE_CASES) ? "--case ${env.SMOKE_CASES}" : ''
+          def mockArg = env.REPLAY_MOCKS ? "--replay-mocks ${env.REPLAY_MOCKS}" : ''
+          def concurrencyArg = effectiveScope == 'full' ? '--concurrency 4' : '--concurrency 2'
+
+          def runExit = sh(
+            script: """
+              node "${RUNTIME_DIR}/src/cli.mjs" run \\
+                --artifact "${ARTIFACT_DIR}" \\
+                --contract "${CONTRACT_PATH}" \\
+                --provider browser-visual \\
+                --fail-fast-unsupported \\
+                ${concurrencyArg} \\
+                --strict-mocks \\
+                ${filterArg} \\
+                ${mockArg} \\
+                --out mp-runs \\
+                --junit mp-artifacts/junit.xml \\
+                --pr-summary mp-artifacts/pr-summary.md \\
+                > mp-artifacts/run-result.json
+            """,
+            returnStatus: true
+          )
+          def runDir = sh(
+            script: 'node -e "const r=require(\'./mp-artifacts/run-result.json\'); console.log(r.dir || \'\');"',
+            returnStdout: true
+          ).trim()
+          if (runDir) {
+            sh "cp '${runDir}/report.html' mp-artifacts/report.html"
+            sh "cp '${runDir}/assertions.csv' mp-artifacts/assertions.csv"
+            sh "cp '${runDir}/seal.json' mp-artifacts/seal.json"
+            def policyExit = sh(
+              script: "node \"${RUNTIME_DIR}/src/cli.mjs\" policy --run \"${runDir}\" --mode \"${params.GATE_MODE}\" > mp-artifacts/policy.json",
+              returnStatus: true
+            )
+            if (!params.SHADOW_MODE && (runExit != 0 || policyExit != 0)) {
+              error("Mini Program Quality Gate FAILED (scope=${effectiveScope}, runExit=${runExit}, policyExit=${policyExit})")
+            }
+          } else if (!params.SHADOW_MODE) {
+            error("Mini Program Quality Gate failed to produce run directory")
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      junit allowEmptyResults: true, testResults: 'mp-artifacts/junit.xml'
+      archiveArtifacts artifacts: 'mp-artifacts/**', allowEmptyArchive: true
+    }
+  }
+}

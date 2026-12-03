@@ -1,0 +1,139 @@
+# Changelog
+
+All notable changes to `mp-headless-runtime` are documented in this file.
+
+## [0.18.0] - 2026-12-03
+
+### Added (Public Readiness, 30-Second Onboarding & Ecosystem Compatibility)
+- **30-Second Zero-Config Onboarding (`npx mp-headless init`, `src/core/init.mjs`)**:
+  - Auto-detects compiled Mini Program artifacts (`dist/weapp`, `dist/build/mp-weixin`, `unpackage/dist/build/mp-weixin`, `miniprogram`, or native root) and framework stack (`Taro`, `UniApp`, `Native WeChat`).
+  - Runs an immediate zero-crash entry-page visual smoke + UX audit (auto-stubbing unmocked startup APIs) and emits an instant Report 2.0 (`report.html`) preview + screenshot.
+  - Scaffolds immediately-runnable `mp-test.config.mjs` (with discovered startup endpoints redacted) and `mp-tests/smoke.spec.{mjs,ts}` without overwriting existing files unless `--force` is passed.
+- **Native `.spec.ts` / `.spec.mts` Support (`src/core/test-runner.mjs`)**:
+  - `discoverTestFiles` now discovers `*.spec.{mjs,ts,mts}` and `*.mp.test.{mjs,ts,mts}` automatically.
+  - Supports native Node >= 22.18 / 23+ TypeScript execution and transparent `module.stripTypeScriptTypes` fallback on Node 22.13–22.17.
+
+### Fixed (Verified Against `@vant/weapp@1.11.7`, `tdesign-miniprogram@1.18.0` & `weui-miniprogram@1.5.6`)
+- **Custom Component Host Tap Delegation (`src/providers/headless-logic.mjs`)**:
+  - Tapping a custom component host (`data-sim-component`, e.g. Vant `<van-button bind:click>`, `<van-switch>`, `<van-cell>`, TDesign `<t-button catch:tap>`, `<t-switch>`) via any locator (`selector`, `className`, `id`, `text`) now cleanly delegates to the inner interactive descendant while respecting component `disabled`/`loading` guards and avoiding double-firing.
+- **`display: contents` (`virtualHost: true`) & `<block>` Text Geometry (`src/providers/browser-visual.mjs`)**:
+  - Fixed `assertActionable`, `elementBoundingBox`, `elementScreenshot`, `elementState`, and `checkVisibility` for `virtualHost: true` custom components (TDesign, WeUI, UniApp Vue 3) and `<block>` text wrappers via rendered child union rects and DOM `Range.selectNodeContents()` measurement (eliminates false `ELEMENT_ZERO_SIZE` errors).
+- **WXML `<template is="..." data="{{a, b, ...c}}"/>` ES6 Shorthand Expansion (`src/core/fidelity-shims.mjs`)**:
+  - Expanded bare shorthand identifiers inside `<template data="{{...}}"/>` to `key: key` during read-only WXML normalization, fixing WeUI `<mp-dialog>` (title, buttons, fade-in overlay) and native Mini Program templates.
+- **Public UI Library `wx.*` API Shims (`src/core/fidelity-shims.mjs`)**:
+  - Added built-in shims for `wx.getUserProfile`, `wx.previewMedia`, `wx.createIntersectionObserver` (plus component/page `this.createIntersectionObserver()`), `wx.onMenuButtonBoundingClientRectWeightChange` / `off*`, `wx.onWindowResize` / `off*`, `wx.onAppShow` / `off*`, and `wx.onAppHide` / `off*` — achieving **0 `wx.*` API gaps** across `@vant/weapp@1.11.7`, `tdesign-miniprogram@1.18.0`, and `weui-miniprogram@1.5.6`.
+
+### Engineering & Architecture Hardening (P0 + P1)
+- **Process Lifecycle & Signal Cleanup (`src/core/lifecycle.mjs`)**:
+  - Added LIFO `SIGINT` / `SIGTERM` cleanup registry wired into CLI, multi-core worker pool (`worker-pool.mjs` / `worker-entry.mjs`), Chromium browser sessions (`browser-visual.mjs`), and interactive recorder (`recorder.mjs`) so `Ctrl+C` or CI timeouts never leave zombie Chromium or worker processes.
+- **MCP Server Bounded Session & Memory Governance (`src/mcp/session-manager.mjs`, `src/mcp/tool-schemas.mjs`)**:
+  - Added configurable `maxSessions` (default `8`, `MP_MCP_MAX_SESSIONS`) with LRU eviction, `sessionIdleTtlMs` (default `15m`, `MP_MCP_SESSION_TTL_MS`) periodic & on-demand reaping, and warm pool capacity/TTL caps to prevent long-lived AI coding agent OOMs.
+- **XSS Hardening (`src/core/report/report-client-script.mjs`, `src/core/html-report.mjs`, `src/core/recorder.mjs`)**:
+  - Replaced `innerHTML` step rendering in `recorder.mjs` with safe DOM APIs (`textContent`), moved `report.html` lightbox captions to escaped `data-caption` attributes, added `safeImgSrc()` URL guardrails, and escaped `<`, `>`, `&`, `\u2028`, `\u2029` inside embedded JSON `<script>` payloads.
+- **Actionable Missing-Browser Diagnostics & 100% `.d.ts` Parity**:
+  - Added `launchChromiumWithGuidance()` (`MP_BROWSER_NOT_FOUND`) with exact 1-line remediation instructions (`npx playwright-core install chromium`, `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, or `--provider headless-logic`).
+  - Added `types/mcp.d.ts`, completed `types/index.d.ts` exports, and verified all declarations with `tsc --noEmit`.
+- **AI Self-Healing Loop (`ai-summary.json` & MCP Tool #13 `mp_ux_audit`)**:
+  - Added `src/core/ai-summary.mjs` (`buildAiRunSummary`): every `runContract` / `runProgrammaticTests` run automatically writes a compact, fully-redacted `ai-summary.json` (failures, unmatched requests, top UX issues, `nextActions`) alongside `results.json` & `seal.json`; `mp_verify_gate` also returns it inline.
+  - Added MCP tool #13 **`mp_ux_audit`** so Cursor / Claude Code / Codex can run live UX audits (with actionable CSS/WXML suggestions and optional inline PNG) inside active `browser-visual` sessions.
+- **Human Report 2.0 & UX Audit Calibration**:
+  - Added a one-stop **Failure Root-Cause Diagnosis Card** (`fail-triage-card`) at the top of failing developer cases in `report.html` (failed step expected vs. actual, unhandled rejection, unmatched requests, severe UX blockers, stack trace, and failure-frame screenshot).
+  - Applied WCAG 2.1 SC 1.4.3 incidental-text exemption in `src/core/ux-audit.mjs` so placeholder hints and disabled controls do not produce false `color-contrast` / `tap-target-size` noise while active low-contrast text remains strictly caught.
+- **Simulator Adapter Seam & Modular Decomposition**:
+  - Isolated all upstream `@mpcore/simulator` and `@mpcore/test` imports into the single `src/core/simulator-adapter.mjs` boundary.
+  - Modularized all 7 large core files into cohesive domain submodules (`src/core/shims/*`, `src/core/native-shims/*`, `src/core/runner/*`, `src/core/report/*`, `src/providers/visual/*`, `src/mcp/*`), deduplicated shared matchers & sealed-evidence writers, and added zero-dependency `npm run check` (`scripts/check-engineering.mjs`) enforced in CI.
+
+## [0.17.2] - 2026-12-02
+
+### Fixed (Zero-Plaintext Redaction Hardening)
+- **P1 — Zero-Plaintext Redaction Across All Evidence Files**:
+  - Extended `src/core/redaction.mjs` sensitive key registry with operator/employee identifiers (`operNo`, `oper_no`, `operatorNo`, `operatorId`, `staffNo`, `empNo`, `tellerNo`, `clerkNo`, `cifId`, `ecifId`, `acctId`, `wxId`, `wechatId`, `realName`) while preserving zero false positives on benign keys (`sid`, `uid`, `genuine`, `detail`, `author`, `acct`, `orderId`).
+  - Added strictly O(n) `redactInlineSensitivePatterns()` so secrets embedded inside truncated JSON strings, prefixed console logs, `util.inspect` single-quoted objects, double-escaped JSON (`\"open_id\":\"...\"`), numeric sensitive fields (`"operNo": 1000000001`), WXML attributes, or URL query strings inside arbitrary text are always scrubbed—even past object nesting depth limits.
+  - Added per-run **value-based taint scrubbing** (`collectSensitiveValues()` + `extraSecretValues`): secret identifiers observed under sensitive keys in raw network/storage/replay-mock/route data are automatically scrubbed even if app code copies them into minified or anonymous keys (such as Taro virtual DOM `cn/v` nodes, `oid`, or console messages).
+  - Fixed shared DAG reference handling in `redactSensitiveData()` (`seen` active ancestor stack backtracking instead of permanent visited set) so non-circular shared objects are never mislabeled `[Circular]`.
+  - Upgraded `redactNetworkLogEntry()` to redact every property on network log entries (not only 6 named fields) and added `redactForEvidence()` as a final defense-in-depth sweep across `results.json`, `traces/*.json`, `events.jsonl`, `assertions.csv`, `manifest.json` (`unmatchedRequestsSummary`), `report.html`, `inspect` CLI output, and MCP `mp_inspect_state`/`mp_diagnose` responses (including `diagnostics`, `unhandledRejections`, `extractedVars`, `routeAssert` queries, and `wxml` snapshots).
+
+### Documentation
+- Clarified that `waitForSelector` observes WXML/DOM mounting/visibility only and does not trigger application-side `init()` loops (unpolled `$nextTick` async form parsers still require app-side initialization polling).
+
+## [0.17.1] - 2026-12-02
+
+### Fixed (Large-Scale Enterprise Field Acceptance Fixes)
+- **P0 — Cold Boot Semantics (`bootMode: 'entry-navigate' | 'direct'`)**:
+  - Restored `v0.13` entry-page lifecycle semantics by default (`bootMode: 'entry-navigate'`): cold boot launches `app.json`'s `entryPagePath`/`pages[0]` first (running entry-page login guards & global context initialization) before navigating to each case's `route`.
+  - Preserved fast direct launch as opt-in `--boot-mode direct` (CLI, `mp-test.config.mjs`, contract-level, or case-level `bootMode: 'direct'`).
+- **P1 — `<view hidden="true">` Visual & Hit-Test Projection**:
+  - Added `[hidden]:not([hidden="false"]):not([hidden="0"]) { display: none !important; }` and stripped falsy `hidden="false"`/`hidden="0"` attributes in `browser-visual.mjs`, preventing hidden modal overlays/masks from polluting screenshots, UX audits, or click hit-testing.
+- **P1 — Expanded Enterprise Customer ID Redaction**:
+  - Extended `src/core/redaction.mjs` to redact `custNo` / `customerNo` / `custId` / `customerId` / `cifNo` / `ecifNo` / `acctNo` / `accountNo` / `certId` / `certNum` across request/response bodies (including nested JSON strings), `pageData`, `stateDiff` in trace files, and `report.html`.
+- **P1 — Failing Attempt Trace Screenshot Preservation (`step0-initial.png`)**:
+  - Fixed `src/core/test-runner.mjs` so temporary trace files are only pruned on superseded intermediate retry attempts (`attempt < maxRetries`) and never deleted on the final failing attempt, preventing gate `INVALID_OR_MISSING_EVIDENCE` errors on failing runs.
+- **P1 — Lighthouse-Style Per-Rule Capped UX Scoring**:
+  - Upgraded `src/core/ux-audit.mjs` to cap penalty per repeated rule so large multi-hundred-field forms retain informative 0–100 UX scores instead of collapsing to `0`; unaudited matrix cells now explicitly display `UX N/A`.
+- **Report 2.0 Inline `<script>` Escaping Fix**:
+  - Fixed template-literal single-quote escaping in `src/core/html-report.mjs` (`renderTraceInspector` Before/Action/After & lightbox handlers) and added automated JS syntax validation (`new Function(...)`) in `tests/v17-ui-ux-report.test.mjs`.
+
+### Added
+- **P2 — First-Class `waitForSelector` (`page.waitForSelector`, `locator.waitFor`, contract `waitForSelector`)**:
+  - Deterministic polling for async/large-tree component mounting (e.g. `#parser` on 2.7MB Taro forms; supports `state: 'attached' | 'visible' | 'hidden' | 'detached'` and `timeout`).
+- **P2 — `inspect` Deduplicated `startupSummary`**:
+  - Summarizes cold-start unmocked endpoints (`topEndpoints` + ready-to-paste `suggestedStartupMocks`), Top 5 deduplicated `unhandledRejections` / `diagnostics` causes, and automatic large-WXML timing hints.
+- **P2 — Reusable `fixtures/native-hybrid-demo` + `fixtures/contracts/hybrid-eval.spec.mjs`**:
+  - Bundled into the offline kit for one-command verification of `--provider hybrid` (`smart` & `strict` policies) and official IDE fallback flows.
+
+### Operational Notes
+- **Boot Mode**: Default is `entry-navigate` (entry page boots first); pass `--boot-mode direct` when entry-page lifecycles are not required for maximum speed.
+- **UX Audit Scope**: Passing `--ux-audit` (CLI) or `uxAudit: true` (API/matrix) automatically audits every executed case at teardown; `expect(page).toPassUxAudit(...)` enforces threshold gating inline.
+- **Large Render Trees (>500KB WXML)**: Prefer `page.waitForSelector('#parser', { timeout: 20000 })` or `initialSettleMs >= 20000` when testing unpolled `$nextTick` async form parsers.
+
+## [0.17.0] - 2026-12-02
+
+### Added
+- **Clean-Room Native Component Bridges (`src/core/native-component-shims.mjs`, `src/providers/browser-visual.mjs`)**:
+  - **Canvas 2D + Legacy Canvas Chromium Bridge**: Intercepts `wx.createSelectorQuery().select(...).fields({ node: true, size: true })`, `wx.createOffscreenCanvas`, `wx.createCanvasContext`, and `wx.canvasToTempFilePath({ canvas })`; replays 2D commands (gradients, arcs, paths, images, text, transforms) directly on Chromium's native HTML5 `<canvas>` (Skia) for real pixel screenshots.
+  - **MapContext + SVG Projection**: Added clean-room `wx.createMapContext` (`getCenterLocation`, `getRegion`, `getScale`, `moveToLocation`, `includePoints`, `translateMarker`, `addMarkers`, `removeMarkers`, `bindregionchange`/`bindmarkertap`) and live Chromium SVG map projection (`markers`, `polyline`, `circles`).
+  - **Enhanced VideoContext State Machine**: Added `playbackRate`, `sendDanmu`, `seekcomplete`, virtual `timeupdate` & `ended` loop with teardown cleanup, and offline `<mp-video>` player UI projection.
+  - **Skyline `wx.worklet` Anti-Crash Shim**: Added clean-room `wx.worklet` (`shared`, `derived`, `runOnUI`, `runOnJS`, `timing`, `spring`, `decay`, `Easing`), `wx.getSkylineInfoSync`, and `applyAnimatedStyle`/`clearAnimatedStyle` fallbacks.
+- **Hybrid Dual-Engine Auto-Routing (`--provider hybrid`, `src/providers/hybrid.mjs`, `src/core/risk-router.mjs`)**:
+  - Added `analyzeArtifactRiskByRoute` separating clean-room bridged components (`canvas`, `map`, `video`) from strict native/Skyline/hardware/payment routes (`camera`, `live-player`, `plugin://`, `renderer: "skyline"`, `wx.requestPayment`).
+  - Added `createHybridProvider` (`--provider hybrid`, `--hybrid-policy smart|strict`, `--hybrid-fallback`, per-case `requireOfficialIde: true`), unified `HYBRID` evidence level, `PASS_HYBRID` gate verdict, and per-case routing badges in `report.html`.
+- **Playwright-Grade UI Testing & Multi-Device Matrix (`src/core/devices.mjs`, `src/core/device-matrix.mjs`)**:
+  - Reuses `playwright-core` built-in `devices`, `colorScheme`, `locator.screenshot()`, `locator.boundingBox()`, and native `context.tracing` (`.zip` export compatible with `npx playwright show-trace`).
+  - Added WeChat presets (`iphone-15-pro`, `iphone-se`, `iphone-se-compact`, `android-360`, `pixel-7`, `ipad-mini`, `wechat-dark`, `wechat-large-font`), `mp-headless devices`, `--device`, `--devices` side-by-side matrix runner (`matrix-report.html`).
+  - Added `locator.boundingBox()`, `locator.screenshot()`, `getAttribute()`, `inputValue()`, `textContent()`, `isDisabled()`, `isChecked()`, and auto-retrying `expect(locator).toMatchScreenshot()`, `toHaveCSS()`, `toBeInViewport()`, `toBeDisabled()`, `toBeEnabled()`, `toBeChecked()`, `toHaveValue()`, `toHaveAttribute()`.
+- **Mini-Program UX Audit Engine & `setData` Profiler (`src/core/ux-audit.mjs`)**:
+  - Added `page.uxAudit()`, `expect(page).toPassUxAudit()`, contract `uxAudit` op, and global `--ux-audit` auditing tap target size, WCAG contrast ratio, tiny fonts, safe-area/fixed-bar occlusion, broken/distorted images, accessible names, `setData` payload size (>256KB) & burst frequency, tap latency (INP-like), and dead-tap detection.
+- **HTML Report 2.0 (`src/core/html-report.mjs`)**:
+  - Added screenshot Visual Issue Overlays (`ov-box` bounding boxes), Filmstrip thumbnail timeline + Before/Action (red tap dot)/After switcher, per-step `setData` field Diff, UX Scorecard KPI + Step Duration Waterfall, native Playwright `.zip` trace link (`--playwright-trace`), and Baseline Run-over-Run comparison (`--compare-run`).
+
+## [0.15.0] - 2026-12-01
+
+### Added
+- **Playwright-Style Programmatic Test Runner (`mp-headless-runtime/test` & `mp-headless test`)**:
+  - Added full `test`, `test.describe`, `test.beforeEach`, `test.afterEach`, `test.use`, `test.skip`, `test.only`, `test.fail`, `test.step`, and `test.extend` custom fixtures API in `src/core/test-runner.mjs` & `src/test.mjs`.
+  - Added chainable `Locator` (`page.locator`, `getByText`, `getByPlaceholder`, `getByRole`, `getById`, `.within`, `.nth`, `.first`, `.last`, `.filter`) and `mp` controller (`mockRequest`, `route`, `mockSse`, `mockModal`, `mockWxApi`, `setStorage`, `clearRequests`).
+  - Added auto-retrying web-first `expect(page)` / `expect(locator)` matchers, sync value matchers, `.not`, and `expect.soft(...)` — every assertion records real cryptographically linked `evidenceId` rows, emitting the exact same SHA-256 `seal.json` bundle compatible with `evaluateGate()`, `report.html`, `junit.xml`, `pr-summary.md`, and `mergeShardRuns()`.
+  - Added `mp-headless test` CLI command with automatic `*.spec.mjs` / `*.mp.test.mjs` discovery (`--spec`, `--test-dir`, `mp-test.config.mjs` `testDir`/`testMatch`), `--grep`, `--retries`, `--shard K/N`, `--strict-mocks`, and `--update-baselines`.
+- **3-Stack Cross-Framework Benchmark & OSS Release Kit**:
+  - Upgraded `scripts/run-benchmarks.mjs` to benchmark Native WeChat, Taro 4 React, and real compiled UniApp Vue 3 (including MCP Warm Pool & snapshot compression) with `--quick` CI mode.
+  - Added `.github/workflows/ci.yml` cross-platform CI matrix (Linux/macOS/Windows), `types/test.d.ts`, `CHANGELOG.md`, and `CONTRIBUTING.md`.
+
+## [0.14.0] - 2026-12-01
+
+### Added
+- **True Multi-Core Worker Pool & Lazy DOM Sync**:
+  - Added dynamic work-stealing child-process worker pool (`src/core/worker-pool.mjs`, `src/core/worker-entry.mjs`) with `--parallel-mode auto|workers|async`.
+  - Added `browser-visual` Lazy DOM Sync (skips Chromium `setContent` during pure logic steps).
+- **AI-Native MCP v0.14 (12 Tools)**:
+  - Added Warm Artifact/Browser Pool (`warmPoolHit`), scoped snapshots (`withinRef`), semantic snapshot diff mode (`mp_act({ snapshotMode: 'diff' })`), `mp_diagnose`, and `mp_export_contract`.
+- **Real UniApp Vue 3 & Vue 2 Fidelity (Zero `node_modules` Patching)**:
+  - Verified against real Vite + `@dcloudio/uni-mp-weixin` 5.34 + Pinia + easycom + subPackages builds (`fixtures/uniapp-vue3-app`).
+  - Added AppService `global = globalThis`, `Component`-as-`Page` `triggerEvent`/`groupSetData` shims, dynamic Mustache `bindtap`/`catchtap` resolution, WXML `:class` array literal rewriting, UniApp Vue 3 scoped slot projection (`slot="{{v1.d}}"`), `virtualHost: true` (`display: contents`), `externalClasses` + Vue `data-v-*` scoped CSS inheritance, and UniApp/Pinia state summary in `report.html`.
+- **Enterprise Onboarding & v0.13.1 Field Acceptance Fixes**:
+  - Added preflight capability check (`--fail-fast-unsupported`), unified sensitive data & network body redaction (`src/core/redaction.mjs`), `close()` teardown rejection classification (`cleanupWarning`), pluggable `requestCodec` for encrypted payloads, missing-mock auto-suggestions (`unmatchedRequestsSummary`), static `wx.*` API gap scanner, `wx.nextTick` alignment, inline `style="...rpx..."`, `<image mode>`, `<rich-text>`, `styleIsolation: "shared"`, and Taro Page Data semantic summary.
+
+## [0.13.0] - 2026-11-30
+- Added zero-dependency stdio MCP Server (`mp-headless-mcp`), Semantic WXML Snapshot (~95%+ token compression with stable `[ref=eN]`), UniApp 3-stack fixture, and MIT OSS packaging.
+
+## [0.12.0] - 2026-11-29
+- Added Playwright-grade Trace Viewer (`report.html`), `--retries` (`FLAKY`), `expectedFail`, `--shard K/N` + `merge-reports`, `mp-test.config.mjs`, masked `visualDiff`, `extract` + `{{vars.xxx}}`, and TypeScript definitions.

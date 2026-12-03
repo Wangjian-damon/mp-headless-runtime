@@ -1,0 +1,4 @@
+<view class="normal-page">
+  <text class="title">常规业务入口页</text>
+  <button class="btn-inc" bindtap="onInc">点击计数 ({{count}})</button>
+</view>

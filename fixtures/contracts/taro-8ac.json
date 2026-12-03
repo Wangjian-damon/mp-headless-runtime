@@ -1,0 +1,316 @@
+{
+  "schemaVersion": 2,
+  "name": "taro-weapp-8ac-frozen-contract",
+  "title": "工单工作台核心功能验收（Taro 编译产物）",
+  "description": "面向审批者的核心业务回归套件，覆盖首屏加载、状态筛选、分页去重、空态与报错重试、详情跳转返回、视图偏好切换及权限按钮控制共 8 项验收标准。",
+  "requirements": [
+    "AC01",
+    "AC02",
+    "AC03",
+    "AC04",
+    "AC05",
+    "AC06",
+    "AC07",
+    "AC08"
+  ],
+  "cases": [
+    {
+      "id": "TC-AC01-FIRST-SCREEN",
+      "ac": "AC01",
+      "title": "首屏工单列表加载与展示",
+      "summary": "进入工单工作台首页后，自动拉取全部工单并正确展示标题、负责人、总数，不误显示空态提示。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "api\\.example\\.test/workorders\\?tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": true,
+              "readonlyMode": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" },
+                { "id": "WO-102", "title": "巡检日志归档", "status": "done", "owner": "李工", "priority": "normal" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "修复支付回调超时" },
+        { "op": "runtimeIdentityAssert", "seed": 7 },
+        { "op": "text", "expected": "工单工作台" },
+        { "op": "text", "expected": "修复支付回调超时" },
+        { "op": "text", "expected": "负责人: 张工" },
+        { "op": "text", "expected": "巡检日志归档" },
+        { "op": "text", "expected": "共 2 条" },
+        { "op": "absentText", "expected": "暂无符合条件的记录" },
+        { "op": "requestAssert", "urlIncludes": "tab=all&page=1", "minCount": 1 }
+      ]
+    },
+    {
+      "id": "TC-AC02-TAB-FILTER",
+      "ac": "AC02",
+      "title": "工单状态标签页筛选（待处理）",
+      "summary": "点击「待处理」标签触发接口重新拉取，列表仅保留待处理工单，已归档记录被过滤并更新总数。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" },
+                { "id": "WO-102", "title": "巡检日志归档", "status": "done", "owner": "李工", "priority": "normal" }
+              ]
+            }
+          },
+          {
+            "urlRegex": "tab=pending&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "巡检日志归档" },
+        { "op": "tap", "role": "button", "name": "待处理" },
+        { "op": "wait", "ms": 100 },
+        { "op": "requestAssert", "urlIncludes": "tab=pending&page=1", "minCount": 1 },
+        { "op": "text", "expected": "修复支付回调超时" },
+        { "op": "absentText", "expected": "巡检日志归档" },
+        { "op": "text", "expected": "共 1 条" }
+      ]
+    },
+    {
+      "id": "TC-AC03-PAGINATION-DEDUP",
+      "ac": "AC03",
+      "title": "分页加载更多与重复工单去重",
+      "summary": "点击「加载更多」请求第 2 页数据，对跨页重复的 WO-102 自动去重，正确合并新工单并提示已加载全部。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": true,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" },
+                { "id": "WO-102", "title": "巡检日志归档", "status": "done", "owner": "李工", "priority": "normal" }
+              ]
+            }
+          },
+          {
+            "urlRegex": "tab=all&page=2",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": [
+                { "id": "WO-102", "title": "巡检日志归档", "status": "done", "owner": "李工", "priority": "normal" },
+                { "id": "WO-103", "title": "更新证书配置", "status": "pending", "owner": "王工", "priority": "high" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "加载更多" },
+        { "op": "tap", "role": "button", "name": "加载更多" },
+        { "op": "waitText", "expected": "更新证书配置" },
+        { "op": "requestAssert", "urlIncludes": "tab=all&page=2", "minCount": 1 },
+        { "op": "text", "expected": "修复支付回调超时" },
+        { "op": "text", "expected": "更新证书配置" },
+        { "op": "text", "expected": "共 3 条" },
+        { "op": "text", "expected": "已加载全部" }
+      ]
+    },
+    {
+      "id": "TC-AC04-EMPTY-STATE",
+      "ac": "AC04",
+      "title": "无数据空态提示校验",
+      "summary": "当接口返回空列表时，正确展示「暂无符合条件的记录」及共 0 条，不误报网络错误。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": []
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "共 0 条" },
+        { "op": "wait", "ms": 100 },
+        { "op": "text", "expected": "暂无符合条件的记录" },
+        { "op": "text", "expected": "共 0 条" },
+        { "op": "absentText", "expected": "加载失败，请重试" }
+      ]
+    },
+    {
+      "id": "TC-AC05-ERROR-AND-RETRY",
+      "ac": "AC05",
+      "title": "接口异常展示与一键重试恢复",
+      "summary": "首次请求返回 500 时展示错误提示与重试按钮；用户点击「重新加载」后恢复正常数据并清除错误态。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "sequence": [
+              { "code": 500, "message": "加载失败，请重试" },
+              {
+                "code": 0,
+                "hasMore": false,
+                "items": [
+                  { "id": "WO-201", "title": "重试后恢复的工单", "status": "pending", "owner": "赵工", "priority": "high" }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "加载失败，请重试" },
+        { "op": "text", "expected": "加载失败，请重试" },
+        { "op": "tap", "role": "button", "name": "重新加载" },
+        { "op": "waitText", "expected": "重试后恢复的工单" },
+        { "op": "text", "expected": "重试后恢复的工单" },
+        { "op": "absentText", "expected": "加载失败，请重试" },
+        { "op": "requestAssert", "urlIncludes": "tab=all&page=1", "minCount": 2 }
+      ]
+    },
+    {
+      "id": "TC-AC06-DETAIL-NAV-AND-BACK",
+      "ac": "AC06",
+      "title": "工单详情跳转与返回状态同步",
+      "summary": "点击工单卡片进入详情页核对工单编号与状态，点击「返回列表」回到首页并正确累计详情访问次数。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "修复支付回调超时" },
+        { "op": "tap", "className": "item-card" },
+        { "op": "waitText", "expected": "编号: WO-101" },
+        { "op": "routeAssert", "expectedRoute": "/pages/detail/index", "expectedDepth": 2 },
+        { "op": "text", "expected": "标题: 修复支付回调超时" },
+        { "op": "text", "expected": "状态: 待处理" },
+        { "op": "tap", "role": "button", "name": "返回列表" },
+        { "op": "waitText", "expected": "详情访问 1 次" },
+        { "op": "routeAssert", "expectedRoute": "/pages/index/index", "expectedDepth": 1 },
+        { "op": "text", "expected": "详情访问 1 次" }
+      ]
+    },
+    {
+      "id": "TC-AC07-CONFIG-SWITCH-BRANCHES",
+      "ac": "AC07",
+      "title": "标准/精简视图切换与本地持久化",
+      "summary": "点击「切换视图」切换至精简模式，隐藏负责人信息并将偏好写入本地存储。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "标准视图" },
+        { "op": "text", "expected": "标准视图" },
+        { "op": "text", "expected": "负责人: 张工" },
+        { "op": "tap", "role": "button", "name": "切换视图" },
+        { "op": "waitText", "expected": "精简视图" },
+        { "op": "text", "expected": "精简视图" },
+        { "op": "absentText", "expected": "负责人: 张工" },
+        { "op": "storageAssert", "key": "pref_compact", "expected": true }
+      ]
+    },
+    {
+      "id": "TC-AC08-CONDITIONAL-ACTIONS",
+      "ac": "AC08",
+      "title": "普通权限操作按钮按状态显示",
+      "summary": "非只读模式下，待处理工单显示「去处理」「催办」，已归档工单显示「已归档」。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "readonlyMode": false,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" },
+                { "id": "WO-102", "title": "巡检日志归档", "status": "done", "owner": "李工", "priority": "normal" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "去处理" },
+        { "op": "text", "expected": "去处理" },
+        { "op": "text", "expected": "催办" },
+        { "op": "text", "expected": "已归档" }
+      ]
+    },
+    {
+      "id": "TC-AC08-READONLY-HIDES-ACTIONS",
+      "ac": "AC08",
+      "title": "只读权限自动隐藏写操作按钮",
+      "summary": "后端下发只读模式标志时，展示只读提示并隐藏「去处理」「催办」等写操作按钮。",
+      "route": "/pages/index/index",
+      "mocks": {
+        "request": [
+          {
+            "urlRegex": "tab=all&page=1",
+            "response": {
+              "code": 0,
+              "hasMore": false,
+              "readonlyMode": true,
+              "items": [
+                { "id": "WO-101", "title": "修复支付回调超时", "status": "pending", "owner": "张工", "priority": "high" }
+              ]
+            }
+          }
+        ]
+      },
+      "steps": [
+        { "op": "waitText", "expected": "只读模式已隐藏操作" },
+        { "op": "text", "expected": "只读模式已隐藏操作" },
+        { "op": "absentText", "expected": "去处理" },
+        { "op": "absentText", "expected": "催办" }
+      ]
+    }
+  ]
+}

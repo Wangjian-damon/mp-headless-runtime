@@ -1,0 +1,25 @@
+name: Feature Request / 功能建议
+description: Suggest a new capability, CLI command, MCP tool, or UX audit rule / 提出新功能、CLI 命令、MCP 工具或 UX 审计规则建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case / 场景与痛点
+      placeholder: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution / 期望方案
+      placeholder: How would you like to use this feature (CLI flag, expect matcher, MCP tool, etc.)?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional Context / 补充说明
+    validations:
+      required: false

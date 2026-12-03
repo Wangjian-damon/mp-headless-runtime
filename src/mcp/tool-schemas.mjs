@@ -1,0 +1,286 @@
+/**
+ * JSON Schema definitions for all 13 built-in mp-headless MCP tools.
+ */
+
+export const MCP_TOOL_DEFINITIONS = [
+  {
+    name: 'mp_launch',
+    description:
+      'Launch a compiled WeChat Mini Program artifact (native, Taro dist/weapp, or UniApp dist/build/mp-weixin) in a fast headless session without WeChat DevTools. Returns sessionId, riskProfile, and an immediate semantic WXML snapshot with ref IDs (e1, e2, ...) ready for mp_act.',
+    inputSchema: {
+      type: 'object',
+      required: ['artifact'],
+      properties: {
+        artifact: { type: 'string', description: 'Path to compiled mini-program root (or Taro project root with dist/weapp).' },
+        route: { type: 'string', description: 'Optional initial route starting with "/" (defaults to app.json entry page).' },
+        provider: {
+          type: 'string',
+          enum: ['headless-logic', 'browser-visual'],
+          description: 'Execution backend. Use headless-logic for fastest logic/state loops, or browser-visual for real Chromium layout, hit-testing, and PNG screenshots.'
+        },
+        storage: { type: 'object', description: 'Initial wx.storage key-value seed.' },
+        mocks: {
+          type: 'array',
+          description: 'wx.request mock rules [{ urlRegex?, url?, method?, response?, statusCode?, delay?, sequence?, chunks? }].',
+          items: { type: 'object' }
+        },
+        wxApiMocks: { type: 'object', description: 'Optional wx.* API stubs (disclosed transparently).' },
+        systemInfo: { type: 'object', description: 'Optional wx.getSystemInfoSync overrides (e.g. SDKVersion, platform).' },
+        networkMode: { type: 'string', enum: ['mock', 'passthrough'], description: 'Network handling mode (default: mock).' },
+        allowHosts: { type: 'array', items: { type: 'string' }, description: 'Mandatory host allowlist when networkMode=passthrough.' },
+        initialSettleMs: { type: 'integer', description: 'Optional fixed settle wait in ms after launch (recommended >= 10000 for heavy dynamic parser pages).' },
+        skipInitialSnapshot: { type: 'boolean', description: 'Skip building the initial semantic snapshot on launch for faster cold start on very large pages; call mp_snapshot when ready (default: false).' },
+        skipRiskScan: { type: 'boolean', description: 'Skip static artifact risk file scan during launch for faster cold start (default: false).' }
+      }
+    }
+  },
+  {
+    name: 'mp_snapshot',
+    description:
+      'Capture a compact, low-token semantic WXML tree snapshot of the active mini-program page with fresh ref IDs (e1, e2, ...) for every interactive control, input, and custom component.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        withinRef: { type: 'string', description: 'Optional ref ID (e.g. "e12") from a previous snapshot to capture only that component/container subtree.' },
+        maxNodes: { type: 'integer', description: 'Maximum semantic nodes to emit (default: 250).' },
+        includeStaticText: { type: 'boolean', description: 'Include non-interactive text nodes (default: true).' },
+        includeRawWxml: { type: 'boolean', description: 'Also return raw WXML snippet (up to 16KB) for deep debugging.' }
+      }
+    }
+  },
+  {
+    name: 'mp_act',
+    description:
+      'Perform a user action in a live mini-program session by ref (e.g. "e3" from mp_snapshot) or standard locator (selector/id/text/className/placeholder/within/nth), or navigate (navigateTo, reLaunch, switchTab, back). Automatically returns the updated semantic snapshot, route, new network requests, and any runtime errors.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId', 'action'],
+      properties: {
+        sessionId: { type: 'string' },
+        action: {
+          type: 'string',
+          enum: [
+            'tap',
+            'longpress',
+            'input',
+            'blur',
+            'change',
+            'confirm',
+            'trigger',
+            'scroll',
+            'switchTab',
+            'navigateTo',
+            'reLaunch',
+            'back',
+            'waitText',
+            'wait'
+          ]
+        },
+        ref: { type: 'string', description: 'Element ref from the latest mp_snapshot (e.g. "e2").' },
+        selector: { type: 'string' },
+        id: { type: 'string' },
+        text: { type: 'string' },
+        className: { type: 'string' },
+        placeholder: { type: 'string' },
+        dataKey: { type: 'string' },
+        role: { type: 'string' },
+        name: { type: 'string' },
+        nth: { type: 'integer' },
+        within: { type: 'object' },
+        value: { description: 'Input or change value.' },
+        event: { type: 'string', description: 'Event name when action="trigger".' },
+        detail: { description: 'Event detail payload when action="trigger" or "longpress".' },
+        route: { type: 'string', description: 'Target route (may include ?query) for navigateTo / reLaunch / switchTab.' },
+        delta: { type: 'integer', description: 'Pages to pop when action="back" (default: 1).' },
+        expected: { type: 'string', description: 'Expected text when action="waitText".' },
+        timeoutMs: { type: 'integer' },
+        ms: { type: 'integer', description: 'Wait duration when action="wait".' },
+        scrollTop: { type: 'number' },
+        reachBottom: { type: 'boolean' },
+        pullDownRefresh: { type: 'boolean' },
+        scrollToLower: { type: 'boolean' },
+        force: { type: 'boolean', description: 'Bypass hit-test actionability check in browser-visual.' },
+        includeSnapshot: { type: 'boolean', description: 'Return updated semantic snapshot after the action (default: true; set false for faster chained actions on very large pages).' },
+        snapshotMode: {
+          type: 'string',
+          enum: ['full', 'diff', 'none'],
+          description: 'Control snapshot output format: "full" (default), "diff" (incremental added/removed semantic lines with fresh refs, saves ~80-95% tokens), or "none".'
+        }
+      }
+    }
+  },
+  {
+    name: 'mp_inspect_state',
+    description:
+      'Inspect live mini-program page state: current route & query, redacted page data, wx.storage snapshot, toast/modal/navTitle, active custom component IDs, diagnostics, and unhandled Promise rejections.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        includeRawWxml: { type: 'boolean' }
+      }
+    }
+  },
+  {
+    name: 'mp_network',
+    description:
+      'Inspect captured wx.request network calls for a live session, including method, URL, matched mock flag, statusCode, request body, and response preview.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        urlIncludes: { type: 'string' },
+        unmatchedOnly: { type: 'boolean' },
+        limit: { type: 'integer' }
+      }
+    }
+  },
+  {
+    name: 'mp_screenshot',
+    description:
+      'Capture a Chromium DOM-projected PNG screenshot and optional layout check (noHorizontalOverflow / noOverlap / noTextTruncation) in a browser-visual session. Returns saved path and inline MCP image block so vision-capable agents can inspect the rendered UI.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        outPath: { type: 'string', description: 'Optional PNG destination path (defaults to temp file).' },
+        returnImage: { type: 'boolean', description: 'Include base64 PNG image content block in tool response (default: true).' },
+        layoutCheck: {
+          type: 'string',
+          enum: ['noHorizontalOverflow', 'noOverlap', 'noTextTruncation'],
+          description: 'Optional layout check to run alongside screenshot.'
+        }
+      }
+    }
+  },
+  {
+    name: 'mp_ux_audit',
+    description:
+      'Run a live Mini Program UX Audit on the active page in a browser-visual session (horizontal overflow, tap target size, WCAG color contrast, tiny font, safe-area overlap, broken/distorted images, setData payload & burst profiling). Returns a compact Lighthouse-style scorecard, actionable CSS/WXML fix suggestions, and optional inline PNG screenshot.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        minScore: { type: 'integer', description: 'Minimum passing UX score 0-100 (default: 70).' },
+        maxErrors: { type: 'integer', description: 'Maximum allowed error-level UX issues (default: 0).' },
+        minTapTargetPx: { type: 'number', description: 'Minimum interactive tap target size in px (default: 36).' },
+        minContrast: { type: 'number', description: 'Minimum WCAG AA contrast ratio (default: 4.5).' },
+        minFontSizePx: { type: 'number', description: 'Minimum readable font size in px (default: 11).' },
+        ignoreRules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of UX rule IDs to ignore.'
+        },
+        includeScreenshot: {
+          type: 'boolean',
+          description: 'Also capture and return an inline base64 PNG screenshot alongside the UX audit issues (default: false).'
+        }
+      }
+    }
+  },
+  {
+    name: 'mp_mock',
+    description: 'Dynamically add wx.request mock rules or update wx.storage keys in a live session without relaunching.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        requestMocks: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Additional wx.request mock rules [{ urlRegex?, url?, method?, response?, statusCode?, delay? }].'
+        },
+        storage: { type: 'object', description: 'Key-value pairs to write via wx.setStorageSync.' }
+      }
+    }
+  },
+  {
+    name: 'mp_verify_gate',
+    description:
+      'Execute a frozen test contract against a compiled mini-program artifact and evaluate the SHA-256 tamper-evident quality gate. Generates report.html (interactive Trace Viewer), junit.xml, pr-summary.md, and seal.json.',
+    inputSchema: {
+      type: 'object',
+      required: ['artifact'],
+      properties: {
+        artifact: { type: 'string' },
+        contractPath: { type: 'string', description: 'Path to schemaVersion=2 contract JSON file.' },
+        contract: { type: 'object', description: 'Inline contract object (alternative to contractPath).' },
+        provider: { type: 'string', enum: ['headless-logic', 'browser-visual'] },
+        outDir: { type: 'string', description: 'Run output directory (defaults to temporary directory).' },
+        concurrency: { type: 'integer' },
+        retries: { type: 'integer' },
+        trace: { type: 'string', enum: ['on', 'off', 'retain-on-failure', 'on-first-retry'] },
+        ac: { type: 'array', items: { type: 'string' } },
+        cases: { type: 'array', items: { type: 'string' } },
+        strictMocks: { type: 'boolean' },
+        failOnFlaky: { type: 'boolean' },
+        enforceRiskRouting: { type: 'boolean' },
+        caseTimeoutMs: { type: 'integer' }
+      }
+    }
+  },
+  {
+    name: 'mp_inspect_artifact',
+    description:
+      'Discover pages, subpackages, Risk Profile (Skyline, native components/APIs, plugin://, WXS), and first-render semantic tree of a compiled WeChat Mini Program artifact.',
+    inputSchema: {
+      type: 'object',
+      required: ['artifact'],
+      properties: {
+        artifact: { type: 'string' },
+        route: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'mp_diagnose',
+    description:
+      'One-call root-cause diagnostic for blank screens, stalled dynamic forms, or broken flows. Aggregates unmatched wx.request calls (with ready-to-paste mock templates), missing wx.* API errors, unmounted usingComponents, diagnostics, and unhandled rejections.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'mp_export_contract',
+    description:
+      'Export the recorded interactive session trajectory (mocks, storage, stable locator steps, and final route/text assertions) into a validated, CI-ready schemaVersion=2 frozen contract JSON or JS SDK spec.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        name: { type: 'string', description: 'Contract suite name.' },
+        caseId: { type: 'string', description: 'Case ID (default: TC-MCP-01).' },
+        ac: { type: 'string', description: 'Acceptance criterion ID (default: AC-MCP-01).' },
+        title: { type: 'string', description: 'Human-readable scenario title.' },
+        summary: { type: 'string', description: 'Human-readable scenario description.' },
+        format: { type: 'string', enum: ['json', 'sdk'], description: 'Output format: "json" (default) or "sdk" (createSuite JS spec).' },
+        includeDefaultAssertions: { type: 'boolean', description: 'Automatically append final routeAssert and observed text/request assertions (default: true).' },
+        outPath: { type: 'string', description: 'Optional destination file path to write the exported contract/spec.' }
+      }
+    }
+  },
+  {
+    name: 'mp_close',
+    description: 'Close one live mini-program session (by sessionId) or all sessions (all: true) and optionally release pooled Chromium/artifact resources (releasePool: true).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        all: { type: 'boolean' },
+        releasePool: { type: 'boolean', description: 'Also dispose warm pooled artifact caches and Chromium instances (default: false unless closeAll).' }
+      }
+    }
+  }
+];

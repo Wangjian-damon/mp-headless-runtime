@@ -1,0 +1,1 @@
+.detail-page{box-sizing:border-box;padding:28rpx;width:750rpx}.detail-page__heading{display:block;font-size:36rpx;font-weight:700;margin-bottom:24rpx}.detail-card{background-color:#fff;border-radius:16rpx;margin-bottom:24rpx;padding:24rpx}.detail-card__row{display:block;font-size:28rpx;margin-bottom:12rpx}

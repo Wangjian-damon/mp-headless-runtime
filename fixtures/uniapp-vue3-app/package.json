@@ -1,0 +1,20 @@
+{
+  "name": "uniapp-vue3-weapp-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real Vite + UniApp Vue 3 + Pinia compiled WeChat mini-program fixture for mp-headless-runtime",
+  "scripts": {
+    "build:mp-weixin": "uni build -p mp-weixin"
+  },
+  "dependencies": {
+    "@dcloudio/uni-app": "3.0.0-5030420261029002",
+    "@dcloudio/uni-components": "3.0.0-5030420261029002",
+    "@dcloudio/uni-mp-weixin": "3.0.0-5030420261029002",
+    "pinia": "2.1.7",
+    "vue": "3.4.21"
+  },
+  "devDependencies": {
+    "@dcloudio/vite-plugin-uni": "3.0.0-5030420261029002",
+    "vite": "5.2.8"
+  }
+}
