@@ -13,7 +13,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -25,8 +25,8 @@
 > - **[4 端响应式 / 暗黑模式 / 22px 微信关怀大字版矩阵报告](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
 
 ```bash
-# 1) 30 秒零配置上手（推荐 Node 22 LTS 或 Node 24 LTS）
-npx mp-headless init
+# 1) 30 秒零配置上手（免预装，推荐 Node 22 LTS 或 Node 24 LTS）
+npx mp-headless-runtime init
 
 # 2) 一键给 Cursor / Claude Code / Codex 装上 13 工具微信小程序 MCP
 # 在 MCP 配置中添加:

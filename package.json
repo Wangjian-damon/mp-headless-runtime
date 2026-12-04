@@ -1,6 +1,6 @@
 {
   "name": "mp-headless-runtime",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "mcpName": "io.github.Wangjian-damon/mp-headless-runtime",
   "description": "Playwright-grade headless runtime, programmatic test/expect runner, multi-device UX audit, hybrid router, tamper-evident quality gate, interactive Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), and AI-native MCP server for compiled WeChat Mini Programs (Native, Taro, UniApp).",
   "license": "MIT",
@@ -17,6 +17,7 @@
   "main": "./src/sdk.mjs",
   "types": "./types/index.d.ts",
   "bin": {
+    "mp-headless-runtime": "src/cli.mjs",
     "mp-headless": "src/cli.mjs",
     "mp-headless-mcp": "src/mcp/index.mjs"
   },

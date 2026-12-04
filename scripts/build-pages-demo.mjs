@@ -61,6 +61,7 @@ function renderLandingHtml({ pkgVersion, taroStats, matrixStats }) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>mp-headless-runtime v${ver} — Live Interactive Report 3.0 &amp; 4-Device UX Matrix Demo</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080d18'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2310b981'/%3E%3C/svg%3E" />
   <meta name="description" content="Playwright-grade headless E2E runtime, 4-device UX matrix, interactive Report 3.0, and 13-tool AI MCP Server for compiled WeChat Mini Programs." />
   <meta property="og:title" content="mp-headless-runtime — Playwright + AI MCP Server for WeChat Mini Programs" />
   <meta property="og:description" content="Zero WeChat DevTools login, 5.4x faster on Linux CI, interactive Report 3.0 &amp; 4-device Care Large-Font UX Matrix." />
@@ -189,10 +190,10 @@ function renderLandingHtml({ pkgVersion, taroStats, matrixStats }) {
       <div class="card">
         <h2>CLI 30 秒零配置上手（推荐 Node 22 / 24 LTS）</h2>
         <pre><code># 自动识别 Native / Taro / UniApp 产物并产出首个 Report 3.0
-npx mp-headless init
+npx mp-headless-runtime init
 
 # 运行 .spec.ts / .spec.mjs 并开启 UX + Report 3.0 门禁
-npx mp-headless test --ux-audit --min-ux-score 80</code></pre>
+npx mp-headless-runtime test --ux-audit --min-ux-score 80</code></pre>
       </div>
       <div class="card">
         <h2>Cursor / Claude Code / Codex MCP（13 工具）</h2>
@@ -200,7 +201,7 @@ npx mp-headless test --ux-audit --min-ux-score 80</code></pre>
   "mcpServers": {
     "mp-headless": {
       "command": "npx",
-      "args": ["-y", "mp-headless-mcp"]
+      "args": ["-y", "mp-headless-runtime", "mcp"]
     }
   }
 }</code></pre>

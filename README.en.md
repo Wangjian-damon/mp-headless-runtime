@@ -13,7 +13,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -25,8 +25,8 @@
 > - **[4-Device Responsive, Dark Mode & 22px WeChat Care Large-Font Matrix](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
 
 ```bash
-# 1) 30-second zero-config onboarding (Node 22 LTS or Node 24 LTS recommended)
-npx mp-headless init
+# 1) 30-second zero-config onboarding (zero pre-install; Node 22 LTS or Node 24 LTS recommended)
+npx mp-headless-runtime init
 
 # 2) Give Cursor / Claude Code / Codex a 13-tool WeChat Mini Program MCP Server:
 # { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }

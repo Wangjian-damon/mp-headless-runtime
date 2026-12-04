@@ -2,6 +2,17 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.0.1] - 2026-12-04
+
+### Fixed (Live Post-Release Review)
+- **Zero-Install `npx mp-headless-runtime` Default Bin (`package.json`)**:
+  - Added `"mp-headless-runtime": "src/cli.mjs"` to `package.json#bin` so zero-install commands (`npx mp-headless-runtime init` and `npx -y mp-headless-runtime mcp`) resolve cleanly on npm 10+ without `could not determine executable to run`.
+- **Official MCP Registry Live Validation & Automated OIDC Publishing (`server.json`, `.github/workflows/publish-mcp-registry.yml`)**:
+  - Shortened `server.json#description` to 95 chars (`<= 100` limit enforced by `https://registry.modelcontextprotocol.io`, verified with `mcp-publisher validate server.json`).
+  - Added GitHub Actions OIDC workflow (`.github/workflows/publish-mcp-registry.yml`) for automated Official MCP Registry publishing.
+- **GitHub Pages Demo Zero-404 Favicon (`scripts/build-pages-demo.mjs`)**:
+  - Added inline SVG `<link rel="icon">` to eliminate `/favicon.ico` 404 console noise on the live interactive demo hub.
+
 ## [1.0.0] - 2026-12-04
 
 **First Stable Release (`v1.0.0` SemVer Guarantee)** — End-to-end verified across all 3 Mini Program stacks (**Native WeChat**, **Taro 3/4**, **UniApp Vue 2/3**) using 5 landmark open-source Mini Programs (`EastWorld/wechat-app-mall` 21.9k★, `wechat-miniprogram/miniprogram-demo` 7.2k★, `Tencent/tdesign-miniprogram-starter-retail`, `taroify/taroify` Taro 4.2.1, `feige996/unibest` UniApp Vue 3).

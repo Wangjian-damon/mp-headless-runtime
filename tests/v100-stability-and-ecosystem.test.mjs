@@ -95,9 +95,11 @@ test('v100-2: Official MCP Registry server.json parity & modern MCP protocol ver
   const pkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const serverJson = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'server.json'), 'utf8'));
 
-  assert.equal(pkg.version, '1.0.0');
+  assert.match(pkg.version, /^1\.\d+\.\d+$/);
+  assert.equal(pkg.bin?.['mp-headless-runtime'], 'src/cli.mjs', 'default npx bin matching package name must exist');
   assert.equal(serverJson.name, pkg.mcpName, 'server.json name must match package.json mcpName');
   assert.equal(serverJson.version, pkg.version, 'server.json version must match package.json version');
+  assert.ok(serverJson.description.length <= 100, 'MCP Registry requires description length <= 100');
   assert.equal(serverJson.packages?.[0]?.registryType, 'npm');
   assert.equal(serverJson.packages?.[0]?.identifier, pkg.name);
   assert.equal(serverJson.packages?.[0]?.version, pkg.version);
@@ -126,7 +128,7 @@ test('v100-2: Official MCP Registry server.json parity & modern MCP protocol ver
   assert.ok(lines.length >= 1, 'expected initialize response');
   const reply = JSON.parse(lines[0]);
   assert.equal(reply.result?.protocolVersion, '2025-11-25');
-  assert.equal(reply.result?.serverInfo?.version, '1.0.0');
+  assert.equal(reply.result?.serverInfo?.version, pkg.version);
 });
 
 test('v100-3: v1.0.0 public SDK, test runner, and 13-tool MCP API stability contract', async () => {
