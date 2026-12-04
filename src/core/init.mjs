@@ -62,8 +62,15 @@ async function detectFrameworkStack(miniprogramRoot, hint = null) {
   if (set.has('common')) {
     const commonFiles = await fs.readdir(path.join(miniprogramRoot, 'common')).catch(() => []);
     if (commonFiles.includes('vendor.js') || commonFiles.includes('runtime.js')) {
+      const appJs = await fs.readFile(path.join(miniprogramRoot, 'app.js'), 'utf8').catch(() => '');
       const vendor = await fs.readFile(path.join(miniprogramRoot, 'common/vendor.js'), 'utf8').catch(() => '');
-      if (/createSSRApp|@dcloudio|uni\.|__uniConfig/i.test(vendor.slice(0, 8000))) return 'UniApp';
+      if (
+        /createSSRApp|@dcloudio|\buni\.|__uniConfig|common\/vendor\.js/i.test(appJs) ||
+        /createSSRApp|@dcloudio|\buni\.|__uniConfig/i.test(vendor.slice(0, 65536)) ||
+        path.basename(miniprogramRoot) === 'mp-weixin'
+      ) {
+        return 'UniApp';
+      }
     }
   }
   if (hint) return hint;

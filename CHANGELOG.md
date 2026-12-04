@@ -2,6 +2,27 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.0.0] - 2026-12-04
+
+**First Stable Release (`v1.0.0` SemVer Guarantee)** — End-to-end verified across all 3 Mini Program stacks (**Native WeChat**, **Taro 3/4**, **UniApp Vue 2/3**) using 5 landmark open-source Mini Programs (`EastWorld/wechat-app-mall` 21.9k★, `wechat-miniprogram/miniprogram-demo` 7.2k★, `Tencent/tdesign-miniprogram-starter-retail`, `taroify/taroify` Taro 4.2.1, `feige996/unibest` UniApp Vue 3).
+
+### Added
+- **Official MCP Registry Manifest & Latest Protocol Negotiation (`server.json`, `package.json`, `src/mcp/server.mjs`)**:
+  - Added standards-compliant `server.json` (`https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json`) and matching `package.json#mcpName` (`io.github.Wangjian-damon/mp-headless-runtime`) for Official MCP Registry / Smithery / Glama publishing.
+  - Extended stdio MCP protocol negotiation to support `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+- **Live CI-Generated Interactive Demo Site (`scripts/build-pages-demo.mjs`, `.github/workflows/pages.yml`)**:
+  - Added automated GitHub Pages deployment publishing live interactive Report 3.0 (`report-3.0.html`) and 4-Device / Dark / 22px Care Large-Font Matrix (`matrix-report.html`) at `https://wangjian-damon.github.io/mp-headless-runtime/`.
+- **Runnable 3-Stack Examples (`examples/`)**:
+  - Added copy-pasteable starter templates for Native WeChat (`examples/native-weapp`), Taro TypeScript (`examples/taro-weapp`), and UniApp Vue 3 TypeScript (`examples/uniapp-vue3`).
+- **`v1.0.0` SemVer Stability Contract**:
+  - Frozen public exports (`mp-headless-runtime`, `mp-headless-runtime/test`, `mp-headless-runtime/mcp`), `types/*.d.ts` declarations, CLI command surface, contract `schemaVersion: 2`, `seal.json` attestation schema, and all 13 MCP tool names across `1.x`.
+
+### Fixed (Real-World Taro 4.2 & UniApp Vue 3 Field Testing)
+- **UniApp `tabBar.custom: true` Without Physical `custom-tab-bar/` (`src/core/shims/wxml-overlay.mjs`)**:
+  - Discovered while testing `feige996/unibest`: UniApp apps commonly declare `"tabBar": { "custom": true }` to hide WeChat's native TabBar while rendering their own Vue TabBar inside page layouts (without a physical `custom-tab-bar/index.js` directory). Added a read-only in-memory virtual empty `custom-tab-bar/index.{js,json,wxml,wxss}` overlay so startup succeeds cleanly, synthetic `.mp-simulated-tabbar` stays suppressed, and artifact SHA-256 remains untouched.
+- **Minified Vite UniApp Stack Detection in `mp-headless init` (`src/core/init.mjs`)**:
+  - Improved `detectFrameworkStack()` to inspect `app.js`, expanded `common/vendor.js` slice, and `mp-weixin` output directory cues so minified Vite UniApp Vue 3 builds are accurately classified as `UniApp` even when `--artifact` points directly to `dist/build/mp-weixin`.
+
 ## [0.21.0] - 2026-12-03
 
 ### Added & Fixed (Real-World Open-Source Mini Program Field Testing)

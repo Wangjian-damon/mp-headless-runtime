@@ -1,7 +1,7 @@
 import { getRuntimeMetadata } from '../core/runtime-meta.mjs';
 import { createMcpToolset } from './tools.mjs';
 
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
 
 /**
  * Starts a zero-dependency, standards-compliant MCP (Model Context Protocol) JSON-RPC 2.0

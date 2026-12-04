@@ -6,14 +6,32 @@
 
 **微信小程序界的 Playwright + AI MCP 闭环验证引擎：免微信开发者工具、免扫码养肉鸡，Linux / macOS / Windows CI 直跑原生 / Taro / UniApp 真实编译产物，自带多端暗黑/大字 UX 矩阵、交互式 Report 3.0（流转图 / 三泳道瀑布图 / 路由覆盖率 / CPU 热点剖析）与全链路零明文脱敏。**
 
-**简体中文** | [English](./README.en.md) · [更新日志](./CHANGELOG.md) · [交流讨论区](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+**简体中文** | [English](./README.en.md) · [在线交互 Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [示例工程 (`examples/`)](./examples/README.md) · [更新日志](./CHANGELOG.md) · [交流讨论区](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
 
 [![npm version](https://img.shields.io/npm/v/mp-headless-runtime.svg)](https://www.npmjs.com/package/mp-headless-runtime)
 [![CI (三端矩阵)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
-[![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
+[![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.21.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
+
+---
+
+### 10 秒体验：在线 Demo · 30 秒上手 · Cursor / Claude Code MCP
+
+> **立即点开真实 CI 跑出的在线交互报告（免安装）**：
+> - **[交互式 Report 3.0（路由覆盖率 / SVG 页面流转图 / 三泳道瀑布图 / Trace 红点 / V8 CPU 热点）](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)**
+> - **[4 端响应式 / 暗黑模式 / 22px 微信关怀大字版矩阵报告](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
+
+```bash
+# 1) 30 秒零配置上手（推荐 Node 22 LTS 或 Node 24 LTS）
+npx mp-headless init
+
+# 2) 一键给 Cursor / Claude Code / Codex 装上 13 工具微信小程序 MCP
+# 在 MCP 配置中添加:
+# { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+```
 
 ---
 
@@ -38,20 +56,27 @@
 
 ---
 
-## 效果预览
+## 效果预览（均由真实运行产物无头渲染产出）
 
-### 1. HTML Report 2.0 — 审批者业务总览 & UX 体验评分卡
-包含防事后篡改 SHA-256 封签结论、UX 综合体验评分（Lighthouse 风格按规则封顶扣分 + `setData` 峰值追踪）、被测产物指纹与实拍页面截图，全部内联为单个离线可打开的 `report.html`。
+### 1. 五大真实开源小程序 · 三栈无头渲染实拍（免微信开发者工具）
+在无微信开发者工具、零源码篡改（`artifactBefore.sha256 === artifactAfter.sha256`）前提下，端到端跑通 **Taro 4.2（`taroify/taroify`）**、**UniApp Vue 3（`feige996/unibest`）** 与 **原生微信小程序（`wechat-app-mall` 21.9k★ / `miniprogram-demo` 7.2k★ / `tdesign-miniprogram-starter-retail`）**：
 
-![Report 2.0 审批与业务总览](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-overview.png)
+![五大开源小程序三栈无头渲染实拍](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/oss-3stack-showcase.png)
 
-### 2. 交互式 Trace Viewer — 胶片时间轴、点击落点红点 & `setData` Diff
-逐步回放每一次交互：支持 **Before 点击前 / Action 落点（红色精准坐标标点） / After 点击后** 一键切换、单步 `setData` 状态变更 Diff、脱敏网络请求增量与 WXML 快照；同时支持 `--playwright-trace` 导出标准 `.zip`，可直接用 `npx playwright show-trace` 打开。
+### 2. Report 3.0 — 审批者业务总览、路由覆盖率与 SVG 页面交互流转图
+包含防事后篡改 SHA-256 封签结论、UX 综合体验评分（Lighthouse 风格按规则封顶扣分 + `setData` 峰值追踪）、**页面路由覆盖率**与**自动聚合 SVG 页面交互流转图**，全部内联为单个离线可打开的 `report.html`（[在线体验交互版](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)）。
 
-![Report 2.0 交互式 Trace Viewer](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-trace-viewer.png)
+![Report 3.0 审批总览与页面交互流转图](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-overview.png)
 
-### 3. 多机型响应式、暗黑模式与微信关怀大字版矩阵（`matrix-report.html`）
-一次命令横跨 `iphone-se`、`iphone-15-pro`、`wechat-dark`、`wechat-large-font`（22px 微信关怀大字模式）同屏比对截图、耗时、溢出与 UX 分数，快速暴露大字版横向溢出与小屏截断问题。
+### 3. 交互式 Trace Viewer & UX 页面视觉坐标标注叠加层
+逐步回放每一次交互：支持 **Before 点击前 / Action 落点（红色精准坐标标点） / After 点击后** 一键切换、单步 `setData` 状态变更 Diff、脱敏网络请求增量、**页面坐标级 UX 问题编号框标注**与 **Steps + `wx.request` + `setData` 三泳道毫秒瀑布图**；同时支持 `--playwright-trace` 导出标准 `.zip`，可直接用 `npx playwright show-trace` 打开。
+
+![Report 3.0 交互式 Trace Viewer](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-trace-viewer.png)
+
+![Report 3.0 UX 坐标标注叠加层](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-waterfall.png)
+
+### 4. 多机型响应式、暗黑模式与微信关怀大字版矩阵（`matrix-report.html`）
+一次命令横跨 `iphone-se`、`iphone-15-pro`、`wechat-dark`、`wechat-large-font`（22px 微信关怀大字模式）同屏比对截图、耗时、溢出与 UX 分数（[在线体验矩阵版](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)）。
 
 ![多机型响应式矩阵报告](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/device-matrix.png)
 
@@ -250,16 +275,30 @@ npm run check && npm test
 
 ---
 
-## 已实测兼容的框架与主流公开组件库
+## 已实测兼容的框架、组件库与五大真实开源项目
+
+### 1. 五大热门开源微信小程序三栈端到端实战验证（均 `PASS_BROWSER_VISUAL`，零改动源码）
+
+| 开源项目 | 技术栈 | 规模与典型难点 | 验证通过项 |
+|---|---|---|---|
+| [`EastWorld/wechat-app-mall`](https://github.com/EastWorld/wechat-app-mall)（21.9k★） | Native WeChat | 97 路由、5 分包、`@vant/weapp` + `apifm-wxapi`、裸 `require('config.js')`、自定义导航栏 | `inspect`、`init`、`iphone-15-pro`（`navHeight=99`）、3 Tab 切换 + Report 3.0 |
+| [`wechat-miniprogram/miniprogram-demo`](https://github.com/wechat-miniprogram/miniprogram-demo)（7.2k★） | Native WeChat | 356 路由、11 分包、腾讯官方组件与 API 演示 | `inspect`、`init`、点击展开组件列表 + Tab 切换 + Report 3.0 |
+| [`Tencent/tdesign-miniprogram-starter-retail`](https://github.com/Tencent/tdesign-miniprogram-starter-retail) | Native WeChat | 29 路由、5 分包、`tdesign-miniprogram`、`custom-tab-bar`、**未执行开发者工具「构建 npm」** | 虚拟 `miniprogram_npm` 直连 `node_modules`、4 Tab + 分包搜索 + Report 3.0 |
+| [`taroify/taroify`](https://github.com/taroify/taroify)（1.1k★） | **Taro 4.2.1 + React 18** | 74 路由、6 分包、3,230 编译文件、Webpack 5 | `inspect`、`init`、首页点击进分包返回 + Switch/Dialog/Tabs 交互切换 + Report 3.0 |
+| [`feige996/unibest`](https://github.com/feige996/unibest)（2.3k★） | **UniApp Vue 3 + Vite 5** | Pinia + UnoCSS + Vue 自绘 TabBar（`tabBar.custom: true` 无物理 `custom-tab-bar/`） | `inspect`（0 `wx.*` 缺口）、`init`、100% 路由覆盖（3/3）+ Report 3.0 |
+
+### 2. 框架与公开组件库验证矩阵
 
 | 框架 / 组件库 | 实测版本 | 状态 | 验证范围 |
 |---|---|---|---|
-| **原生微信小程序** | 标准 `app.json` + `miniprogram_npm` | 已验证 | WXML / WXS / `<template>` 简写 / 分包 / 自定义组件 |
-| **Taro** | `3.5.7`（Vue 3，15MB / 381 路由）与 `4.3`（React TS） | 已验证 | 动态/重复 `id`、`selectComponent('#id')`、原生 `<picker>` |
-| **UniApp** | Vue 3（Vite + Pinia + easycom）与 Vue 2 | 已验证 | 作用域插槽、`:class` 数组、`virtualHost`、`externalClasses`、Vue 状态摘要 |
+| **原生微信小程序** | 标准 `app.json` + `miniprogram_npm` / 虚拟 `node_modules` | 已验证 | WXML / WXS / `<template>` 简写 / 分包 / `custom-tab-bar` / 裸路径 `require` |
+| **Taro** | `3.5.7`（Vue 3，15MB / 381 路由）与 `4.2.1` / `4.3`（React 18 TS） | 已验证 | 动态/重复 `id`、`selectComponent('#id')`、原生 `<picker>`、跨分包交互 |
+| **UniApp** | Vue 3（Vite 5 + Pinia + UnoCSS + easycom）与 Vue 2 | 已验证 | 作用域插槽、`:class` 数组、`virtualHost`、`externalClasses`、Vue 自绘 TabBar |
 | **`@vant/weapp`** | `1.11.7` | 已验证（`0` `wx.*` 缺口） | `van-nav-bar`、`van-tabs`、`van-cell`、`van-field`、`van-switch`、`van-button`（`bind:click`）、`van-popup` |
 | **`tdesign-miniprogram`** | `1.18.0` | 已验证（`0` `wx.*` 缺口） | `t-navbar`、`t-tabs`、`t-cell`、`t-switch`、`t-tag`、`t-button`（`virtualHost: true`、`boundingBox`、元素截图） |
 | **`weui-miniprogram`** | `1.5.6` | 已验证（`0` `wx.*` 缺口） | `mp-navigation-bar`、`mp-cells`、`mp-badge`、`mp-dialog`（`<template>` 简写）、`mp-toptips` |
+
+> 可直接克隆运行仓内三栈最小示例工程：见 [`examples/README.md`](./examples/README.md)（原生 / Taro `.spec.ts` / UniApp Vue 3 `.spec.ts`）。
 
 ---
 
@@ -286,7 +325,7 @@ npm run check && npm test
 npm run pack:offline
 ```
 
-一键打包 `dist-offline/mp-headless-runtime-offline-v0.18.0.zip`（与 `.tar.gz`），内含：
+一键打包 `dist-offline/mp-headless-runtime-offline-v1.0.0.zip`（与 `.tar.gz`），内含：
 - 零外网 `npm-cache/`（构建时已自动验证纯离线安装）
 - `LICENSES.json` 与全量 `SHA256SUMS.txt`
 - `ci-templates/`（GitHub Actions、GitLab CI、Jenkins）
@@ -295,12 +334,22 @@ npm run pack:offline
 
 ---
 
+## v1.0.0 稳定契约与语义化版本承诺
+
+自 **`v1.0.0`** 起，本仓库遵循严格 [SemVer 2.0.0](https://semver.org/) 稳定契约：
+- **公共导出稳定**：`mp-headless-runtime`、`mp-headless-runtime/test`、`mp-headless-runtime/mcp` 导出符号与 `types/*.d.ts` 签名在 `1.x` 周期内保持向后兼容。
+- **CLI 与门禁 Schema 稳定**：`mp-headless` 核心命令（`init` / `test` / `run` / `gate` / `report` / `inspect` / `mcp` / `doctor` / `merge-reports` / `policy`）、契约 `schemaVersion: 2`、`seal.json` 验签结构、以及 13 个 MCP 工具名在 `1.x` 内不做破坏性变更。
+- **运行环境建议**：支持 `Node >= 22`，**推荐使用 `Node 22 LTS` 或 `Node 24 LTS`**（可避免上游传递依赖在奇数版 Node 上打印 `EBADENGINE` 提示）。
+
+---
+
 ## 公开路线图与社区交流
 
 - [x] 原生 / Taro 3&4 / UniApp Vue 2&3 只读编译保真（零 `node_modules` 魔改）
-- [x] `@vant/weapp`、`tdesign-miniprogram`、`weui-miniprogram` 三大主流组件库实战通过
-- [x] 30 秒 `npx mp-headless init`、原生 `.spec.ts`、4 端 UX 矩阵、Report 2.0、12 工具 MCP Server
-- [x] 全链路 0 明文敏感脱敏、SHA-256 防篡改质量门禁、零外网企业离线包
+- [x] 五大标杆开源小程序（Native / Taro 4.2 / UniApp Vue 3）与 `@vant/weapp`、`tdesign-miniprogram`、`weui-miniprogram` 全量实战通过
+- [x] 30 秒 `npx mp-headless init`、原生 `.spec.ts`、4 端 UX 矩阵、Report 3.0（流转图/三泳道瀑布图/路由覆盖率/CPU 热点）、13 工具 MCP Server 与官方 MCP Registry `server.json`
+- [x] 全链路 0 明文敏感脱敏、SHA-256 防篡改质量门禁、npm OIDC SLSA Provenance 与零外网企业离线包
+- [x] GitHub Pages 在线交互式 Report 3.0 Demo 与 `examples/` 三栈可跑示例
 - [ ] 扩展更多公开生态组件库验证（`wot-design-uni`、`uview-plus`、`nutui-taro`）— [提交组件库兼容需求](https://github.com/Wangjian-damon/mp-headless-runtime/issues/new?template=compat_request.yml)
 - [ ] 视觉基线对比审批 CLI（`--update-snapshots` 交互式 Diff 复核）
 - [ ] 官方封装 GitHub Action（`setup-mp-headless`）与 PR 评论摘要卡片

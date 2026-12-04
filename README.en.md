@@ -6,14 +6,31 @@
 
 **Playwright-grade headless runtime, multi-device UX audit, hybrid router, tamper-evident quality gate, interactive Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), and AI-native MCP Server for compiled WeChat Mini Programs.**
 
-[简体中文](./README.md) | **English** · [Changelog](./CHANGELOG.md) · [Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+[简体中文](./README.md) | **English** · [Live Interactive Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [Runnable Examples (`examples/`)](./examples/README.md) · [Changelog](./CHANGELOG.md) · [Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
 
 [![npm version](https://img.shields.io/npm/v/mp-headless-runtime.svg)](https://www.npmjs.com/package/mp-headless-runtime)
 [![CI (3-OS Matrix)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
-[![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
+[![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.21.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
+
+---
+
+### Try in 10 Seconds: Live Demo · 30s Init · Cursor / Claude Code MCP
+
+> **Explore live CI-generated interactive reports directly in your browser (zero install)**:
+> - **[Interactive Report 3.0 (Route Coverage, SVG Page Flow Graph, 3-Lane Waterfall, Trace Tap Dot, V8 CPU Hotspots)](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)**
+> - **[4-Device Responsive, Dark Mode & 22px WeChat Care Large-Font Matrix](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
+
+```bash
+# 1) 30-second zero-config onboarding (Node 22 LTS or Node 24 LTS recommended)
+npx mp-headless init
+
+# 2) Give Cursor / Claude Code / Codex a 13-tool WeChat Mini Program MCP Server:
+# { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+```
 
 ---
 
@@ -36,20 +53,27 @@
 
 ---
 
-## Visual Preview
+## Visual Preview (Rendered Headlessly from Real Compiled Artifacts)
 
-### 1. HTML Report 2.0 — Approver Overview & UX Scorecard
-Tamper-evident SHA-256 verdict banner, UX Scorecard KPI (with per-rule capped Lighthouse-style scoring & `setData` peak payload), and embedded Chromium-projected Mini Program screenshots—completely self-contained in a single offline `report.html`.
+### 1. Five Landmark Open-Source Mini Programs · 3-Stack Headless Verification
+Zero WeChat DevTools, zero artifact mutations (`artifactBefore.sha256 === artifactAfter.sha256`) across **Taro 4.2 (`taroify/taroify`)**, **UniApp Vue 3 (`feige996/unibest`)**, and **Native WeChat (`wechat-app-mall` 21.9k★, `miniprogram-demo` 7.2k★, `tdesign-miniprogram-starter-retail`)**:
 
-![Report 2.0 Approver Overview](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-overview.png)
+![3-Stack Real Open-Source Mini Programs Showcase](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/oss-3stack-showcase.png)
 
-### 2. Interactive Trace Viewer — Filmstrip, Action Tap Dot & `setData` Diff
-Inspect any step with Before / Action (exact red tap coordinate dot) / After screenshot toggling, per-step `setData` state diff, redacted `wx.request` network delta, and WXML snapshot—plus optional `--playwright-trace` `.zip` export openable directly in `npx playwright show-trace`.
+### 2. Interactive Report 3.0 — Approver Overview, Route Coverage & SVG Page Flow Graph
+Tamper-evident SHA-256 verdict banner, UX Scorecard KPI (per-rule capped Lighthouse-style scoring & `setData` peak payload), **app.json Route Coverage**, and **auto-aggregated inline SVG Page Interaction Flow Graph**—self-contained in a single offline `report.html` ([open live demo](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)).
 
-![Report 2.0 Interactive Trace Viewer](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-trace-viewer.png)
+![Report 3.0 Approver Overview & Page Flow Graph](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-overview.png)
 
-### 3. Multi-Device Responsive, Dark Mode & WeChat Care Large Font Matrix
-Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-large-font` (`22px` WeChat accessibility mode) side-by-side to catch overflow, truncation, and UX regressions automatically (`matrix-report.html`).
+### 3. Interactive Trace Viewer & Coordinate-Level UX Visual Overlay
+Inspect any step with Before / Action (exact red tap coordinate dot) / After screenshot toggling, per-step `setData` state diff, redacted `wx.request` delta, **numbered UX issue bounding boxes overlaid on the screenshot**, and **3-Lane Millisecond Timeline Waterfall**—plus optional `--playwright-trace` `.zip` export openable in `npx playwright show-trace`.
+
+![Report 3.0 Interactive Trace Viewer](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-trace-viewer.png)
+
+![Report 3.0 UX Visual Overlay](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/report-waterfall.png)
+
+### 4. Multi-Device Responsive, Dark Mode & WeChat Care Large Font Matrix
+Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-large-font` (`22px` WeChat accessibility mode) side-by-side to catch overflow, truncation, and UX regressions automatically ([open live demo](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)).
 
 ![Multi-Device Responsive Matrix Report](https://raw.githubusercontent.com/Wangjian-damon/mp-headless-runtime/main/docs/assets/device-matrix.png)
 
@@ -248,16 +272,30 @@ npm run check && npm test
 
 ---
 
-## Verified Ecosystem Compatibility
+## Verified Frameworks, UI Libraries & 5 Landmark Open-Source Mini Programs
+
+### 1. Real-World 3-Stack Open-Source Verification (`PASS_BROWSER_VISUAL`, Read-Only)
+
+| Open-Source Project | Stack | Scale & Real-World Complexity | Verified Flows |
+|---|---|---|---|
+| [`EastWorld/wechat-app-mall`](https://github.com/EastWorld/wechat-app-mall) (21.9k★) | Native WeChat | 97 routes, 5 subPackages, `@vant/weapp` + `apifm-wxapi`, bare `require('config.js')`, custom navbar | `inspect`, `init`, `iphone-15-pro` (`navHeight=99`), 3-tab journey + Report 3.0 |
+| [`wechat-miniprogram/miniprogram-demo`](https://github.com/wechat-miniprogram/miniprogram-demo) (7.2k★) | Native WeChat | 356 routes, 11 subPackages, Tencent official showcase | `inspect`, `init`, accordion tap expansion + tab switch + Report 3.0 |
+| [`Tencent/tdesign-miniprogram-starter-retail`](https://github.com/Tencent/tdesign-miniprogram-starter-retail) | Native WeChat | 29 routes, 5 subPackages, `tdesign-miniprogram`, `custom-tab-bar`, **no DevTools "Build npm"** | Virtual `miniprogram_npm` → `node_modules`, 4 tabs + subPackage search + Report 3.0 |
+| [`taroify/taroify`](https://github.com/taroify/taroify) (1.1k★) | **Taro 4.2.1 + React 18** | 74 routes, 6 subPackages, 3,230 compiled files, Webpack 5 | `inspect`, `init`, tap into subPackage + `back()` + Switch/Dialog/Tabs switching + Report 3.0 |
+| [`feige996/unibest`](https://github.com/feige996/unibest) (2.3k★) | **UniApp Vue 3 + Vite 5** | Pinia + UnoCSS + Vue custom TabBar (`tabBar.custom: true` without physical `custom-tab-bar/`) | `inspect` (`0` `wx.*` gaps), `init`, 100% route coverage (3/3) + Report 3.0 |
+
+### 2. Framework & Public UI Library Compatibility Matrix
 
 | Stack / UI Library | Tested Version | Status | Notes |
 |---|---|---|---|
-| **Native WeChat** | Standard `app.json` + `miniprogram_npm` | Verified | Full WXML, WXS, `<template>` shorthand, subPackages, custom components |
-| **Taro** | `3.5.7` (Vue 3, 15MB / 381-route) & `4.3` (React TS) | Verified | Dynamic/duplicate `id`, `selectComponent('#id')`, native `<picker>` |
-| **UniApp** | Vue 3 (Vite + Pinia + easycom) & Vue 2 | Verified | Scoped slots, `:class` arrays, `virtualHost`, `externalClasses`, Vue state summary |
+| **Native WeChat** | Standard `app.json` + `miniprogram_npm` / virtual `node_modules` | Verified | Full WXML, WXS, `<template>` shorthand, subPackages, `custom-tab-bar`, bare/root `require` |
+| **Taro** | `3.5.7` (Vue 3, 15MB / 381-route) & `4.2.1` / `4.3` (React 18 TS) | Verified | Dynamic/duplicate `id`, `selectComponent('#id')`, native `<picker>`, subPackage nav |
+| **UniApp** | Vue 3 (Vite 5 + Pinia + UnoCSS + easycom) & Vue 2 | Verified | Scoped slots, `:class` arrays, `virtualHost`, `externalClasses`, Vue custom TabBar |
 | **`@vant/weapp`** | `1.11.7` | Verified (`0` `wx.*` gaps) | `van-nav-bar`, `van-tabs`, `van-cell`, `van-field`, `van-switch`, `van-button` (`bind:click`), `van-popup` |
 | **`tdesign-miniprogram`** | `1.18.0` | Verified (`0` `wx.*` gaps) | `t-navbar`, `t-tabs`, `t-cell`, `t-switch`, `t-tag`, `t-button` (`virtualHost: true`, `boundingBox`, `screenshot`) |
 | **`weui-miniprogram`** | `1.5.6` | Verified (`0` `wx.*` gaps) | `mp-navigation-bar`, `mp-cells`, `mp-badge`, `mp-dialog` (`<template>` shorthand), `mp-toptips` |
+
+> Clone and run 3 ready-to-execute starter templates in [`examples/README.md`](./examples/README.md) (Native / Taro `.spec.ts` / UniApp Vue 3 `.spec.ts`).
 
 ---
 
@@ -284,7 +322,7 @@ npm run check && npm test
 npm run pack:offline
 ```
 
-Builds `dist-offline/mp-headless-runtime-offline-v0.18.0.zip` (and `.tar.gz`) containing:
+Builds `dist-offline/mp-headless-runtime-offline-v1.0.0.zip` (and `.tar.gz`) containing:
 - Zero-network `npm-cache/` (verified offline install)
 - `LICENSES.json` & `SHA256SUMS.txt`
 - `ci-templates/` (GitHub Actions, GitLab CI, Jenkins)
@@ -293,12 +331,22 @@ Builds `dist-offline/mp-headless-runtime-offline-v0.18.0.zip` (and `.tar.gz`) co
 
 ---
 
+## v1.0.0 Stability & SemVer Guarantee
+
+Starting with **`v1.0.0`**, `mp-headless-runtime` adheres strictly to [SemVer 2.0.0](https://semver.org/):
+- **Stable Public Exports**: `mp-headless-runtime`, `mp-headless-runtime/test`, `mp-headless-runtime/mcp`, and `types/*.d.ts` signatures remain backwards-compatible throughout `1.x`.
+- **Stable CLI, Gate Schema & MCP Tool Contract**: Core CLI commands (`init`, `test`, `run`, `gate`, `report`, `inspect`, `mcp`, `doctor`, `merge-reports`, `policy`), contract `schemaVersion: 2`, `seal.json` attestation format, and the 13 MCP tool names remain stable across `1.x`.
+- **Node.js Recommendation**: Supports `Node >= 22`; **`Node 22 LTS` or `Node 24 LTS` is recommended** for a completely clean install with zero transitive `EBADENGINE` warnings.
+
+---
+
 ## Roadmap & Community
 
 - [x] Native / Taro 3 & 4 / UniApp Vue 2 & 3 read-only fidelity (zero `node_modules` patching)
-- [x] Verified compatibility with `@vant/weapp`, `tdesign-miniprogram`, `weui-miniprogram`
-- [x] 30-second `npx mp-headless init`, native `.spec.ts`, 4-device UX matrix, Report 2.0, 12-tool MCP Server
-- [x] Full-chain zero-plaintext PII redaction, SHA-256 tamper-evident gate, and air-gapped offline bundles
+- [x] End-to-end verification across 5 landmark open-source Mini Programs (Native / Taro 4.2 / UniApp Vue 3) and `@vant/weapp`, `tdesign-miniprogram`, `weui-miniprogram`
+- [x] 30-second `npx mp-headless init`, native `.spec.ts`, 4-device UX matrix, Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), 13-tool MCP Server & Official MCP Registry `server.json`
+- [x] Full-chain zero-plaintext PII redaction, SHA-256 tamper-evident gate, npm OIDC SLSA Provenance, and air-gapped offline bundles
+- [x] Live GitHub Pages interactive Report 3.0 demo & runnable 3-stack `examples/`
 - [ ] Expanded public UI library matrix (`wot-design-uni`, `uview-plus`, `nutui-taro`) — [request a library](https://github.com/Wangjian-damon/mp-headless-runtime/issues/new?template=compat_request.yml)
 - [ ] Interactive visual snapshot approval CLI (`--update-snapshots` diff review)
 - [ ] First-party GitHub Action (`setup-mp-headless`) with PR comment summary integration

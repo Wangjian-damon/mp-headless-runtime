@@ -5,6 +5,7 @@ fixtures/uniapp-vue3-app/node_modules/
 /runs/
 /report/
 /dist-offline/
+/site-dist/
 /acceptance-*/
 .DS_Store
 *.log

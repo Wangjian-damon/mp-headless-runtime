@@ -766,9 +766,35 @@ export function wrapArtifactSourceForWxmlFidelity(
   const normRoot = miniprogramRootPath ? path.resolve(miniprogramRootPath) : null;
   const virtualNpm = createVirtualNpmResolver(normRoot);
 
+  // Real WeChat allows `tabBar.custom = true` without a physical `custom-tab-bar/index` component
+  // (common in UniApp frameworks like unibest/uView/wot-design-uni that hide native tabBar and render
+  // their own Vue tabBar inside page layouts). Provide a read-only virtual no-op custom-tab-bar in memory
+  // so the simulator does not fail with Missing module while preserving `tabBar.custom = true`.
+  const virtualFiles = new Map();
+  if (normRoot) {
+    try {
+      const appJsonRaw = baseSource.readText(path.join(normRoot, 'app.json'));
+      const appCfg = typeof appJsonRaw === 'string' ? JSON.parse(appJsonRaw) : null;
+      if (appCfg?.tabBar?.custom === true) {
+        const ctbJs = path.join(normRoot, 'custom-tab-bar', 'index.js');
+        if (!baseSource.has(ctbJs) && !virtualNpm.resolve(ctbJs)) {
+          virtualFiles.set(ctbJs, 'Component({});\n');
+          virtualFiles.set(path.join(normRoot, 'custom-tab-bar', 'index.json'), '{"component":true}\n');
+          virtualFiles.set(path.join(normRoot, 'custom-tab-bar', 'index.wxml'), '');
+          virtualFiles.set(path.join(normRoot, 'custom-tab-bar', 'index.wxss'), '');
+        }
+      }
+    } catch {
+      // ignore invalid app.json
+    }
+  }
+
   function hasFileEffective(filePath) {
     if (cacheAllReads && hasCache.has(filePath)) return hasCache.get(filePath);
     let exists = baseSource.has(filePath);
+    if (!exists && virtualFiles.size > 0 && typeof filePath === 'string') {
+      exists = virtualFiles.has(path.resolve(filePath));
+    }
     if (!exists) {
       exists = Boolean(virtualNpm.resolve(filePath));
     }
@@ -779,6 +805,10 @@ export function wrapArtifactSourceForWxmlFidelity(
   function readRawTextEffective(filePath) {
     const raw = baseSource.readText(filePath);
     if (raw !== undefined) return raw;
+    if (virtualFiles.size > 0 && typeof filePath === 'string') {
+      const vHit = virtualFiles.get(path.resolve(filePath));
+      if (vHit !== undefined) return vHit;
+    }
     const mapped = virtualNpm.resolve(filePath);
     if (!mapped) return undefined;
     try {
