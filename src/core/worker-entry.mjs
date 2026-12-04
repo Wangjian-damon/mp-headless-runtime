@@ -99,6 +99,7 @@ process.on('message', async (msg) => {
         expectedRuntimeNonce: cfg.expectedRuntimeNonce,
         strictMocks: cfg.strictMocks,
         updateBaselines: cfg.updateBaselines,
+        updateSnapshots: cfg.updateSnapshots,
         uxAudit: cfg.uxAudit || false,
         requestCodec
       });

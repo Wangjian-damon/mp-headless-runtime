@@ -23,6 +23,18 @@ import {
   summarizeCpuProfile
 } from './core/observability.mjs';
 import { initMiniProgramProject, detectMiniProgramArtifact } from './core/init.mjs';
+import {
+  normalizeUpdateSnapshotsMode,
+  collectVisualSnapshotsFromRun,
+  generateSnapshotsReviewHtml,
+  approveVisualSnapshots
+} from './core/snapshots.mjs';
+import {
+  PR_COMMENT_MARKER_PREFIX,
+  buildStickyPrMarker,
+  formatStickyPrComment,
+  upsertGitHubPrComment
+} from './core/pr-comment.mjs';
 
 export {
   defineConfig,
@@ -58,7 +70,15 @@ export {
   loadRouteWxmlBindings,
   summarizeCpuProfile,
   initMiniProgramProject,
-  detectMiniProgramArtifact
+  detectMiniProgramArtifact,
+  normalizeUpdateSnapshotsMode,
+  collectVisualSnapshotsFromRun,
+  generateSnapshotsReviewHtml,
+  approveVisualSnapshots,
+  PR_COMMENT_MARKER_PREFIX,
+  buildStickyPrMarker,
+  formatStickyPrComment,
+  upsertGitHubPrComment
 };
 
 /**

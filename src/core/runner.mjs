@@ -152,6 +152,7 @@ export function createTaskExecutor({
   expectedRuntimeNonce = null,
   strictMocks = false,
   updateBaselines = false,
+  updateSnapshots = undefined,
   requestCodec = null,
   uxAudit = false
 }) {
@@ -527,6 +528,7 @@ export function createTaskExecutor({
             interactionMetrics,
             requestCodec,
             updateBaselines,
+            updateSnapshots,
             shouldTrace,
             recordEvent,
             captureTraceScreenshot,
@@ -1024,6 +1026,7 @@ export async function runContract({
   strictMocks = false,
   failFastUnsupported = false,
   updateBaselines = false,
+  updateSnapshots = undefined,
   networkMode = 'mock',
   allowHosts = [],
   replayMocksPath = null,
@@ -1175,6 +1178,7 @@ export async function runContract({
         expectedRuntimeNonce,
         strictMocks,
         updateBaselines,
+        updateSnapshots,
         uxAudit,
         configPath,
         projectName
@@ -1208,6 +1212,7 @@ export async function runContract({
       expectedRuntimeNonce,
       strictMocks,
       updateBaselines,
+      updateSnapshots,
       requestCodec,
       uxAudit
     });

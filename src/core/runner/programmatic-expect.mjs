@@ -6,6 +6,11 @@ import { sha256 } from '../evidence.mjs';
 import { isSensitiveKey, redactSensitiveData } from '../redaction.mjs';
 import { PAGE_SYMBOL, LOCATOR_SYMBOL, activeContextStorage, ExpectAssertionError } from './programmatic-context.mjs';
 import { describeLocator, matchRouteQuery, matchRequestEntry, pollUntil } from './shared-matchers.mjs';
+import {
+  normalizeUpdateSnapshotsMode,
+  shouldWriteBaselineBeforeCompare,
+  shouldWriteBaselineAfterCompare
+} from '../snapshots.mjs';
 
 function makeExpect(actual, { soft = false, negated = false } = {}) {
   const getCtx = () => activeContextStorage.getStore() || null;
@@ -330,15 +335,36 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
         } catch {
           baselineExists = false;
         }
+        const snapMode = normalizeUpdateSnapshotsMode({
+          updateSnapshots: ctx.updateSnapshots,
+          updateBaselines: ctx.updateBaselines
+        });
         let diffResult;
         let diffRel = null;
         let baseCopyRel = null;
-        if (ctx.updateBaselines || opts.updateBaseline || (!baselineExists && opts.createBaselineIfMissing)) {
+        if (
+          shouldWriteBaselineBeforeCompare({
+            mode: snapMode,
+            baselineExists,
+            createBaselineIfMissing: Boolean(opts.createBaselineIfMissing),
+            updateBaseline: Boolean(opts.updateBaseline)
+          })
+        ) {
           await fs.mkdir(path.dirname(baselineAbs), { recursive: true });
           await fs.copyFile(curAbs, baselineAbs);
-          diffResult = { pass: true, baselineUpdated: true, diffRatio: 0, diffPixels: 0, maxDiffRatio: opts.maxDiffRatio ?? 0.01 };
+          diffResult = {
+            pass: true,
+            ...(baselineExists ? { baselineUpdated: true } : { baselineCreated: true }),
+            diffRatio: 0,
+            diffPixels: 0,
+            maxDiffRatio: opts.maxDiffRatio ?? 0.01
+          };
         } else if (!baselineExists) {
-          diffResult = { pass: false, error: `baseline not found: ${baselineAbs}`, diffRatio: 1 };
+          diffResult = {
+            pass: false,
+            error: `baseline not found: ${baselineAbs} (run with --update-snapshots missing or approve via "mp-headless snapshots approve")`,
+            diffRatio: 1
+          };
         } else {
           const baseCopyName = `visualdiff-base-${ctx.tc.id}-iter${ctx.iteration}${ctx.attempt > 0 ? `-a${ctx.attempt}` : ''}-step${stepIdx}.png`;
           baseCopyRel = path.join('screenshots', baseCopyName);
@@ -367,6 +393,10 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
             sha256: sha256(await fs.readFile(diffAbs))
           });
           ctx.createdExplicitFiles.push(diffRel);
+          if (shouldWriteBaselineAfterCompare({ mode: snapMode, diffPassed: diffResult.pass })) {
+            await fs.copyFile(curAbs, baselineAbs);
+            diffResult = { ...diffResult, pass: true, baselineUpdated: true };
+          }
         }
         ctx.timings.screenshotMs += performance.now() - t0;
         const pass = negated ? !diffResult.pass : Boolean(diffResult.pass);
@@ -417,7 +447,8 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
           expected: `diffRatio<=${opts.maxDiffRatio ?? 0.01}`,
           actual: diffResult.diffRatio ?? 1,
           screenshot: { evidenceId: eid, path: curRel, sha256: curHash, tag: 'visualDiff' },
-          detail: { currentPath: curRel, baselinePath: baseCopyRel, diffPath: diffRel, ...diffResult }
+          visualDiff: { currentPath: curRel, baselinePath: baseCopyRel, baselineTargetPath: baselineAbs, diffPath: diffRel, metrics: diffResult },
+          detail: { currentPath: curRel, baselinePath: baseCopyRel, baselineTargetPath: baselineAbs, diffPath: diffRel, ...diffResult }
         });
         if (!pass) {
           ctx.caseResult.status = 'FAIL';
@@ -647,16 +678,29 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
         } catch {
           baseExists = false;
         }
+        const elSnapMode = normalizeUpdateSnapshotsMode({
+          updateSnapshots: ctx.updateSnapshots,
+          updateBaselines: ctx.updateBaselines
+        });
         let diffResult;
         let diffRel = null;
         let baseCopyRel = null;
-        if (!baseExists && (opts.createBaselineIfMissing || ctx.updateBaselines)) {
+        if (
+          shouldWriteBaselineBeforeCompare({
+            mode: elSnapMode,
+            baselineExists: baseExists,
+            createBaselineIfMissing: Boolean(opts.createBaselineIfMissing),
+            updateBaseline: Boolean(opts.updateBaseline)
+          })
+        ) {
           await fs.mkdir(path.dirname(baseAbs), { recursive: true });
           await fs.copyFile(curAbs, baseAbs);
-          diffResult = { pass: true, baselineCreated: true, diffRatio: 0, diffPixels: 0 };
-        } else if (baseExists && (opts.updateBaseline || ctx.updateBaselines)) {
-          await fs.copyFile(curAbs, baseAbs);
-          diffResult = { pass: true, baselineUpdated: true, diffRatio: 0, diffPixels: 0 };
+          diffResult = {
+            pass: true,
+            ...(baseExists ? { baselineUpdated: true } : { baselineCreated: true }),
+            diffRatio: 0,
+            diffPixels: 0
+          };
         } else if (!baseExists) {
           diffResult = { pass: false, error: `baseline not found: ${baseAbs}`, diffRatio: 1 };
         } else {
@@ -683,6 +727,10 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
             sha256: sha256(await fs.readFile(diffAbs))
           });
           ctx.createdExplicitFiles.push(diffRel);
+          if (shouldWriteBaselineAfterCompare({ mode: elSnapMode, diffPassed: diffResult.pass })) {
+            await fs.copyFile(curAbs, baseAbs);
+            diffResult = { ...diffResult, pass: true, baselineUpdated: true };
+          }
         }
         ctx.timings.screenshotMs += performance.now() - t0;
         const pass = negated ? !diffResult.pass : Boolean(diffResult.pass);
@@ -735,8 +783,8 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
           expected: `element diffRatio<=${opts.maxDiffRatio ?? 0.01}`,
           actual: diffResult.diffRatio ?? 1,
           screenshot: { evidenceId: eid, path: curRel, sha256: curHash, tag: 'elementVisualDiff' },
-          visualDiff: { currentPath: curRel, baselinePath: baseCopyRel, diffPath: diffRel, metrics: diffResult },
-          detail: { currentPath: curRel, baselinePath: baseCopyRel, diffPath: diffRel, ...diffResult }
+          visualDiff: { currentPath: curRel, baselinePath: baseCopyRel, baselineTargetPath: baseAbs, diffPath: diffRel, metrics: diffResult },
+          detail: { currentPath: curRel, baselinePath: baseCopyRel, baselineTargetPath: baseAbs, diffPath: diffRel, ...diffResult }
         });
         if (!pass) {
           ctx.caseResult.status = 'FAIL';

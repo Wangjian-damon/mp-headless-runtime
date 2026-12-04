@@ -1,0 +1,266 @@
+name: 'WeChat Mini Program Headless E2E & UX Gate (mp-headless-runtime)'
+description: 'Run Playwright-grade headless E2E tests, 4-device UX matrix, Report 3.0 & sticky PR comment summary for compiled WeChat Mini Programs without WeChat DevTools.'
+author: 'Wangjian-damon'
+
+branding:
+  icon: 'check-circle'
+  color: 'green'
+
+inputs:
+  artifact:
+    description: 'Path to compiled WeChat Mini Program (e.g. dist/weapp, dist/build/mp-weixin, or native root). Optional if set in mp-test.config.mjs.'
+    required: false
+    default: ''
+  config:
+    description: 'Path to mp-test.config.{mjs,js,json}'
+    required: false
+    default: ''
+  test-dir:
+    description: 'Directory containing *.spec.{mjs,ts} programmatic tests'
+    required: false
+    default: ''
+  spec:
+    description: 'Comma-separated spec file paths'
+    required: false
+    default: ''
+  contract:
+    description: 'Optional schemaVersion=2 JSON contract file (switches from `test` to `run`)'
+    required: false
+    default: ''
+  provider:
+    description: 'Execution provider: browser-visual | headless-logic | hybrid'
+    required: false
+    default: 'browser-visual'
+  device:
+    description: 'Device preset (e.g. iphone-15-pro, iphone-se, wechat-dark, wechat-large-font)'
+    required: false
+    default: 'iphone-15-pro'
+  devices:
+    description: 'Comma-separated device presets for multi-device visual matrix (e.g. iphone-se,iphone-15-pro,wechat-dark,wechat-large-font)'
+    required: false
+    default: ''
+  out-dir:
+    description: 'Output directory for sealed run evidence and Report 3.0'
+    required: false
+    default: 'runs/ci'
+  ux-audit:
+    description: 'Enable automated UX & MiniTest-grade performance audit (true/false)'
+    required: false
+    default: 'true'
+  cpu-profile:
+    description: 'Enable opt-in V8 CPU flamegraph profiler (true/false)'
+    required: false
+    default: 'false'
+  min-route-coverage:
+    description: 'Optional CI gate threshold: minimum app.json route coverage percentage (0-100)'
+    required: false
+    default: ''
+  min-ux-score:
+    description: 'Optional CI gate threshold: minimum UX score (0-100)'
+    required: false
+    default: ''
+  max-ux-errors:
+    description: 'Optional CI gate threshold: maximum allowed error-level UX issues'
+    required: false
+    default: ''
+  fail-on-perf-warnings:
+    description: 'Fail CI gate when MiniTest performance warnings are detected (true/false)'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to install (>= 22, LTS 22 or 24 recommended)'
+    required: false
+    default: '22'
+  install-chromium:
+    description: 'Install Playwright Chromium automatically when provider needs visual rendering (true/false)'
+    required: false
+    default: 'true'
+  upload-artifacts:
+    description: 'Upload Report 3.0, sealed evidence, and snapshot review HTML as workflow artifact (true/false)'
+    required: false
+    default: 'true'
+  artifact-name:
+    description: 'Uploaded GitHub Actions artifact name'
+    required: false
+    default: 'mp-headless-report'
+  comment-pr:
+    description: 'Post or update a sticky PR quality gate summary comment on pull_request events (true/false)'
+    required: false
+    default: 'true'
+  comment-key:
+    description: 'Sticky PR comment key (change when running multiple jobs on the same PR)'
+    required: false
+    default: 'default'
+  github-token:
+    description: 'GitHub token used to upsert sticky PR comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  ok:
+    description: 'Whether the quality gate passed ("true" or "false")'
+    value: ${{ steps.run-mp.outputs.ok }}
+  verdict:
+    description: 'Quality gate verdict (e.g. PASS_BROWSER_VISUAL, FAIL, PASS_HYBRID)'
+    value: ${{ steps.run-mp.outputs.verdict }}
+  run-dir:
+    description: 'Path to the sealed run output directory'
+    value: ${{ steps.run-mp.outputs.run_dir }}
+  report-html:
+    description: 'Path to the generated interactive Report 3.0 HTML file'
+    value: ${{ steps.run-mp.outputs.report_html }}
+  ux-score:
+    description: 'Average UX scorecard score (0-100) if UX audit was enabled'
+    value: ${{ steps.run-mp.outputs.ux_score }}
+  route-coverage:
+    description: 'Declared app.json route coverage percentage (0-100)'
+    value: ${{ steps.run-mp.outputs.route_coverage }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install mp-headless-runtime action dependencies
+      shell: bash
+      run: |
+        if [ ! -d "${{ github.action_path }}/node_modules/playwright-core" ]; then
+          npm --prefix "${{ github.action_path }}" ci --omit=dev
+        fi
+
+    - name: Install Chromium (Playwright-core)
+      if: inputs.install-chromium == 'true' && inputs.provider != 'headless-logic'
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          npx --prefix "${{ github.action_path }}" playwright-core install --with-deps chromium
+        else
+          npx --prefix "${{ github.action_path }}" playwright-core install chromium
+        fi
+
+    - name: Run mp-headless-runtime verification
+      id: run-mp
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_ARTIFACT: ${{ inputs.artifact }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_TEST_DIR: ${{ inputs.test-dir }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_CONTRACT: ${{ inputs.contract }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_DEVICE: ${{ inputs.device }}
+        INPUT_DEVICES: ${{ inputs.devices }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_UX_AUDIT: ${{ inputs.ux-audit }}
+        INPUT_CPU_PROFILE: ${{ inputs.cpu-profile }}
+        INPUT_MIN_ROUTE_COVERAGE: ${{ inputs.min-route-coverage }}
+        INPUT_MIN_UX_SCORE: ${{ inputs.min-ux-score }}
+        INPUT_MAX_UX_ERRORS: ${{ inputs.max-ux-errors }}
+        INPUT_FAIL_ON_PERF: ${{ inputs.fail-on-perf-warnings }}
+      run: |
+        CLI="$ACTION_PATH/src/cli.mjs"
+        ARGS=()
+        if [ -n "$INPUT_CONTRACT" ]; then
+          ARGS+=(run --contract "$INPUT_CONTRACT")
+        else
+          ARGS+=(test)
+          [ -n "$INPUT_TEST_DIR" ] && ARGS+=(--test-dir "$INPUT_TEST_DIR")
+          [ -n "$INPUT_SPEC" ] && ARGS+=(--spec "$INPUT_SPEC")
+        fi
+        [ -n "$INPUT_ARTIFACT" ] && ARGS+=(--artifact "$INPUT_ARTIFACT")
+        [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
+        [ -n "$INPUT_PROVIDER" ] && ARGS+=(--provider "$INPUT_PROVIDER")
+        [ -n "$INPUT_DEVICE" ] && ARGS+=(--device "$INPUT_DEVICE")
+        [ -n "$INPUT_DEVICES" ] && ARGS+=(--devices "$INPUT_DEVICES")
+        [ -n "$INPUT_OUT_DIR" ] && ARGS+=(--out "$INPUT_OUT_DIR")
+        [ "$INPUT_UX_AUDIT" = "true" ] && ARGS+=(--ux-audit)
+        [ "$INPUT_CPU_PROFILE" = "true" ] && ARGS+=(--cpu-profile)
+        [ -n "$INPUT_MIN_ROUTE_COVERAGE" ] && ARGS+=(--min-route-coverage "$INPUT_MIN_ROUTE_COVERAGE")
+        [ -n "$INPUT_MIN_UX_SCORE" ] && ARGS+=(--min-ux-score "$INPUT_MIN_UX_SCORE")
+        [ -n "$INPUT_MAX_UX_ERRORS" ] && ARGS+=(--max-ux-errors "$INPUT_MAX_UX_ERRORS")
+        [ "$INPUT_FAIL_ON_PERF" = "true" ] && ARGS+=(--fail-on-perf-warnings)
+
+        set +e
+        OUT_JSON=$(node "$CLI" "${ARGS[@]}")
+        EXIT_CODE=$?
+        set -e
+        echo "$OUT_JSON"
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+        OUT_JSON="$OUT_JSON" node -e '
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const raw = process.env.OUT_JSON || "{}";
+          let parsed = {};
+          try { parsed = JSON.parse(raw); } catch {}
+          let manifest = null;
+          if (parsed.dir) {
+            try {
+              manifest = JSON.parse(fs.readFileSync(path.join(parsed.dir, "manifest.json"), "utf8"));
+            } catch {}
+          }
+          const outFile = process.env.GITHUB_OUTPUT;
+          const append = (k, v) => fs.appendFileSync(outFile, `${k}=${v ?? ""}\n`);
+          append("ok", parsed.ok === true ? "true" : "false");
+          append("verdict", parsed.layerVerdict || (parsed.ok ? "PASS" : "FAIL"));
+          append("run_dir", parsed.dir || "");
+          append("report_html", parsed.htmlReport || "");
+          append("ux_score", manifest?.uxSummary?.avgScore ?? parsed.summary?.uxScore ?? "");
+          append("route_coverage", manifest?.routeCoverage?.coveragePct ?? parsed.summary?.routeCoverage?.coveragePct ?? "");
+        '
+
+    - name: Generate Visual Snapshot Review & Step Summary + Sticky PR Comment
+      if: always() && steps.run-mp.outputs.run_dir != ''
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUN_DIR: ${{ steps.run-mp.outputs.run_dir }}
+        COMMENT_PR: ${{ inputs.comment-pr }}
+        COMMENT_KEY: ${{ inputs.comment-key }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        INPUT_MIN_ROUTE_COVERAGE: ${{ inputs.min-route-coverage }}
+        INPUT_MIN_UX_SCORE: ${{ inputs.min-ux-score }}
+        INPUT_MAX_UX_ERRORS: ${{ inputs.max-ux-errors }}
+        INPUT_FAIL_ON_PERF: ${{ inputs.fail-on-perf-warnings }}
+      run: |
+        CLI="$ACTION_PATH/src/cli.mjs"
+        if [ -f "$RUN_DIR/manifest.json" ]; then
+          node "$CLI" snapshots --run "$RUN_DIR" --out "$RUN_DIR/snapshots-review.html" >/dev/null || true
+
+          COMMENT_ARGS=(pr-comment --run "$RUN_DIR" --marker-key "$COMMENT_KEY" --out "$RUN_DIR/pr-comment.md")
+          [ -n "$INPUT_MIN_ROUTE_COVERAGE" ] && COMMENT_ARGS+=(--min-route-coverage "$INPUT_MIN_ROUTE_COVERAGE")
+          [ -n "$INPUT_MIN_UX_SCORE" ] && COMMENT_ARGS+=(--min-ux-score "$INPUT_MIN_UX_SCORE")
+          [ -n "$INPUT_MAX_UX_ERRORS" ] && COMMENT_ARGS+=(--max-ux-errors "$INPUT_MAX_UX_ERRORS")
+          [ "$INPUT_FAIL_ON_PERF" = "true" ] && COMMENT_ARGS+=(--fail-on-perf-warnings)
+
+          if [ "$COMMENT_PR" = "true" ] && [ -n "$PR_NUMBER" ] && [ -n "$GITHUB_TOKEN" ]; then
+            COMMENT_ARGS+=(--post --pr "$PR_NUMBER" --repo "$GITHUB_REPOSITORY")
+          fi
+          node "$CLI" "${COMMENT_ARGS[@]}" || true
+
+          if [ -f "$RUN_DIR/pr-comment.md" ]; then
+            cat "$RUN_DIR/pr-comment.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+    - name: Upload Report 3.0 & Evidence Artifacts
+      if: always() && inputs.upload-artifacts == 'true' && steps.run-mp.outputs.run_dir != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.run-mp.outputs.run_dir }}
+        retention-days: 14
+
+    - name: Enforce Quality Gate Exit Code
+      shell: bash
+      run: |
+        if [ "${{ steps.run-mp.outputs.exit_code }}" != "0" ]; then
+          echo "mp-headless-runtime quality gate failed (verdict=${{ steps.run-mp.outputs.verdict }})" >&2
+          exit "${{ steps.run-mp.outputs.exit_code }}"
+        fi

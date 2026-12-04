@@ -8,7 +8,8 @@ import type {
   ProviderName,
   RequestCodec,
   RequestMockRule,
-  TraceMode
+  TraceMode,
+  UpdateSnapshotsMode
 } from './index.js';
 
 export interface MpLocator {
@@ -251,6 +252,7 @@ export function runProgrammaticTests(opts: {
   trace?: TraceMode;
   strictMocks?: boolean;
   updateBaselines?: boolean;
+  updateSnapshots?: UpdateSnapshotsMode | boolean;
   networkMode?: 'mock' | 'passthrough';
   allowHosts?: string[];
   replayMocksPath?: string | null;

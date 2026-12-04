@@ -2,6 +2,24 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.1.0] - 2026-12-04
+
+### Added
+- **Playwright-Style Visual Snapshot Update Modes & Interactive Approval CLI (`src/core/snapshots.mjs`, `src/cli.mjs`, `src/sdk.mjs`)**:
+  - Added `--update-snapshots [all|changed|missing|none]` (and `-u` shorthand for `--update-snapshots changed`, plus `updateSnapshots` in `mp-test.config.mjs` / `runContract` / `runProgrammaticTests` / `runDeviceMatrix`) across both programmatic `expect(page|locator).toMatchScreenshot()` and contract `visualDiff` steps:
+    - `missing`: automatically creates missing baselines without touching existing ones.
+    - `changed` (`-u`): creates missing baselines and updates only baselines whose pixel diff failed (zero git churn on matching baselines).
+    - `all`: overwrites all baselines unconditionally (equivalent to legacy `--update-baselines`).
+    - `none` (default): strict comparison without writing baselines.
+  - Added **`mp-headless snapshots [review|list] --run DIR [--out snapshots-review.html]`**: generates a self-contained, XSS-safe offline visual approval workbench with **3-Up Trio**, interactive CSS `clip-path` **Curtain Slider**, **Blink Toggle**, **Diff Heatmap**, status filters, and copyable approve commands—without ever breaking `seal.json`.
+  - Added **`mp-headless snapshots approve --run DIR [--id ID1,ID2 | --all] [--dry-run] [--no-missing]`**: promotes verified actual PNG captures to their tracked baseline paths with before/after SHA-256 audit output while keeping sealed evidence in `runDir` read-only.
+- **Official First-Party Composite GitHub Action (`action.yml`, `ci-templates/github-actions.yml`)**:
+  - Added first-party `uses: Wangjian-damon/mp-headless-runtime@v1` Composite GitHub Action with typed inputs (`artifact`, `config`, `test-dir`, `spec`, `contract`, `provider`, `device`, `devices`, `ux-audit`, `cpu-profile`, `min-route-coverage`, `min-ux-score`, `max-ux-errors`, `fail-on-perf-warnings`, `comment-pr`, `comment-key`, `upload-artifacts`) and outputs (`ok`, `verdict`, `run-dir`, `report-html`, `ux-score`, `route-coverage`).
+  - Automatically installs Chromium when needed, generates `snapshots-review.html`, writes `GITHUB_STEP_SUMMARY`, posts/updates a sticky PR summary comment, uploads Report 3.0 + sealed evidence via `actions/upload-artifact@v4`, and enforces the quality gate exit code.
+- **Zero-Plaintext Sticky GitHub PR Comment Summary Card (`src/core/pr-comment.mjs`, `mp-headless pr-comment`)**:
+  - Added `mp-headless pr-comment --run DIR [--out FILE] [--marker-key KEY] [--report-url URL] [--post --pr N --repo OWNER/REPO]` (plus SDK exports `formatStickyPrComment`, `upsertGitHubPrComment`, `buildStickyPrMarker`).
+  - Renders a redacted GitHub Flavored Markdown PR quality gate card with KPI table (Verdict, Cases/Assertions, Route Coverage, UX Scorecard, Perf Audits, Visual Snapshots, Duration/Device), Quality Threshold badges, collapsible Failed Cases, collapsible Visual Snapshot Diffs with approve CLI commands, and collapsible AI Suggested Coverage Gaps—and updates existing comments in place via an embedded sticky HTML marker (`GET` → `PATCH`/`POST`) to prevent PR comment spam.
+
 ## [1.0.1] - 2026-12-04
 
 ### Fixed (Live Post-Release Review)

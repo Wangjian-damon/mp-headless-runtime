@@ -1,96 +1,46 @@
-# GitHub Actions 模板：微信小程序无头质量门禁（PR 10 条冒烟 + 夜间全量 + 自动回帖 PR 验收单）
+# GitHub Actions 模板：微信小程序无头质量门禁（Official First-Party Action）
+# 一键运行 E2E + UX 审计 + 路由覆盖率门禁 + 自动更新 Sticky PR 验收卡片 + 上传 Report 3.0
 name: Mini Program Quality Gate
 
 on:
   pull_request:
-  schedule:
-    - cron: '0 18 * * *' # 北京时间凌晨 02:00 夜间全量回归
-  workflow_dispatch:
-    inputs:
-      scope:
-        description: 'Execution scope (smoke | full)'
-        default: 'full'
-        required: false
   push:
-    tags:
-      - 'v*'
-
-env:
-  ARTIFACT_DIR: dist/weapp
-  CONTRACT_PATH: tests/mp-contract.json
-  REPLAY_MOCKS: '' # 可选：tests/mocks-combined.json
-  SMOKE_CASES: 'TC01,TC02,TC03,TC04,TC05,TC06,TC07,TC08,TC09,TC10'
-  RUNTIME_DIR: mp-headless-runtime
-  SHADOW_MODE: 'true' # 试运行 1 周收敛后改为 'false'
+    branches: [main]
+  schedule:
+    - cron: '0 18 * * *' # 北京时间凌晨 02:00 夜间四机型矩阵全量回归
+  workflow_dispatch:
 
 jobs:
-  quality-gate:
+  pr-quality-gate:
     runs-on: ubuntu-latest
     permissions:
-      pull-requests: write
       contents: read
+      pull-requests: write # 用于自动发布/原位更新 Sticky PR 质量验收卡片
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+
+      # 如使用 Taro / UniApp，请先执行对应编译命令生成产物目录，例如：
+      # - run: npm ci && npm run build:weapp
+
+      - name: Run WeChat Mini Program E2E & UX Quality Gate
+        id: mp-gate
+        uses: Wangjian-damon/mp-headless-runtime@v1
         with:
-          node-version: '22'
-      - name: Run Mini Program Browser-Visual Gate (PR Smoke / Nightly Full)
-        id: mp_gate
-        shell: bash
-        run: |
-          mkdir -p mp-artifacts
-          EXTRA_ARGS=""
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${SMOKE_CASES}" ]; then
-            EXTRA_ARGS="${EXTRA_ARGS} --case ${SMOKE_CASES}"
-          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.scope }}" = "smoke" ] && [ -n "${SMOKE_CASES}" ]; then
-            EXTRA_ARGS="${EXTRA_ARGS} --case ${SMOKE_CASES}"
-          fi
-          if [ -n "${REPLAY_MOCKS}" ]; then
-            EXTRA_ARGS="${EXTRA_ARGS} --replay-mocks ${REPLAY_MOCKS}"
-          fi
-          # Provider 矩阵：含 screenshot/layoutAssert/visible/visualDiff 的契约必须用 browser-visual；
-          # 纯逻辑/状态契约可改用 headless-logic，并建议加 --fail-fast-unsupported 在开跑前拦截错配。
-          set +e
-          node "${RUNTIME_DIR}/src/cli.mjs" run \
-            --artifact "${ARTIFACT_DIR}" \
-            --contract "${CONTRACT_PATH}" \
-            --provider browser-visual \
-            --fail-fast-unsupported \
-            --strict-mocks \
-            ${EXTRA_ARGS} \
-            --out mp-runs \
-            --junit mp-artifacts/junit.xml \
-            --pr-summary mp-artifacts/pr-summary.md \
-            > mp-artifacts/run-result.json
-          EXIT_CODE=$?
-          set -e
-          RUN_DIR=$(node -e "const r=require('./mp-artifacts/run-result.json'); console.log(r.dir || '');")
-          if [ -n "$RUN_DIR" ]; then
-            cp "${RUN_DIR}/report.html" mp-artifacts/report.html
-            cp "${RUN_DIR}/assertions.csv" mp-artifacts/assertions.csv
-            cp "${RUN_DIR}/seal.json" mp-artifacts/seal.json
-            node "${RUNTIME_DIR}/src/cli.mjs" policy --run "${RUN_DIR}" --mode pr > mp-artifacts/policy-pr.json || true
-          fi
-          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
-          if [ "${SHADOW_MODE}" != "true" ] && [ "${EXIT_CODE}" -ne 0 ]; then
-            exit "${EXIT_CODE}"
-          fi
-      - name: Comment PR Summary for Approvers
-        if: always() && github.event_name == 'pull_request' && hashFiles('mp-artifacts/pr-summary.md') != ''
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const body = fs.readFileSync('mp-artifacts/pr-summary.md', 'utf8');
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body
-            });
-      - name: Upload Approver HTML Report & JUnit XML
+          artifact: dist/weapp              # Taro: dist/weapp | UniApp: dist/build/mp-weixin | 原生: .
+          test-dir: mp-tests                # 或改用 contract: tests/mp-contract.json
+          provider: browser-visual          # 纯逻辑零浏览器可改为 headless-logic
+          device: iphone-15-pro             # 夜间矩阵可改用 devices: iphone-se,iphone-15-pro,wechat-dark,wechat-large-font
+          ux-audit: 'true'
+          min-route-coverage: '60'
+          min-ux-score: '80'
+          max-ux-errors: '0'
+          comment-pr: 'true'                # 自动原位更新 Sticky PR 质量汇总卡片（绝不刷屏）
+          upload-artifacts: 'true'          # 自动上传 report.html、pr-summary.md、snapshots-review.html、junit.xml 与 seal.json
+
+      - name: Print Gate Outputs
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mp-quality-gate-report
-          path: mp-artifacts/
+        run: |
+          echo "Verdict: ${{ steps.mp-gate.outputs.verdict }}"
+          echo "UX Score: ${{ steps.mp-gate.outputs.ux-score }}"
+          echo "Route Coverage: ${{ steps.mp-gate.outputs.route-coverage }}%"
+          echo "Report 3.0: ${{ steps.mp-gate.outputs.report-html }}"

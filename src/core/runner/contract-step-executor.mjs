@@ -13,6 +13,11 @@ import {
   matchRequestEntry,
   matchRouteQuery
 } from './shared-matchers.mjs';
+import {
+  normalizeUpdateSnapshotsMode,
+  shouldWriteBaselineBeforeCompare,
+  shouldWriteBaselineAfterCompare
+} from '../snapshots.mjs';
 
 export async function executeContractStep(step, {
   session,
@@ -34,6 +39,7 @@ export async function executeContractStep(step, {
   interactionMetrics,
   requestCodec,
   updateBaselines,
+  updateSnapshots,
   shouldTrace,
   recordEvent,
   captureTraceScreenshot,
@@ -848,16 +854,24 @@ export async function executeContractStep(step, {
               baselineExists = false;
             }
 
+            const snapMode = normalizeUpdateSnapshotsMode({ updateSnapshots, updateBaselines });
             let diffResult;
             let diffRel = null;
             let baseCopyRel = null;
 
-            if (updateBaselines || (!baselineExists && step.createBaselineIfMissing)) {
+            if (
+              shouldWriteBaselineBeforeCompare({
+                mode: snapMode,
+                baselineExists,
+                createBaselineIfMissing: Boolean(step.createBaselineIfMissing),
+                updateBaseline: Boolean(step.updateBaseline)
+              })
+            ) {
               await fs.mkdir(path.dirname(baselineAbs), { recursive: true });
               await fs.copyFile(curAbs, baselineAbs);
               diffResult = {
                 pass: true,
-                baselineUpdated: true,
+                ...(baselineExists ? { baselineUpdated: true } : { baselineCreated: true }),
                 diffRatio: 0,
                 diffPixels: 0,
                 maxDiffRatio: step.maxDiffRatio ?? 0.01
@@ -865,7 +879,7 @@ export async function executeContractStep(step, {
             } else if (!baselineExists) {
               diffResult = {
                 pass: false,
-                error: `baseline not found: ${baselineAbs} (run with --update-baselines to create)`,
+                error: `baseline not found: ${baselineAbs} (run with --update-snapshots missing or approve via "mp-headless snapshots approve")`,
                 diffRatio: 1
               };
             } else {
@@ -888,6 +902,10 @@ export async function executeContractStep(step, {
               const diffHash = sha256(await fs.readFile(diffAbs));
               evidenceIndex.push({ evidenceId: `${tc.id}-${stepIdx}-diff`, type: 'screenshot', path: diffRel, sha256: diffHash });
               createdExplicitFiles.push(diffRel);
+              if (shouldWriteBaselineAfterCompare({ mode: snapMode, diffPassed: diffResult.pass })) {
+                await fs.copyFile(curAbs, baselineAbs);
+                diffResult = { ...diffResult, pass: true, baselineUpdated: true };
+              }
             }
 
             addScreenshotMs(performance.now() - t0);
@@ -932,6 +950,7 @@ export async function executeContractStep(step, {
             stepRecord.actual = diffResult;
             stepRecord.visualDiff = {
               baselinePath: baseCopyRel,
+              baselineTargetPath: baselineAbs,
               currentPath: curRel,
               diffPath: diffRel,
               metrics: diffResult

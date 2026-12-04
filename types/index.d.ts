@@ -1,5 +1,6 @@
 export type ProviderName = 'headless-logic' | 'browser-visual' | 'official-ide' | 'hybrid';
 export type TraceMode = 'on' | 'off' | 'retain-on-failure' | 'on-first-retry' | boolean;
+export type UpdateSnapshotsMode = 'none' | 'missing' | 'changed' | 'all';
 export type CaseStatus =
   | 'PASS'
   | 'FLAKY'
@@ -200,6 +201,8 @@ export interface ProjectConfig {
   beforeSteps?: ContractStep[];
   uxAudit?: boolean | Record<string, unknown>;
   cpuProfile?: boolean;
+  updateBaselines?: boolean;
+  updateSnapshots?: UpdateSnapshotsMode | boolean;
   bootMode?: 'entry-navigate' | 'direct';
   minRouteCoverage?: number;
   minUxScore?: number;
@@ -318,6 +321,8 @@ export interface SuiteBuilder {
     maxFailures?: number;
     shard?: string | { index: number; total: number };
     trace?: TraceMode;
+    updateBaselines?: boolean;
+    updateSnapshots?: UpdateSnapshotsMode | boolean;
     gateOptions?: GateOptions;
     [k: string]: unknown;
   }): Promise<{ dir: string; runId: string; manifest: Record<string, unknown>; results: unknown[]; gate: GateResult }>;
@@ -384,3 +389,121 @@ export function initMiniProgramProject(opts?: {
   skipPreview?: boolean;
   device?: string;
 }): Promise<Record<string, unknown>>;
+
+export interface VisualSnapshotEntry {
+  id: string;
+  caseId: string;
+  ac: string;
+  iteration: number;
+  stepIndex: number;
+  target: string;
+  baselineTargetPath: string | null;
+  currentRelPath: string | null;
+  baselineCopyRelPath: string | null;
+  diffRelPath: string | null;
+  status: 'MATCH' | 'CHANGED' | 'MISSING' | 'UPDATED' | 'CREATED';
+  passed: boolean;
+  needsReview: boolean;
+  diffRatio: number | null;
+  diffPixels: number | null;
+  totalPixels: number | null;
+  maxDiffRatio: number;
+  maskedRegions: number;
+  sizeMismatch: boolean;
+  dimensions: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface VisualSnapshotsSummary {
+  runId: string;
+  runDir: string;
+  device: string | null;
+  total: number;
+  matched: number;
+  changed: number;
+  missing: number;
+  updated: number;
+  created: number;
+  needsReview: number;
+  items: VisualSnapshotEntry[];
+}
+
+export function normalizeUpdateSnapshotsMode(opts?: {
+  updateSnapshots?: UpdateSnapshotsMode | boolean | string | null;
+  updateBaselines?: boolean;
+}): UpdateSnapshotsMode;
+
+export function collectVisualSnapshotsFromRun(runDir: string): Promise<VisualSnapshotsSummary>;
+
+export function generateSnapshotsReviewHtml(
+  runDir: string,
+  opts?: { title?: string | null }
+): Promise<string>;
+
+export function approveVisualSnapshots(
+  runDir: string,
+  opts?: { ids?: string[] | null; all?: boolean; includeMissing?: boolean; dryRun?: boolean }
+): Promise<{
+  ok: boolean;
+  runId: string;
+  runDir: string;
+  dryRun: boolean;
+  approvedCount: number;
+  skippedCount: number;
+  approved: Array<{
+    id: string;
+    previousStatus: string;
+    baselinePath: string;
+    sourcePath: string;
+    beforeSha256: string | null;
+    afterSha256: string;
+    written: boolean;
+  }>;
+  skipped: Array<{ id: string; status: string; reason: string }>;
+}>;
+
+export const PR_COMMENT_MARKER_PREFIX: string;
+
+export function buildStickyPrMarker(markerKey?: string): string;
+
+export function formatStickyPrComment(
+  runDir: string,
+  opts?: {
+    title?: string | null;
+    markerKey?: string;
+    gateOptions?: GateOptions;
+    reportUrl?: string | null;
+    maxFailures?: number;
+  }
+): Promise<{
+  marker: string;
+  ok: boolean;
+  verdict: string;
+  markdown: string;
+  stats: {
+    cases: number;
+    passedCases: number;
+    routeCoveragePct: number | null;
+    uxScore: number | null;
+    perfWarnings: number;
+    snapshotsNeedsReview: number;
+  };
+}>;
+
+export function upsertGitHubPrComment(opts: {
+  body: string;
+  marker: string;
+  repo: string;
+  prNumber: number | string;
+  token: string;
+  apiBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  action: 'created' | 'updated';
+  commentId: number | null;
+  htmlUrl: string | null;
+  repo: string;
+  prNumber: number;
+  marker: string;
+}>;

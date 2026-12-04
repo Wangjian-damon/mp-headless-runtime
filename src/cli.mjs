@@ -30,6 +30,13 @@ import { initMiniProgramProject } from './core/init.mjs';
 import { redactSensitiveData, redactString, redactUrl } from './core/redaction.mjs';
 import { installSignalHandlers } from './core/lifecycle.mjs';
 import { buildAiRunSummary } from './core/ai-summary.mjs';
+import {
+  normalizeUpdateSnapshotsMode,
+  collectVisualSnapshotsFromRun,
+  generateSnapshotsReviewHtml,
+  approveVisualSnapshots
+} from './core/snapshots.mjs';
+import { formatStickyPrComment, upsertGitHubPrComment } from './core/pr-comment.mjs';
 
 // P1-4: Keep process.stdout strictly reserved for machine-parseable CLI JSON/Markdown output.
 // Any console.log/info/debug/warn emitted by loaded mini-program code goes cleanly to stderr.
@@ -44,20 +51,42 @@ console.warn = (...args) => console.error(...args);
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
+  let subcmd = null;
+  let startIdx = 0;
+  if (cmd === 'snapshots' && rest[0] && !rest[0].startsWith('-')) {
+    subcmd = rest[0];
+    startIdx = 1;
+  }
   const opts = {};
-  for (let i = 0; i < rest.length; i++) {
+  for (let i = startIdx; i < rest.length; i++) {
     const token = rest[i];
+    if (token === '-u') {
+      const next = rest[i + 1];
+      if (next && !next.startsWith('-') && ['none', 'missing', 'changed', 'all'].includes(next.toLowerCase())) {
+        opts['update-snapshots'] = next.toLowerCase();
+        i += 1;
+      } else {
+        opts['update-snapshots'] = 'changed';
+      }
+      continue;
+    }
     if (!token.startsWith('--')) throw new Error(`unexpected argument: ${token}`);
+    const eqIdx = token.indexOf('=');
+    if (eqIdx > 2) {
+      const key = token.slice(2, eqIdx);
+      opts[key] = token.slice(eqIdx + 1);
+      continue;
+    }
     const key = token.slice(2);
     const next = rest[i + 1];
-    if (next === undefined || next.startsWith('--')) {
+    if (next === undefined || next.startsWith('--') || next === '-u') {
       opts[key] = true;
     } else {
       opts[key] = next;
       i += 1;
     }
   }
-  return { cmd, opts };
+  return { cmd, subcmd, opts };
 }
 
 function getProvider(name = 'headless-logic', opts = {}) {
@@ -358,7 +387,7 @@ ${btn ? `      .expectText(${JSON.stringify(btn.text)})\n` : ''}      .expectNoO
 
 async function main() {
   try {
-    const { cmd, opts } = parseArgs(process.argv.slice(2));
+    const { cmd, subcmd, opts } = parseArgs(process.argv.slice(2));
     if (cmd !== 'mcp') {
       installSignalHandlers();
     }
@@ -518,6 +547,10 @@ async function main() {
         : cfg.trace;
       const strictMocks = Boolean(opts['strict-mocks'] ?? cfg.strictMocks);
       const updateBaselines = Boolean(opts['update-baselines'] ?? cfg.updateBaselines);
+      const updateSnapshots = normalizeUpdateSnapshotsMode({
+        updateSnapshots: opts['update-snapshots'] ?? cfg.updateSnapshots,
+        updateBaselines
+      });
       const enforceRiskRouting = Boolean(opts['enforce-risk-routing'] ?? cfg.enforceRiskRouting);
       const failOnFlaky = Boolean(opts['fail-on-flaky'] ?? cfg.failOnFlaky);
       const failFastUnsupported = Boolean(opts['fail-fast-unsupported'] ?? cfg.failFastUnsupported);
@@ -554,6 +587,7 @@ async function main() {
           caseFilter,
           strictMocks,
           updateBaselines,
+          updateSnapshots,
           networkMode,
           allowHosts,
           replayMocksPath,
@@ -588,6 +622,7 @@ async function main() {
         strictMocks,
         failFastUnsupported,
         updateBaselines,
+        updateSnapshots,
         networkMode,
         allowHosts,
         replayMocksPath,
@@ -675,6 +710,10 @@ async function main() {
       const failOnFlaky = Boolean(opts['fail-on-flaky'] ?? cfg.failOnFlaky);
       const enforceRiskRouting = Boolean(opts['enforce-risk-routing'] ?? cfg.enforceRiskRouting);
       const updateBaselines = Boolean(opts['update-baselines'] ?? cfg.updateBaselines);
+      const updateSnapshots = normalizeUpdateSnapshotsMode({
+        updateSnapshots: opts['update-snapshots'] ?? cfg.updateSnapshots,
+        updateBaselines
+      });
       const networkMode = opts['network-mode'] || cfg.networkMode || 'mock';
       const allowHosts = parseList(opts['allow-hosts']) || cfg.allowHosts || [];
       const replayMocksPath = opts['replay-mocks'] || cfg.replayMocksPath || null;
@@ -702,6 +741,7 @@ async function main() {
           trace: trace || 'on',
           strictMocks,
           updateBaselines,
+          updateSnapshots,
           networkMode,
           allowHosts,
           replayMocksPath,
@@ -731,6 +771,7 @@ async function main() {
         trace,
         strictMocks,
         updateBaselines,
+        updateSnapshots,
         networkMode,
         allowHosts,
         replayMocksPath,
@@ -966,7 +1007,92 @@ async function main() {
       return;
     }
 
-    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
+    if (cmd === 'snapshots') {
+      if (!opts.run) throw new Error('missing required option --run');
+      const action = subcmd || 'review';
+      if (action === 'approve') {
+        const ids = parseList(opts.id || opts.ids);
+        const all = Boolean(opts.all);
+        if (!all && (!ids || ids.length === 0)) {
+          throw new Error('snapshots approve requires --all or --id ID1,ID2');
+        }
+        const res = await approveVisualSnapshots(opts.run, {
+          ids,
+          all,
+          includeMissing: !opts['no-missing'],
+          dryRun: Boolean(opts['dry-run'])
+        });
+        writeCliOutput(stableJson(res));
+        process.exitCode = 0;
+        return;
+      }
+      if (action === 'review' || action === 'list') {
+        const summary = await collectVisualSnapshotsFromRun(opts.run);
+        const outPath = path.resolve(opts.out || path.join(summary.runDir, 'snapshots-review.html'));
+        if (action === 'review') {
+          const html = await generateSnapshotsReviewHtml(opts.run, { title: opts.title || null });
+          await fs.mkdir(path.dirname(outPath), { recursive: true });
+          await fs.writeFile(outPath, html);
+        }
+        writeCliOutput(stableJson({ ...summary, ...(action === 'review' ? { reviewHtml: outPath } : {}) }));
+        process.exitCode = 0;
+        return;
+      }
+      throw new Error(`unknown snapshots action: ${action} (expected review | list | approve)`);
+    }
+
+    if (cmd === 'pr-comment') {
+      if (!opts.run) throw new Error('missing required option --run');
+      const gateOpts = {
+        requireRuntimeIdentity: Boolean(opts['require-identity']),
+        expectedNonce: opts['expected-nonce'] || null,
+        strictMocks: Boolean(opts['strict-mocks']),
+        enforceRiskRouting: Boolean(opts['enforce-risk-routing']),
+        failOnFlaky: Boolean(opts['fail-on-flaky']),
+        ...extractQualityGateOpts(opts)
+      };
+      const formatted = await formatStickyPrComment(opts.run, {
+        title: opts.title || null,
+        markerKey: opts['marker-key'] || 'default',
+        gateOptions: gateOpts,
+        reportUrl: opts['report-url'] || null
+      });
+      let outFile = null;
+      if (opts.out) {
+        outFile = path.resolve(opts.out);
+        await fs.mkdir(path.dirname(outFile), { recursive: true });
+        await fs.writeFile(outFile, formatted.markdown);
+      }
+      let posted = null;
+      if (opts.post) {
+        posted = await upsertGitHubPrComment({
+          body: formatted.markdown,
+          marker: formatted.marker,
+          repo: opts.repo || process.env.GITHUB_REPOSITORY,
+          prNumber: opts.pr || process.env.PR_NUMBER,
+          token: opts.token || process.env.GITHUB_TOKEN || process.env.GH_TOKEN,
+          ...(opts['api-url'] ? { apiBaseUrl: opts['api-url'] } : {})
+        });
+      }
+      if (opts.markdown) {
+        writeCliOutput(formatted.markdown);
+      } else {
+        writeCliOutput(
+          stableJson({
+            ok: formatted.ok,
+            verdict: formatted.verdict,
+            marker: formatted.marker,
+            stats: formatted.stats,
+            ...(outFile ? { outFile } : {}),
+            ...(posted ? { posted } : {})
+          })
+        );
+      }
+      process.exitCode = 0;
+      return;
+    }
+
+    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
   } catch (err) {
     console.error(`BLOCKED: ${err.message}`);
     process.exitCode = 2;
