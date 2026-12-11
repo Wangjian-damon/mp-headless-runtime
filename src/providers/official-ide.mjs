@@ -1,17 +1,25 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import automator from 'miniprogram-automator';
+import defaultAutomator from 'miniprogram-automator';
+import { comparePngInBrowser } from '../core/png-diff.mjs';
+import { buildUxScorecard } from '../core/ux-audit.mjs';
+import { resolveBrowserLaunchOptions, launchChromiumWithGuidance } from './browser-visual.mjs';
 
 const execFileAsync = promisify(execFile);
 
 export async function resolveWeChatCliPath() {
+  const home = os.homedir();
   const candidates = [
     process.env.WECHAT_DEVTOOLS_CLI,
     '/Applications/wechatwebdevtools.app/Contents/MacOS/cli',
+    path.join(home, 'Applications/wechatwebdevtools.app/Contents/MacOS/cli'),
     'C:\\Program Files (x86)\\Tencent\\微信web开发者工具\\cli.bat',
-    'C:\\Program Files\\Tencent\\微信web开发者工具\\cli.bat'
+    'C:\\Program Files\\Tencent\\微信web开发者工具\\cli.bat',
+    'D:\\Program Files (x86)\\Tencent\\微信web开发者工具\\cli.bat',
+    'D:\\Program Files\\Tencent\\微信web开发者工具\\cli.bat'
   ].filter(Boolean);
 
   for (const p of candidates) {
@@ -26,11 +34,28 @@ export async function resolveWeChatCliPath() {
 }
 
 export async function probeWeChatDevTools(options = {}) {
-  if (!options.cliPath && process.env.WECHAT_AUTOMATOR_WS) {
+  const wsEndpoint = options.wsEndpoint || (!options.cliPath ? process.env.WECHAT_AUTOMATOR_WS : null);
+  if (wsEndpoint) {
     return {
       available: true,
       mode: 'wsEndpoint',
-      wsEndpoint: process.env.WECHAT_AUTOMATOR_WS,
+      wsEndpoint: String(wsEndpoint),
+      loggedIn: true
+    };
+  }
+  const envPort = options.port || (!options.cliPath ? process.env.WECHAT_AUTOMATOR_PORT : null);
+  if (envPort && Number.isFinite(Number(envPort)) && Number(envPort) > 0) {
+    return {
+      available: true,
+      mode: 'wsEndpoint',
+      wsEndpoint: `ws://127.0.0.1:${Number(envPort)}`,
+      loggedIn: true
+    };
+  }
+  if (options.automator && options.assumeAvailable) {
+    return {
+      available: true,
+      mode: 'injected',
       loggedIn: true
     };
   }
@@ -86,10 +111,22 @@ export async function probeWeChatDevTools(options = {}) {
 }
 
 export function createOfficialIdeProvider(options = {}) {
+  const automator = options.automator || defaultAutomator;
   // Persistent WeChat DevTools session cache per artifact root (01-architecture.md: 持久连接)
   let sharedMp = null;
   let sharedRoot = null;
   let sharedMode = null;
+  let diffBrowser = null;
+  let diffPage = null;
+
+  async function ensureDiffPage() {
+    if (diffPage && !diffPage.isClosed()) return diffPage;
+    const launchOpts = await resolveBrowserLaunchOptions();
+    diffBrowser = await launchChromiumWithGuidance(launchOpts);
+    const ctx = await diffBrowser.newContext({ viewport: { width: 375, height: 812 } });
+    diffPage = await ctx.newPage();
+    return diffPage;
+  }
 
   async function ensureConnection(artifactRoot) {
     const root = path.resolve(artifactRoot);
@@ -119,13 +156,16 @@ export function createOfficialIdeProvider(options = {}) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         sharedMode = probe.mode;
-        sharedMp = probe.mode === 'wsEndpoint'
-          ? await automator.connect({ wsEndpoint: probe.wsEndpoint })
-          : await automator.launch({
-              cliPath: probe.cliPath,
-              projectPath: root,
-              timeout: 45000
-            });
+        sharedMp =
+          probe.mode === 'wsEndpoint'
+            ? await automator.connect({ wsEndpoint: probe.wsEndpoint })
+            : probe.mode === 'injected'
+            ? await automator.launch({ projectPath: root })
+            : await automator.launch({
+                cliPath: probe.cliPath,
+                projectPath: root,
+                timeout: 45000
+              });
         sharedRoot = root;
         return sharedMp;
       } catch (err) {
@@ -162,6 +202,15 @@ export function createOfficialIdeProvider(options = {}) {
       };
     },
     async dispose() {
+      if (diffBrowser) {
+        try {
+          await diffBrowser.close();
+        } catch {
+          // ignore
+        }
+        diffBrowser = null;
+        diffPage = null;
+      }
       if (sharedMp) {
         try {
           if (sharedMode === 'wsEndpoint') await sharedMp.disconnect();
@@ -360,6 +409,41 @@ export function createOfficialIdeProvider(options = {}) {
           await el.tap();
           await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
         },
+        async longpress(step) {
+          const el = await findEl(step);
+          if (!el) throw new Error(`official-ide element not found for longpress: ${JSON.stringify(step)}`);
+          if (typeof el.longpress === 'function') await el.longpress();
+          else await el.trigger('longpress', step.detail ?? {});
+          await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
+        },
+        async trigger(step) {
+          const el = await findEl(step);
+          if (!el) throw new Error(`official-ide element not found for trigger: ${JSON.stringify(step)}`);
+          await el.trigger(step.event, step.detail ?? {});
+          await new Promise((r) => setTimeout(r, step.settleMs ?? 200));
+        },
+        async switchTab(step) {
+          await miniProgram.switchTab(step.route);
+          await new Promise((r) => setTimeout(r, step.settleMs ?? 300));
+        },
+        async back(step = {}) {
+          const delta = Number.isInteger(step.delta) && step.delta >= 1 ? step.delta : 1;
+          for (let i = 0; i < delta; i += 1) {
+            await miniProgram.navigateBack();
+          }
+          await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
+        },
+        async resolveTarget(step) {
+          const el = await findEl(step);
+          if (!el) return null;
+          const textContent = await el.text().catch(() => '');
+          return {
+            nodeId: el.id || null,
+            tagName: el.tagName || 'view',
+            textContent: String(textContent || '').trim(),
+            attributes: {}
+          };
+        },
         async input(step) {
           const el = await findEl(step);
           if (!el) throw new Error(`official-ide element not found for input: ${JSON.stringify(step)}`);
@@ -420,12 +504,298 @@ export function createOfficialIdeProvider(options = {}) {
             return '';
           }
         },
+        async pageDataSnapshot() {
+          try {
+            const p = await curPage();
+            return typeof p.data === 'function' ? await p.data() : null;
+          } catch {
+            return null;
+          }
+        },
+        async setDataTelemetry() { return []; },
+        async usedWxStubs() { return []; },
+        async tabBarSnapshot() { return null; },
         async diagnostics() { return []; },
         async screenshot(filePath) {
           await fs.mkdir(path.dirname(filePath), { recursive: true });
           await miniProgram.screenshot({ path: filePath });
           const stat = await fs.stat(filePath);
-          return { path: filePath, bytes: stat.size, viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 };
+          const sys = await miniProgram.systemInfo().catch(() => null);
+          return {
+            path: filePath,
+            bytes: stat.size,
+            viewport: { width: sys?.windowWidth || 375, height: sys?.windowHeight || 812 },
+            deviceScaleFactor: sys?.pixelRatio || 2
+          };
+        },
+        async elementBoundingBox(step) {
+          const el = await findEl(step);
+          if (!el) return null;
+          const [size, offset, sys] = await Promise.all([
+            el.size().catch(() => null),
+            el.offset().catch(() => ({ left: 0, top: 0 })),
+            miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812 }))
+          ]);
+          if (!size || size.width <= 0 || size.height <= 0) return null;
+          const x = Math.round((offset?.left ?? 0) * 10) / 10;
+          const y = Math.round((offset?.top ?? 0) * 10) / 10;
+          const width = Math.round(size.width * 10) / 10;
+          const height = Math.round(size.height * 10) / 10;
+          const vw = sys?.windowWidth || 375;
+          const vh = sys?.windowHeight || 812;
+          return {
+            x,
+            y,
+            width,
+            height,
+            inViewport: x + width > 0 && y + height > 0 && x < vw && y < vh
+          };
+        },
+        async elementComputedStyle(step, propertyName) {
+          const el = await findEl(step);
+          if (!el) return { found: false, value: null };
+          const val = typeof el.style === 'function' ? await el.style(String(propertyName || '')).catch(() => '') : '';
+          return { found: true, value: String(val ?? '').trim() };
+        },
+        async elementState(step) {
+          const el = await findEl(step);
+          if (!el) {
+            return { found: false, visible: false, disabled: false, checked: false, inViewport: false, value: '', text: '', attributes: {}, boundingBox: null };
+          }
+          const [box, text, val, disabledAttr, checkedAttr] = await Promise.all([
+            this.elementBoundingBox(step),
+            el.text().catch(() => ''),
+            typeof el.value === 'function' ? el.value().catch(() => '') : Promise.resolve(''),
+            typeof el.attribute === 'function' ? el.attribute('disabled').catch(() => null) : Promise.resolve(null),
+            typeof el.attribute === 'function' ? el.attribute('checked').catch(() => null) : Promise.resolve(null)
+          ]);
+          const visible = Boolean(box && box.width > 0 && box.height > 0);
+          return {
+            found: true,
+            nodeId: el.id || null,
+            visible,
+            inViewport: Boolean(box?.inViewport),
+            disabled: disabledAttr !== null && disabledAttr !== 'false' && disabledAttr !== false,
+            checked: checkedAttr !== null && checkedAttr !== 'false' && checkedAttr !== false && checkedAttr !== '0',
+            value: String(val ?? ''),
+            text: String(text || '').trim(),
+            attributes: {},
+            boundingBox: box
+          };
+        },
+        async elementScreenshot(step, filePath) {
+          const box = await this.elementBoundingBox(step);
+          if (!box || box.width <= 0 || box.height <= 0) {
+            throw new Error(`official-ide elementScreenshot: element has zero bounds for ${JSON.stringify(step)}`);
+          }
+          await this.screenshot(filePath);
+          const stat = await fs.stat(filePath);
+          return {
+            path: filePath,
+            bytes: stat.size,
+            boundingBox: box,
+            viewport: { width: 375, height: 812 },
+            deviceScaleFactor: 2
+          };
+        },
+        async compareScreenshots(baselinePath, currentPath, diffOutPath, opts = {}) {
+          const sys = await miniProgram.systemInfo().catch(() => ({ pixelRatio: 2 }));
+          const dpr = Number(sys?.pixelRatio) || 2;
+          let maskRects = Array.isArray(opts.maskRects) ? [...opts.maskRects] : [];
+          if (Array.isArray(opts.mask) && opts.mask.length > 0) {
+            const p = await curPage();
+            for (const item of opts.mask) {
+              if (typeof item === 'string' && item.trim()) {
+                const els = await p.$$(item).catch(() => []);
+                for (const el of els) {
+                  const [sz, off] = await Promise.all([
+                    el.size().catch(() => null),
+                    el.offset().catch(() => ({ left: 0, top: 0 }))
+                  ]);
+                  if (sz && sz.width > 0 && sz.height > 0) {
+                    maskRects.push({
+                      x: (off?.left || 0) * dpr,
+                      y: (off?.top || 0) * dpr,
+                      width: sz.width * dpr,
+                      height: sz.height * dpr
+                    });
+                  }
+                }
+              } else if (item && typeof item === 'object' && typeof item.width === 'number' && typeof item.height === 'number') {
+                maskRects.push({
+                  x: (Number(item.x) || 0) * dpr,
+                  y: (Number(item.y) || 0) * dpr,
+                  width: item.width * dpr,
+                  height: item.height * dpr
+                });
+              }
+            }
+          }
+          const helperPage = await ensureDiffPage();
+          return comparePngInBrowser(helperPage, baselinePath, currentPath, diffOutPath, {
+            ...opts,
+            maskRects
+          });
+        },
+        async runUxAudit(opts = {}) {
+          const minTap = opts.minTapTargetPx ?? 36;
+          const severeTap = opts.severeTapTargetPx ?? 24;
+          const minFont = opts.minFontSizePx ?? 11;
+          const [sys, p, reqLogs] = await Promise.all([
+            miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812 })),
+            curPage(),
+            this.requestLog().catch(() => [])
+          ]);
+          const vw = Number(sys?.windowWidth) || 375;
+          const vh = Number(sys?.windowHeight) || 812;
+          const safeBottom =
+            opts.safeAreaBottom ??
+            (sys?.safeArea && sys?.screenHeight ? Math.max(0, sys.screenHeight - sys.safeArea.bottom) : 0);
+
+          const issues = [];
+          let checkedInteractive = 0;
+          let checkedTextNodes = 0;
+          let checkedImages = 0;
+
+          const pageSize = await p.size().catch(() => ({ width: vw, height: vh }));
+          if (pageSize && pageSize.width > vw + 2) {
+            issues.push({
+              rule: 'horizontal-overflow',
+              category: 'layout',
+              severity: 'error',
+              selector: 'page',
+              text: '',
+              rect: { x: 0, y: 0, width: pageSize.width, height: Math.min(vh, pageSize.height || vh) },
+              message: `微信官方模拟器页面宽度 ${Math.round(pageSize.width)}px 超出视口宽度 ${vw}px`,
+              suggestion: '检查固定宽度/负外边距，或使用 width: 100% / box-sizing: border-box。',
+              metrics: { right: Math.round(pageSize.width), viewportWidth: vw, overflowPx: Math.round(pageSize.width - vw) }
+            });
+          }
+
+          const interactiveEls = (await p.$$('button, navigator, input, textarea').catch(() => [])).slice(0, 60);
+          for (const el of interactiveEls) {
+            const [sz, off, txt] = await Promise.all([
+              el.size().catch(() => null),
+              el.offset().catch(() => ({ left: 0, top: 0 })),
+              el.text().catch(() => '')
+            ]);
+            if (!sz || sz.width <= 0 || sz.height <= 0) continue;
+            checkedInteractive += 1;
+            const rect = {
+              x: Math.round((off?.left ?? 0) * 10) / 10,
+              y: Math.round((off?.top ?? 0) * 10) / 10,
+              width: Math.round(sz.width * 10) / 10,
+              height: Math.round(sz.height * 10) / 10
+            };
+            const sel = el.tagName || 'button';
+            if (rect.x + rect.width > vw + 2) {
+              issues.push({
+                rule: 'horizontal-overflow',
+                category: 'layout',
+                severity: 'error',
+                selector: sel,
+                text: String(txt || '').trim().slice(0, 32),
+                rect,
+                message: `交互元素「${sel}」右边界 ${Math.round(rect.x + rect.width)}px 超出视口宽度 ${vw}px`,
+                suggestion: '收窄按钮宽度或调整父容器 flex 换行。',
+                metrics: { right: Math.round(rect.x + rect.width), viewportWidth: vw }
+              });
+            }
+            const minSide = Math.min(rect.width, rect.height);
+            if (minSide < minTap) {
+              issues.push({
+                rule: 'tap-target-too-small',
+                category: 'touch',
+                severity: minSide < severeTap ? 'error' : 'warning',
+                selector: sel,
+                text: String(txt || '').trim().slice(0, 32),
+                rect,
+                message: `交互热区「${sel}」仅 ${Math.round(rect.width)}×${Math.round(rect.height)}px（建议 >= ${minTap}px）`,
+                suggestion: '增大 padding 或设置 min-height >= 36px 提升移动端点击命中率。',
+                metrics: { width: rect.width, height: rect.height, minTapTargetPx: minTap }
+              });
+            }
+            if (safeBottom > 0 && rect.y + rect.height > vh - safeBottom + 2 && rect.y < vh) {
+              issues.push({
+                rule: 'safe-area-overlap',
+                category: 'layout',
+                severity: 'warning',
+                selector: sel,
+                text: String(txt || '').trim().slice(0, 32),
+                rect,
+                message: `交互元素「${sel}」侵入底部安全区（safeAreaBottom=${safeBottom}px）`,
+                suggestion: '为底部固定栏或按钮增加 padding-bottom: env(safe-area-inset-bottom)。'
+              });
+            }
+          }
+
+          const textEls = (await p.$$('text, view').catch(() => [])).slice(0, 50);
+          for (const el of textEls) {
+            const [sz, off, txt, fsStr] = await Promise.all([
+              el.size().catch(() => null),
+              el.offset().catch(() => ({ left: 0, top: 0 })),
+              el.text().catch(() => ''),
+              typeof el.style === 'function' ? el.style('fontSize').catch(() => '') : Promise.resolve('')
+            ]);
+            const cleanTxt = String(txt || '').trim();
+            if (!sz || sz.width <= 0 || sz.height <= 0 || !cleanTxt) continue;
+            checkedTextNodes += 1;
+            const fontPx = parseFloat(String(fsStr || ''));
+            if (Number.isFinite(fontPx) && fontPx > 0 && fontPx < minFont) {
+              issues.push({
+                rule: 'tiny-font',
+                category: 'readability',
+                severity: 'warning',
+                selector: el.tagName || 'text',
+                text: cleanTxt.slice(0, 32),
+                rect: {
+                  x: Math.round((off?.left ?? 0) * 10) / 10,
+                  y: Math.round((off?.top ?? 0) * 10) / 10,
+                  width: Math.round(sz.width * 10) / 10,
+                  height: Math.round(sz.height * 10) / 10
+                },
+                message: `文本字号仅 ${fontPx}px（低于可读阈值 ${minFont}px）`,
+                suggestion: '正文建议 >= 13px，辅助标注建议 >= 11px。',
+                metrics: { fontSizePx: fontPx, minFontSizePx: minFont }
+              });
+            }
+          }
+
+          const imageEls = (await p.$$('image').catch(() => [])).slice(0, 30);
+          for (const el of imageEls) {
+            const [sz, src] = await Promise.all([
+              el.size().catch(() => null),
+              typeof el.attribute === 'function' ? el.attribute('src').catch(() => '') : Promise.resolve('')
+            ]);
+            checkedImages += 1;
+            if (src && (!sz || sz.width <= 0 || sz.height <= 0)) {
+              issues.push({
+                rule: 'broken-image',
+                category: 'media',
+                severity: 'error',
+                selector: 'image',
+                text: String(src).slice(0, 40),
+                rect: null,
+                message: `图片资源「${String(src).slice(0, 40)}」在微信模拟器中渲染尺寸为 0×0`,
+                suggestion: '检查图片路径、域名白名单或显式宽高样式。'
+              });
+            }
+          }
+
+          return buildUxScorecard({
+            domAudit: {
+              viewport: { width: vw, height: vh },
+              checked: {
+                interactive: checkedInteractive,
+                textNodes: checkedTextNodes,
+                images: checkedImages
+              },
+              issues: issues.slice(0, 60)
+            },
+            setDataLog: [],
+            requestLogs: Array.isArray(reqLogs) ? reqLogs : [],
+            options: opts
+          });
         },
         async checkVisibility(step) {
           const el = await findEl(step);

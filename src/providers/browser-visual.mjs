@@ -22,6 +22,12 @@ import {
   inlineCssUrls,
   collectComponentStyles
 } from './visual/wxss-projector.mjs';
+import {
+  patchBrowserDomInPlace,
+  captureBrowserDomGeometry,
+  installSelectorQueryGeometryBridge,
+  dispatchBrowserImageEvents
+} from './visual/dom-geometry-bridge.mjs';
 
 export {
   loadVirtualFilesAndAssets,
@@ -246,10 +252,16 @@ export function createBrowserVisualProvider(options = {}) {
       }
 
       let lastSyncedHtml = null;
+      let lastSyncedRoute = null;
       let domDirty = true;
       let syncCount = 0;
+      let domPatchCount = 0;
+      let latestDomGeometry = null;
+      const dispatchedImageEvents = new Set();
 
-      async function syncToBrowser({ force = false } = {}) {
+      installSelectorQueryGeometryBridge(logicSession.session, () => latestDomGeometry);
+
+      async function syncToBrowser({ force = false, _imageFeedbackDepth = 0 } = {}) {
         if (!force && !domDirty && lastSyncedHtml !== null) {
           return;
         }
@@ -352,23 +364,43 @@ export function createBrowserVisualProvider(options = {}) {
         }${
           fontScale !== 1 ? `\nhtml { font-size: ${Math.round(fontScale * 1000) / 10}%; } body { zoom: ${fontScale}; }` : ''
         }`;
+        const styleText = `${WECHAT_BASE_STYLESHEET}\n${deviceCss}\n${pageCss}\n${compCss}\n${tabBarHtml ? 'page:not([data-sim-component]) { padding-bottom: 56px; }\n' : ''}${extraCss}`;
+        const bodyMarkup = `${htmlBody}${tabBarHtml}${extraHtml}`;
+        const safeRouteAttr = String(route || '').replace(/"/g, '&quot;');
         const fullHtml = `<!DOCTYPE html>
 <html lang="zh-CN" data-color-scheme="${colorScheme}" data-device="${deviceProfile?.id || 'default'}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=${viewport.width}, initial-scale=1.0" />
-<style>${WECHAT_BASE_STYLESHEET}\n${deviceCss}\n${pageCss}\n${compCss}\n${tabBarHtml ? 'page:not([data-sim-component]) { padding-bottom: 56px; }\n' : ''}${extraCss}</style>
+<style id="mp-runtime-style">${styleText}</style>
 </head>
-<body>${htmlBody}${tabBarHtml}${extraHtml}</body>
+<body data-mp-route="${safeRouteAttr}">${bodyMarkup}</body>
 </html>`;
         const fullSyncKey = `${fullHtml}\n<!--canvas:${canvasSig}-->`;
         domDirty = false;
         if (!force && fullSyncKey === lastSyncedHtml) {
           return;
         }
+        const canIncrementalPatch = lastSyncedHtml !== null && lastSyncedRoute === route;
         lastSyncedHtml = fullSyncKey;
+        lastSyncedRoute = route;
         syncCount += 1;
-        await browserPage.setContent(fullHtml, { waitUntil: 'load' });
+        let patchedInPlace = false;
+        if (canIncrementalPatch) {
+          patchedInPlace = await patchBrowserDomInPlace(browserPage, {
+            bodyHtml: bodyMarkup,
+            styleText,
+            routeKey: route,
+            colorScheme,
+            deviceId: deviceProfile?.id || 'default'
+          });
+          if (patchedInPlace) {
+            domPatchCount += 1;
+          }
+        }
+        if (!patchedInPlace) {
+          await browserPage.setContent(fullHtml, { waitUntil: 'load' });
+        }
 
         // Replay Canvas 2D & legacy Canvas draw commands directly onto real Chromium HTML5 <canvas> elements
         if (canvasRecords.length > 0) {
@@ -467,6 +499,20 @@ export function createBrowserVisualProvider(options = {}) {
             if (renderedUrls && renderedUrls[rec.key]) {
               rec.lastDataUrl = renderedUrls[rec.key];
             }
+          }
+        }
+
+        // Capture real Chromium CSS layout geometry & image decode states for SelectorQuery + bindload feedback
+        try {
+          latestDomGeometry = await captureBrowserDomGeometry(browserPage);
+        } catch {
+          // ignore transient navigation errors
+        }
+        if (_imageFeedbackDepth === 0 && latestDomGeometry?.images?.length > 0) {
+          const firedCount = await dispatchBrowserImageEvents(logicSession, latestDomGeometry.images, dispatchedImageEvents);
+          if (firedCount > 0) {
+            domDirty = true;
+            await syncToBrowser({ force: true, _imageFeedbackDepth: 1 });
           }
         }
       }
@@ -594,8 +640,11 @@ export function createBrowserVisualProvider(options = {}) {
           return syncToBrowser(opts);
         },
         getBrowserSyncCount: () => syncCount,
+        getDomPatchCount: () => domPatchCount,
+        getDomGeometry: () => latestDomGeometry,
+        getRenderHealth: () => latestDomGeometry?.renderHealth || null,
         renderMeta: {
-          renderer: 'mpcore-wxml-wxss-assets-to-chromium',
+          renderer: 'mpcore-bidirectional-chromium-v2',
           viewport,
           deviceScaleFactor,
           fontFamily: '-apple-system, BlinkMacSystemFont, PingFang SC, Helvetica Neue, Arial, sans-serif',

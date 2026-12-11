@@ -203,6 +203,11 @@ export interface ProjectConfig {
   cpuProfile?: boolean;
   updateBaselines?: boolean;
   updateSnapshots?: UpdateSnapshotsMode | boolean;
+  officialRoutes?: string[];
+  autoEscalate?: boolean;
+  routeComplexParsersToOfficial?: boolean;
+  hybridPolicy?: 'smart' | 'strict';
+  hybridFallback?: boolean;
   bootMode?: 'entry-navigate' | 'direct';
   minRouteCoverage?: number;
   minUxScore?: number;
@@ -338,8 +343,54 @@ export function mergeShardRuns(opts: { shardDirs: string[]; outDir: string; gate
 export { test, expect, runProgrammaticTests, discoverTestFiles } from './test.js';
 export function createHeadlessLogicProvider(): unknown;
 export function createBrowserVisualProvider(opts?: { device?: string | Record<string, unknown>; viewport?: { width: number; height: number }; deviceScaleFactor?: number; colorScheme?: 'light' | 'dark'; fontScale?: number; playwrightTrace?: boolean }): unknown;
-export function createOfficialIdeProvider(opts?: Record<string, unknown>): unknown;
-export function createHybridProvider(opts?: { policy?: 'smart' | 'strict'; onOfficialUnavailable?: 'block' | 'fallback'; primaryProvider?: string | unknown; officialProvider?: unknown; device?: string | Record<string, unknown> }): unknown;
+export function createOfficialIdeProvider(opts?: {
+  cliPath?: string;
+  wsEndpoint?: string;
+  port?: number;
+  automator?: Record<string, unknown>;
+  assumeAvailable?: boolean;
+  [k: string]: unknown;
+}): unknown;
+export function probeWeChatDevTools(opts?: {
+  cliPath?: string;
+  wsEndpoint?: string;
+  port?: number;
+  automator?: Record<string, unknown>;
+  assumeAvailable?: boolean;
+}): Promise<{
+  available: boolean;
+  mode?: string;
+  cliPath?: string;
+  wsEndpoint?: string;
+  loggedIn?: boolean;
+  reason?: string;
+  remediation?: string;
+  raw?: string;
+}>;
+export function createHybridProvider(opts?: {
+  policy?: 'smart' | 'strict';
+  onOfficialUnavailable?: 'block' | 'fallback';
+  primaryProvider?: string | unknown;
+  officialProvider?: unknown;
+  officialOptions?: Record<string, unknown>;
+  officialRoutes?: Array<string | RegExp>;
+  autoEscalate?: boolean;
+  routeComplexParsersToOfficial?: boolean;
+  device?: string | Record<string, unknown>;
+  viewport?: { width: number; height: number };
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark';
+  fontScale?: number;
+  playwrightTrace?: boolean;
+}): unknown;
+export function matchOfficialRoutePattern(route: string, patterns?: Array<string | RegExp>): string | null;
+export function assessHeadlessRenderHealth(session: unknown): Promise<{
+  healthy: boolean;
+  reason: string | null;
+  health?: Record<string, unknown> | null;
+  diagnosticsCount?: number;
+  fatalMessage?: string;
+}>;
 export function analyzeArtifactRisk(artifactRoot: string): Promise<Record<string, unknown>>;
 export function analyzeArtifactRiskByRoute(artifactRoot: string): Promise<Record<string, unknown>>;
 export const WECHAT_DEVICE_PRESETS: Record<string, Record<string, unknown>>;

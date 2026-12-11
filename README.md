@@ -13,7 +13,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.2.0-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -92,9 +92,10 @@ npx mp-headless-runtime init
   - **30 秒零配置上手（`npx mp-headless init`）**：自动识别编译产物与框架栈、自动兜底冷启动接口、立刻产出首页实拍 Report 3.0 + UX 体验体检报告，并生成可直接跑绿的 `mp-test.config.mjs` 与 `mp-tests/smoke.spec.{ts,mjs}`。
   - 支持标准 JS/TS `.spec.ts` / `.spec.mjs`：`test`、`test.describe`、`beforeEach`/`afterEach`、`test.use`、`test.step`、`test.extend(...)` 自定义 Fixture、链式 `Locator`（`locator`、`getByText`、`getByPlaceholder`、`getByRole`、`.within`、`.first`、`.nth`、`.waitFor`、`.boundingBox`、`.screenshot`）、`page.waitForSelector`，以及自动重试断言 `expect(page)` / `expect(locator)`（`toHaveText`、`toHaveNoOverflow`、`toMatchScreenshot`、`toHaveCSS`、`toBeInViewport`、`toBeDisabled`、`toBeChecked`、`toHaveValue`、`toHaveAttribute`、`toPassUxAudit`）与 `expect.soft`。
   - 支持 **`bootMode: 'entry-navigate' | 'direct'`**：默认 `entry-navigate` 先走 `app.json` 入口页生命周期（保留登录守卫与全局上下文初始化）再跳转业务路由；无需入口页初始化时可通过 `--boot-mode direct` 获得极致冷启动提速。
-- **洁净室原生组件桥接 & `--provider hybrid` 双引擎自动分流**：
-  - MIT 洁净室桥接 `<canvas type="2d">` / 旧版 `<canvas>`（在 Chromium 原生 Skia `<canvas>` 逐条重放真实像素 + `wx.canvasToTempFilePath`）、`<map>`（`wx.createMapContext` + 实时 SVG 点线圆投影）、`<video>`（状态机 + 弹幕 + 离线播放器 UI），以及 Skyline `wx.worklet` / `applyAnimatedStyle` 防崩溃垫片。
-  - `--provider hybrid`（`--hybrid-policy smart|strict`、`--hybrid-fallback`）按路由风险自动将常规与桥接页分流至本地高速无头引擎，将严格原生/硬件/支付/Skyline 路由（`camera`、`live-player`、`plugin://`、`renderer: "skyline"`、`wx.requestPayment`）自动路由到微信官方开发者工具（`miniprogram-automator`），最终合并产出统一封签的 **`PASS_HYBRID`** 报告。
+- **双向 Chromium WebView 渲染引擎 v2 & `--provider hybrid` 双引擎自动升舱至内置微信 IDE**：
+  - **双向布局与事件闭环**：真实将 Chromium 排出的 `getBoundingClientRect()` / `scrollOffset` / `computedStyle` 回传给 `wx.createSelectorQuery()`，真实回流 `<image bindload>` 宽高，支持同路由增量 DOM Patch（保留滚动位置与字体）、本地 `.ttf/.woff/.woff2` 字体图标离线内联，以及 `<swiper>` / `<progress>` / `<radio>` / `<checkbox>` / `<button type="primary|warn">` 微信原生控件保真。
+  - **洁净室原生组件桥接**：MIT 洁净室桥接 `<canvas type="2d">` / 旧版 `<canvas>`（Chromium Skia `<canvas>` 逐条重放真实像素 + `wx.canvasToTempFilePath`）、`<map>`（`wx.createMapContext` + 实时 SVG 点线圆投影）、`<video>`（状态机 + 弹幕 + 离线播放器 UI），以及 Skyline `wx.worklet` / `applyAnimatedStyle` 防崩溃垫片。
+  - **`--provider hybrid` 双轨 UI/UX 门禁（无头极速 + 超范围自动转交微信 IDE）**：90% 常规与桥接页走本地无头引擎；支持 **`--official-routes /pages/parser/*,/pages/pay/*`** 按路径精准分流，且默认开启 **`autoEscalate`**（一旦检测到复杂组件空屏或无头渲染报错，自动无缝升舱至本地/WS 微信开发者工具 `official-ide`）；`official-ide` 现已完整支持同等 **UX 评分审计（`runUxAudit`）** 与 **像素级视觉基线审批（`compareScreenshots` / `snapshots`）**，统一合出 **`PASS_HYBRID`** 封签报告与 Sticky PR 卡片。
 - **多端矩阵、小程序专项 UX/性能体检与 Report 3.0**：
   - 复用 `playwright-core` 内置 `devices`、`colorScheme`、`locator.screenshot()`、`locator.boundingBox()` 与原生 `context.tracing`（`--playwright-trace`）。
   - 内置 8 款微信/移动端预设（`mp-headless devices`：`iphone-15-pro`、`iphone-se`、`iphone-se-compact`、`android-360`、`pixel-7`、`ipad-mini`、`wechat-dark`、`wechat-large-font`）。
@@ -205,14 +206,15 @@ npx mp-headless test \
   --out runs
 ```
 
-### 5. 双引擎混合自动分流（`--provider hybrid`）
+### 5. 双引擎混合自动分流与内置微信 IDE 自动升舱（`--provider hybrid`）
 
 ```bash
-# smart 策略：常规与 canvas/map/video 走本地无头；严格原生/Skyline 自动路由官方 IDE（支持无 IDE 降级）
-npx mp-headless test \
-  --artifact fixtures/native-hybrid-demo \
-  --spec fixtures/contracts/hybrid-eval.spec.mjs \
+# 默认开启 autoEscalate：常规与桥接页走极速无头；复杂 parser 空屏、严格原生/Skyline 或 --official-routes 命中的页面自动转交本地/WS 微信 IDE，并跑同一套 UX 审计与视觉基线 Diff！
+npx mp-headless-runtime test \
+  --artifact dist/weapp \
+  --test-dir mp-tests \
   --provider hybrid \
+  --official-routes "/pages/parser/*,/pages/checkout/*" \
   --hybrid-policy smart \
   --hybrid-fallback \
   --ux-audit \
@@ -302,7 +304,7 @@ npx mp-headless record --artifact dist/weapp --out recorded.json --spec recorded
 npx mp-headless gate --run runs/<run-uuid> --strict-mocks
 npx mp-headless policy --run runs/<run-uuid> --mode pr
 
-# 从源码仓库运行工程静态检查与全部自动化回归测试（29 个测试集 / 95 项用例）
+# 从源码仓库运行工程静态检查与全部自动化回归测试（30 个测试集 / 98 项用例）
 npm run check && npm test
 ```
 
@@ -358,7 +360,7 @@ npm run check && npm test
 npm run pack:offline
 ```
 
-一键打包 `dist-offline/mp-headless-runtime-offline-v1.1.0.zip`（与 `.tar.gz`），内含：
+一键打包 `dist-offline/mp-headless-runtime-offline-v1.2.0.zip`（与 `.tar.gz`），内含：
 - 零外网 `npm-cache/`（构建时已自动验证纯离线安装）
 - `LICENSES.json` 与全量 `SHA256SUMS.txt`
 - `ci-templates/`（GitHub Actions、GitLab CI、Jenkins）

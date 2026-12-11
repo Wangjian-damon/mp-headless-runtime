@@ -13,6 +13,14 @@ const IMAGE_MIME = {
   '.svg': 'image/svg+xml'
 };
 
+const FONT_MIME = {
+  '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject'
+};
+
 async function resolveMiniprogramRoot(projectRoot) {
   try {
     const info = await resolveMiniprogramRootReadOnly(projectRoot);
@@ -48,6 +56,13 @@ export async function loadVirtualFilesAndAssets(root) {
           if (buf.length <= 1024 * 1024) {
             existingRels.add(rel);
             assetDataUris.set(rel, `data:${IMAGE_MIME[ext]};base64,${buf.toString('base64')}`);
+          }
+        } else if (FONT_MIME[ext]) {
+          const buf = await fs.readFile(abs);
+          // Inline local iconfonts / custom brand fonts up to 2MB so offline Chromium renders crisp glyphs
+          if (buf.length <= 2 * 1024 * 1024) {
+            existingRels.add(rel);
+            assetDataUris.set(rel, `data:${FONT_MIME[ext]};base64,${buf.toString('base64')}`);
           }
         }
       }
@@ -90,9 +105,25 @@ export const WECHAT_BASE_STYLESHEET = `
   block {
     display: contents;
   }
-  view, scroll-view, swiper, form, picker, navigator, rich-text {
+  view, scroll-view, form, picker, navigator, rich-text {
     display: block;
     box-sizing: border-box;
+  }
+  swiper {
+    display: block;
+    position: relative;
+    height: 150px;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+  swiper-item {
+    display: block;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+  }
+  swiper-item[data-mp-swiper-inactive="true"] {
+    display: none !important;
   }
   scroll-view[scroll-y] {
     overflow-y: auto;
@@ -156,6 +187,71 @@ export const WECHAT_BASE_STYLESHEET = `
     background: #ffffff;
     color: #1f2329;
     cursor: pointer;
+  }
+  button[type="primary"] {
+    background: #07c160;
+    border-color: #07c160;
+    color: #ffffff;
+  }
+  button[type="warn"] {
+    background: #fa5151;
+    border-color: #fa5151;
+    color: #ffffff;
+  }
+  button[plain="true"], button[plain=""] {
+    background: transparent;
+  }
+  button[type="primary"][plain="true"], button[type="primary"][plain=""] {
+    color: #07c160;
+    border-color: #07c160;
+  }
+  button[type="warn"][plain="true"], button[type="warn"][plain=""] {
+    color: #fa5151;
+    border-color: #fa5151;
+  }
+  button[size="mini"] {
+    padding: 3px 10px;
+    font-size: 12px;
+  }
+  button[disabled] {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  radio, checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    vertical-align: middle;
+  }
+  radio::before, checkbox::before {
+    content: "";
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    box-sizing: border-box;
+    border: 1.5px solid #cbd5e1;
+    background: #ffffff;
+    flex-shrink: 0;
+  }
+  radio::before {
+    border-radius: 50%;
+  }
+  checkbox::before {
+    border-radius: 4px;
+  }
+  radio[checked="true"]::before, radio[checked=""]::before,
+  checkbox[checked="true"]::before, checkbox[checked=""]::before {
+    background: #07c160;
+    border-color: #07c160;
+    box-shadow: inset 0 0 0 3px #ffffff;
+  }
+  mp-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
   }
   input, textarea {
     display: block;
@@ -546,6 +642,34 @@ export function sanitizeWxmlToHtml(
       danmuList: []
     };
     return `<mp-video${attrs}>${renderVideoPlayerOverlay(snap, routeDir, assetDataUris)}${inner || ''}</mp-video>`;
+  });
+
+  // Project <swiper current="N"> so only the active <swiper-item> renders instead of stacking slides vertically
+  html = html.replace(/<swiper(\s[^>]*?)?>([\s\S]*?)<\/swiper>/gi, (_full, attrs = '', inner = '') => {
+    const curMatch = /\bcurrent="(\d+)"/.exec(attrs);
+    const activeIdx = curMatch ? Number(curMatch[1]) : 0;
+    let slideIdx = 0;
+    const nextInner = inner.replace(/<swiper-item(\s[^>]*?)?>/gi, (itemFull, itemAttrs = '') => {
+      const isInactive = slideIdx !== activeIdx;
+      slideIdx += 1;
+      if (!isInactive) return itemFull;
+      return `<swiper-item${itemAttrs} data-mp-swiper-inactive="true">`;
+    });
+    return `<swiper${attrs}>${nextInner}</swiper>`;
+  });
+
+  // Project <progress percent="N"> to <mp-progress> with authentic WeChat progress track & bar
+  html = html.replace(/<progress(\s[^>]*?)?\/>|<progress(\s[^>]*?)?>([\s\S]*?)<\/progress>/gi, (_full, selfAttrs, openAttrs) => {
+    const attrs = selfAttrs ?? openAttrs ?? '';
+    const rawPct = Number(/\bpercent="([^"]+)"/.exec(attrs)?.[1] ?? 0);
+    const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+    const activeColor = escapeHtmlAttr(
+      /\bactiveColor="([^"]+)"/i.exec(attrs)?.[1] || /\bcolor="([^"]+)"/i.exec(attrs)?.[1] || '#07c160'
+    );
+    const bgColor = escapeHtmlAttr(/\bbackgroundColor="([^"]+)"/i.exec(attrs)?.[1] || '#ebebeb');
+    const strokeW = Math.max(2, Number(/\bstroke-width="([^"]+)"/i.exec(attrs)?.[1] ?? 4) || 4);
+    const showInfo = /\bshow-info(?:="(?:true|1|)")?(?=[\s/>]|$)/i.test(attrs);
+    return `<mp-progress${attrs}><div style="flex:1;height:${strokeW}px;background:${bgColor};border-radius:999px;overflow:hidden;"><div style="width:${pct}%;height:100%;background:${activeColor};"></div></div>${showInfo ? `<span style="font-size:12px;color:#475569;min-width:34px;text-align:right;">${Math.round(pct)}%</span>` : ''}</mp-progress>`;
   });
 
   html = projectExternalClasses(html, externalClassesByScope, externalClassValuesByScope);

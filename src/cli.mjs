@@ -89,21 +89,25 @@ function parseArgs(argv) {
   return { cmd, subcmd, opts };
 }
 
-function getProvider(name = 'headless-logic', opts = {}) {
+function getProvider(name = 'headless-logic', opts = {}, cfg = {}) {
   if (name === 'headless-logic') return createHeadlessLogicProvider();
   if (name === 'browser-visual') {
     return createBrowserVisualProvider({
-      ...(opts.device ? { device: opts.device } : {}),
-      ...(opts['playwright-trace'] ? { playwrightTrace: true } : {})
+      ...(opts.device || cfg.device ? { device: opts.device || cfg.device } : {}),
+      ...(opts['playwright-trace'] || cfg.playwrightTrace ? { playwrightTrace: true } : {})
     });
   }
   if (name === 'official-ide') return createOfficialIdeProvider();
   if (name === 'hybrid') {
+    const officialRoutes = parseList(opts['official-routes']) || (Array.isArray(cfg.officialRoutes) ? cfg.officialRoutes : []);
     return createHybridProvider({
-      policy: opts['hybrid-policy'] === 'strict' ? 'strict' : 'smart',
-      onOfficialUnavailable: opts['hybrid-fallback'] ? 'fallback' : 'block',
-      primaryProvider: opts['hybrid-primary'] || 'browser-visual',
-      ...(opts.device ? { device: opts.device } : {})
+      policy: (opts['hybrid-policy'] || cfg.hybridPolicy) === 'strict' ? 'strict' : 'smart',
+      onOfficialUnavailable: (opts['hybrid-fallback'] ?? cfg.hybridFallback) ? 'fallback' : 'block',
+      primaryProvider: opts['hybrid-primary'] || cfg.hybridPrimary || 'browser-visual',
+      officialRoutes,
+      autoEscalate: opts['no-auto-escalate'] ? false : cfg.autoEscalate !== false,
+      routeComplexParsersToOfficial: Boolean(opts['route-complex-parsers'] ?? cfg.routeComplexParsersToOfficial),
+      ...(opts.device || cfg.device ? { device: opts.device || cfg.device } : {})
     });
   }
   throw new Error(`unknown provider: ${name} (expected headless-logic | browser-visual | official-ide | hybrid)`);
@@ -600,7 +604,7 @@ async function main() {
         return;
       }
 
-      const provider = getProvider(providerName, opts);
+      const provider = getProvider(providerName, opts, cfg);
 
       const { dir, manifest: runManifest, results: runResults } = await runContract({
         artifact: artifactPath,
@@ -754,7 +758,7 @@ async function main() {
         return;
       }
 
-      const provider = getProvider(providerName, opts);
+      const provider = getProvider(providerName, opts, cfg);
       const { dir, manifest: testManifest, results: testResults } = await runProgrammaticTests({
         artifact,
         files,

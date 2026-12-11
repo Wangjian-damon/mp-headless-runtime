@@ -31,6 +31,10 @@ inputs:
     description: 'Execution provider: browser-visual | headless-logic | hybrid'
     required: false
     default: 'browser-visual'
+  official-routes:
+    description: 'Comma-separated route globs routed directly to official-ide when provider=hybrid (e.g. /pages/parser/*,/pages/pay/*)'
+    required: false
+    default: ''
   device:
     description: 'Device preset (e.g. iphone-15-pro, iphone-se, wechat-dark, wechat-large-font)'
     required: false
@@ -152,6 +156,7 @@ runs:
         INPUT_SPEC: ${{ inputs.spec }}
         INPUT_CONTRACT: ${{ inputs.contract }}
         INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_OFFICIAL_ROUTES: ${{ inputs.official-routes }}
         INPUT_DEVICE: ${{ inputs.device }}
         INPUT_DEVICES: ${{ inputs.devices }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
@@ -174,6 +179,7 @@ runs:
         [ -n "$INPUT_ARTIFACT" ] && ARGS+=(--artifact "$INPUT_ARTIFACT")
         [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
         [ -n "$INPUT_PROVIDER" ] && ARGS+=(--provider "$INPUT_PROVIDER")
+        [ -n "$INPUT_OFFICIAL_ROUTES" ] && ARGS+=(--official-routes "$INPUT_OFFICIAL_ROUTES")
         [ -n "$INPUT_DEVICE" ] && ARGS+=(--device "$INPUT_DEVICE")
         [ -n "$INPUT_DEVICES" ] && ARGS+=(--devices "$INPUT_DEVICES")
         [ -n "$INPUT_OUT_DIR" ] && ARGS+=(--out "$INPUT_OUT_DIR")

@@ -11,17 +11,122 @@ function normalizeRouteKey(route) {
 }
 
 /**
+ * Matches a mini-program route against user-configured `officialRoutes` patterns
+ * (exact `/pages/parser/index`, glob `/pages/parser/*` or `/subpkg/**`, or RegExp).
+ */
+export function matchOfficialRoutePattern(route, patterns = []) {
+  const norm = normalizeRouteKey(route);
+  if (!norm || !Array.isArray(patterns) || patterns.length === 0) return null;
+  for (const raw of patterns) {
+    if (!raw) continue;
+    if (raw instanceof RegExp) {
+      if (raw.test(norm)) return String(raw);
+      continue;
+    }
+    const pat = String(raw).trim();
+    if (!pat) continue;
+    const normPat = pat.startsWith('/') ? pat : `/${pat}`;
+    if (normPat === norm) return normPat;
+    if (normPat.includes('*')) {
+      const escaped = normPat
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*/g, '.*')
+        .replace(/\*/g, '[^/]*');
+      if (new RegExp(`^${escaped}$`).test(norm)) return normPat;
+    }
+  }
+  return null;
+}
+
+const FATAL_RENDER_DIAG_RE =
+  /Maximum call stack size exceeded|Missing module|Cannot read properties of (?:undefined|null)|Failed to render|ReferenceError|SyntaxError/i;
+
+/**
+ * Inspects a live headless visual session right after initial render to detect
+ * out-of-scope complex-component blank screens or fatal render errors that should
+ * be automatically escalated to the built-in official WeChat IDE.
+ */
+export async function assessHeadlessRenderHealth(session) {
+  if (!session) return { healthy: true, reason: null };
+  let diagnostics = [];
+  if (typeof session.diagnostics === 'function') {
+    try {
+      diagnostics = (await session.diagnostics()) || [];
+    } catch {
+      diagnostics = [];
+    }
+  }
+  let health = typeof session.getRenderHealth === 'function' ? session.getRenderHealth() : null;
+  if (!health && typeof session.syncToBrowser === 'function') {
+    // When runner passes lazySync=true, inspect fast WXML text first and only trigger eager sync
+    // when rendered WXML looks empty or diagnostics reported errors (zero overhead on healthy pages).
+    let needsSync = diagnostics.length > 0;
+    if (!needsSync && typeof session.lastWxml === 'function') {
+      try {
+        const wxml = String((await session.lastWxml()) || '');
+        const plainText = wxml.replace(/<[^>]+>/g, '').trim();
+        if (plainText.length === 0) needsSync = true;
+      } catch {
+        needsSync = true;
+      }
+    }
+    if (needsSync) {
+      try {
+        await session.syncToBrowser();
+        health = typeof session.getRenderHealth === 'function' ? session.getRenderHealth() : null;
+      } catch {
+        health = null;
+      }
+    }
+  }
+
+  const hasVisibleContent =
+    !health ||
+    health.visibleTextLen > 0 ||
+    health.visibleImageCount > 0 ||
+    health.visibleCanvasCount > 0;
+
+  if (health && !hasVisibleContent && health.componentHostCount > 0) {
+    return {
+      healthy: false,
+      reason: 'headless-blank-complex-page',
+      health,
+      diagnosticsCount: diagnostics.length
+    };
+  }
+
+  const fatalDiag = diagnostics.find((d) => {
+    const msg = typeof d === 'string' ? d : d?.message || JSON.stringify(d || '');
+    return FATAL_RENDER_DIAG_RE.test(msg);
+  });
+  if (fatalDiag && !hasVisibleContent) {
+    return {
+      healthy: false,
+      reason: 'headless-fatal-render-error',
+      health,
+      fatalMessage: typeof fatalDiag === 'string' ? fatalDiag.slice(0, 180) : String(fatalDiag?.message || '').slice(0, 180)
+    };
+  }
+
+  return { healthy: true, reason: null, health };
+}
+
+/**
  * Hybrid dual-engine provider (`--provider hybrid`):
  *  - Reuses `browser-visual` (or `headless-logic`) for fast local execution of ~90% cases,
  *    including clean-room bridged `<canvas>`, `<map>`, and `<video>` pages.
- *  - Automatically routes strict native / Skyline / hardware / payment / plugin:// or
- *    explicitly marked `requireOfficialIde` cases to `official-ide` (`miniprogram-automator`).
- *  - Supports `onOfficialUnavailable: 'block' | 'fallback'` with transparent per-case routing
- *    metadata recorded into `results.json`, `manifest.json`, `gate.json`, and `report.html`.
+ *  - Routes strict native / Skyline / hardware / payment / `plugin://`, explicit `officialRoutes`
+ *    globs, or `requireOfficialIde` cases directly to `official-ide` (`miniprogram-automator`).
+ *  - With `autoEscalate: true` (default), automatically detects headless blank screens on complex
+ *    custom components (e.g. heavy rich-text/low-code parsers) or fatal render errors and escalates
+ *    seamlessly to local/WS WeChat DevTools (`official-ide`) when available.
  */
 export function createHybridProvider(options = {}) {
   const policy = options.policy === 'strict' ? 'strict' : 'smart';
   const onOfficialUnavailable = options.onOfficialUnavailable === 'fallback' ? 'fallback' : 'block';
+  const officialRoutes = Array.isArray(options.officialRoutes) ? options.officialRoutes : [];
+  const autoEscalate = options.autoEscalate !== false;
+  const routeComplexParsersToOfficial = Boolean(options.routeComplexParsersToOfficial);
 
   const primaryProvider =
     options.primaryProvider && typeof options.primaryProvider === 'object'
@@ -29,8 +134,12 @@ export function createHybridProvider(options = {}) {
       : options.primaryProvider === 'headless-logic'
       ? createHeadlessLogicProvider()
       : createBrowserVisualProvider({
+          ...(options.device ? { device: options.device } : {}),
           ...(options.viewport ? { viewport: options.viewport } : {}),
-          ...(options.deviceScaleFactor ? { deviceScaleFactor: options.deviceScaleFactor } : {})
+          ...(options.deviceScaleFactor ? { deviceScaleFactor: options.deviceScaleFactor } : {}),
+          ...(options.colorScheme ? { colorScheme: options.colorScheme } : {}),
+          ...(options.fontScale ? { fontScale: options.fontScale } : {}),
+          ...(options.playwrightTrace ? { playwrightTrace: options.playwrightTrace } : {})
         });
 
   const officialProvider =
@@ -59,6 +168,14 @@ export function createHybridProvider(options = {}) {
     if (testCase?.provider === 'browser-visual' || testCase?.provider === 'headless-logic') {
       return { target: 'headless', reason: `case-explicit-${testCase.provider}`, triggers: [] };
     }
+    const matchedOfficialPattern = matchOfficialRoutePattern(testCase?.route, officialRoutes);
+    if (matchedOfficialPattern) {
+      return {
+        target: 'official',
+        reason: `route-official-list:${matchedOfficialPattern}`,
+        triggers: [`officialRoutes:${matchedOfficialPattern}`]
+      };
+    }
     const routeKey = normalizeRouteKey(testCase?.route);
     const routeRisk = routeKey && riskByRoute?.routes ? riskByRoute.routes[routeKey] : null;
     if (!routeRisk) {
@@ -68,8 +185,19 @@ export function createHybridProvider(options = {}) {
       return { target: 'headless', reason: 'route-clean-headless', triggers: [] };
     }
     if (policy === 'strict' && routeRisk.requiresOfficialStrict) {
-      const triggers = [...routeRisk.strictNativeReasons, ...routeRisk.bridgedReasons];
+      const triggers = [
+        ...routeRisk.strictNativeReasons,
+        ...routeRisk.bridgedReasons,
+        ...(routeRisk.complexParserReasons || [])
+      ];
       return { target: 'official', reason: `route-strict:${triggers.join(',')}`, triggers };
+    }
+    if (routeComplexParsersToOfficial && Array.isArray(routeRisk.complexParserReasons) && routeRisk.complexParserReasons.length > 0) {
+      return {
+        target: 'official',
+        reason: `route-complex-parser:${routeRisk.complexParserReasons.join(',')}`,
+        triggers: [...routeRisk.complexParserReasons]
+      };
     }
     if (routeRisk.requiresOfficialSmart) {
       const triggers = [...routeRisk.strictNativeReasons];
@@ -146,7 +274,8 @@ export function createHybridProvider(options = {}) {
             target: 'official',
             reason: decision.reason,
             triggers: decision.triggers,
-            fallback: false
+            fallback: false,
+            escalated: false
           };
           session.__routingMeta = meta;
           routingHistory.push({ caseId, route, ...meta });
@@ -162,6 +291,7 @@ export function createHybridProvider(options = {}) {
               reason: decision.reason,
               triggers: decision.triggers,
               fallback: true,
+              escalated: false,
               fallbackReason: String(err?.message || err).slice(0, 260)
             };
             session.__routingMeta = meta;
@@ -177,20 +307,75 @@ export function createHybridProvider(options = {}) {
             reason: decision.reason,
             triggers: decision.triggers,
             fallback: false,
+            escalated: false,
             error: String(err?.message || err).slice(0, 260)
           });
           throw err;
         }
       }
 
-      const session = await primaryProvider.open(artifactRoot, testCase, runtimeOptions);
+      // Primary headless open with optional automatic escalation to official-ide on blank-screen / fatal render error
+      let session = null;
+      let openErr = null;
+      try {
+        session = await primaryProvider.open(artifactRoot, testCase, runtimeOptions);
+      } catch (err) {
+        openErr = err;
+      }
+
+      const healthCheck = !openErr && autoEscalate ? await assessHeadlessRenderHealth(session) : { healthy: !openErr, reason: openErr ? 'headless-open-error' : null };
+      if (autoEscalate && (openErr || !healthCheck.healthy)) {
+        const escalationReason = openErr ? `headless-open-error:${String(openErr?.message || openErr).slice(0, 120)}` : healthCheck.reason;
+        try {
+          const officialSession = await officialProvider.open(artifactRoot, testCase, runtimeOptions);
+          if (session && typeof session.close === 'function') {
+            await session.close().catch(() => {});
+          }
+          const meta = {
+            providerUsed: officialProvider.name,
+            evidenceLevel: officialProvider.evidenceLevel,
+            target: 'official',
+            reason: decision.reason,
+            triggers: [...decision.triggers, `auto-escalate:${escalationReason}`],
+            fallback: false,
+            escalated: true,
+            escalationReason
+          };
+          officialSession.__routingMeta = meta;
+          routingHistory.push({ caseId, route, ...meta });
+          return officialSession;
+        } catch (ideErr) {
+          if (openErr) {
+            throw openErr;
+          }
+          const meta = {
+            providerUsed: primaryProvider.name,
+            evidenceLevel: primaryProvider.evidenceLevel,
+            target: 'headless',
+            reason: decision.reason,
+            triggers: decision.triggers,
+            fallback: false,
+            escalated: false,
+            escalationAttempted: true,
+            escalationReason,
+            escalationSkipped: String(ideErr?.message || ideErr).slice(0, 200)
+          };
+          session.__routingMeta = meta;
+          routingHistory.push({ caseId, route, ...meta });
+          return session;
+        }
+      }
+
+      if (openErr) throw openErr;
+
       const meta = {
         providerUsed: primaryProvider.name,
         evidenceLevel: primaryProvider.evidenceLevel,
         target: 'headless',
         reason: decision.reason,
         triggers: decision.triggers,
-        fallback: false
+        fallback: false,
+        escalated: false
       };
       session.__routingMeta = meta;
       routingHistory.push({ caseId, route, ...meta });
@@ -199,16 +384,20 @@ export function createHybridProvider(options = {}) {
     getRoutingSummary() {
       const headlessCount = routingHistory.filter((r) => r.target === 'headless').length;
       const officialCount = routingHistory.filter((r) => r.target === 'official').length;
+      const escalatedCount = routingHistory.filter((r) => r.escalated === true).length;
       const fallbackCount = routingHistory.filter((r) => r.target === 'headless-fallback').length;
       const blockedCount = routingHistory.filter((r) => r.target === 'official-blocked').length;
       return {
         policy,
         onOfficialUnavailable,
+        autoEscalate,
+        officialRoutes: [...officialRoutes],
         primaryProvider: primaryProvider.name,
         officialProvider: officialProvider.name,
         total: routingHistory.length,
         headlessCount,
         officialCount,
+        escalatedCount,
         fallbackCount,
         blockedCount,
         routeRiskSummary: routeRiskProfile?.summary || null,

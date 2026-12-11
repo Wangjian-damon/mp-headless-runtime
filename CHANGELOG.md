@@ -2,6 +2,21 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- **Bidirectional Chromium WebView Rendering Engine v2 (`src/providers/visual/dom-geometry-bridge.mjs`, `src/providers/browser-visual.mjs`, `src/providers/visual/wxss-projector.mjs`)**:
+  - **Real `SelectorQuery` Geometry Feedback**: Wraps live `session.executeSelectorQuery()` (zero `node_modules` patching) so mini-program `wx.createSelectorQuery().select(...).boundingClientRect()` / `size` / `scrollOffset` / `computedStyle` receive real Chromium CSS layout measurements instead of static estimates.
+  - **Real `<image bindload>` / `<image binderror>` Dispatch**: Automatically dispatches Chromium's decoded `naturalWidth` / `naturalHeight` back to WXML `bindload` / `binderror` handlers and re-syncs layout cleanly.
+  - **Incremental In-Place DOM Patching**: Replaces full-page `setContent()` reloads on same-route updates via `DOMParser` + `replaceChildren` (zero `innerHTML`), preserving window/`scroll-view` scroll offsets and decoded fonts.
+  - **Local Webfont Inlining & Built-In WeChat Widget Fidelity**: Inlines local `.ttf`, `.woff`, `.woff2`, `.otf`, and `.eot` iconfonts as offline base64 data URIs; adds authentic `<swiper current="N">` active-slide projection, `<progress percent="N">`, `<radio>`, `<checkbox>`, and WeChat `<button type="primary|warn" plain size="mini">` default styling.
+- **Official WeChat DevTools (`official-ide`) Full UI/UX Gate Parity (`src/providers/official-ide.mjs`)**:
+  - Added full `runUxAudit()` (real WeChat DevTools horizontal overflow, touch-target `<36px`, safe-area occlusion, tiny font `<11px`, and 0×0 broken-image auditing into unified `UxScorecard`), `compareScreenshots()` (pixel-level diff heatmap + selector/rect masks compatible with `--update-snapshots` & `snapshots approve`), `elementBoundingBox()`, `elementComputedStyle()`, `elementState()`, `elementScreenshot()`, `switchTab()`, `back()`, `longpress()`, `trigger()`, and `WECHAT_AUTOMATOR_PORT` auto-discovery.
+- **Hybrid Smart Route Offloading & Automatic Blank-Screen Escalation (`src/providers/hybrid.mjs`, `src/core/risk-router.mjs`, `src/cli.mjs`, `action.yml`)**:
+  - Added **`--official-routes`** / `officialRoutes` glob patterns (e.g. `['/pages/parser/*', '/pages/pay/*']`) to pin complex or business-critical visual pages directly to built-in WeChat DevTools while keeping 90% of routes on fast headless `browser-visual`.
+  - Added **`autoEscalate: true` (default on in `hybrid`)**: automatically inspects headless render health (`assessHeadlessRenderHealth`) and seamlessly escalates blank complex-component screens or fatal headless render errors to local/WS WeChat DevTools when available (gracefully retaining headless with diagnostics on Linux runners without DevTools).
+  - Enhanced `analyzeArtifactRiskByRoute()` to detect complex rich-text/parser components (`mp-html`, `towxml`, `wxParse`, `parser`) with opt-in `--route-complex-parsers` upfront routing.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

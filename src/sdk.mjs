@@ -6,8 +6,8 @@ import { mergeShardRuns } from './core/shard.mjs';
 import { test, expect, runProgrammaticTests, discoverTestFiles } from './core/test-runner.mjs';
 import { createHeadlessLogicProvider } from './providers/headless-logic.mjs';
 import { createBrowserVisualProvider } from './providers/browser-visual.mjs';
-import { createOfficialIdeProvider } from './providers/official-ide.mjs';
-import { createHybridProvider } from './providers/hybrid.mjs';
+import { createOfficialIdeProvider, probeWeChatDevTools } from './providers/official-ide.mjs';
+import { createHybridProvider, matchOfficialRoutePattern, assessHeadlessRenderHealth } from './providers/hybrid.mjs';
 import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './core/risk-router.mjs';
 import { WECHAT_DEVICE_PRESETS, resolveDeviceProfile, listDevicePresets } from './core/devices.mjs';
 import { runDeviceMatrix, generateDeviceMatrixHtml } from './core/device-matrix.mjs';
@@ -50,7 +50,10 @@ export {
   createHeadlessLogicProvider,
   createBrowserVisualProvider,
   createOfficialIdeProvider,
+  probeWeChatDevTools,
   createHybridProvider,
+  matchOfficialRoutePattern,
+  assessHeadlessRenderHealth,
   analyzeArtifactRisk,
   analyzeArtifactRiskByRoute,
   WECHAT_DEVICE_PRESETS,
@@ -357,7 +360,12 @@ export function createSuite(name) {
         ...(opts.deviceScaleFactor !== undefined ? { deviceScaleFactor: opts.deviceScaleFactor } : {}),
         ...(opts.colorScheme !== undefined ? { colorScheme: opts.colorScheme } : {}),
         ...(opts.fontScale !== undefined ? { fontScale: opts.fontScale } : {}),
-        ...(opts.playwrightTrace !== undefined ? { playwrightTrace: opts.playwrightTrace } : {})
+        ...(opts.playwrightTrace !== undefined ? { playwrightTrace: opts.playwrightTrace } : {}),
+        ...(opts.officialRoutes !== undefined ? { officialRoutes: opts.officialRoutes } : {}),
+        ...(opts.autoEscalate !== undefined ? { autoEscalate: opts.autoEscalate } : {}),
+        ...(opts.routeComplexParsersToOfficial !== undefined ? { routeComplexParsersToOfficial: opts.routeComplexParsersToOfficial } : {}),
+        ...(opts.policy !== undefined ? { policy: opts.policy } : {}),
+        ...(opts.onOfficialUnavailable !== undefined ? { onOfficialUnavailable: opts.onOfficialUnavailable } : {})
       };
       const prov =
         typeof provider === 'object' && provider !== null

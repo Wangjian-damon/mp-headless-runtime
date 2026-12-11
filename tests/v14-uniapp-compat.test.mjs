@@ -165,7 +165,15 @@ test('v0.14 UniApp Vue 3 (Real Compiled Vite + Pinia + Easycom + Scoped Slots + 
     const html = await generateHtmlReport(hlRes.dir);
     assert.ok(html.includes('页面语义摘要（UniApp Vue 状态自动提取）'));
 
-    // 2. browser-visual full E2E with layoutAssert + screenshot
+    // 2. browser-visual full E2E with layoutAssert + screenshot + real Chromium SelectorQuery geometry (375 - 2*14 = 347px!)
+    const bvSteps = baseCase.steps.flatMap((s) =>
+      s.op === 'waitText' && s.expected === 'RECT_OK:0'
+        ? [
+            { op: 'waitText', expected: 'RECT_OK:347' },
+            { op: 'absentText', expected: 'RECT_OK:0' }
+          ]
+        : [s]
+    );
     const bvRes = await runContract({
       artifact: UNIAPP_V3_ARTIFACT,
       contract: {
@@ -176,7 +184,7 @@ test('v0.14 UniApp Vue 3 (Real Compiled Vite + Pinia + Easycom + Scoped Slots + 
           {
             ...baseCase,
             steps: [
-              ...baseCase.steps,
+              ...bvSteps,
               { op: 'layoutAssert', check: 'noHorizontalOverflow' },
               { op: 'screenshot' }
             ]

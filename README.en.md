@@ -13,7 +13,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.2.0-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -89,9 +89,10 @@ Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-lar
   - **30-Second Zero-Config Init (`npx mp-headless init`)**: auto-detects your compiled Mini Program, auto-stubs cold-boot APIs, captures a live Report 3.0 + UX scorecard preview, and scaffolds a passing starter `mp-test.config.mjs` + `mp-tests/smoke.spec.{ts,mjs}`.
   - Full JS/TS `.spec.ts` / `.spec.mjs` authoring with `test`, `test.describe`, `beforeEach`/`afterEach`, `test.use`, `test.step`, `test.extend(...)` custom fixtures, chainable `Locator` (`locator`, `getByText`, `getByPlaceholder`, `getByRole`, `.within`, `.first`, `.nth`, `.waitFor`, `.boundingBox`, `.screenshot`), `page.waitForSelector`, and auto-retrying `expect(page)` / `expect(locator)` (`toHaveText`, `toHaveNoOverflow`, `toMatchScreenshot`, `toHaveCSS`, `toBeInViewport`, `toBeDisabled`, `toBeChecked`, `toHaveValue`, `toHaveAttribute`, `toPassUxAudit`) / `expect.soft`.
   - Configurable **`bootMode: 'entry-navigate' | 'direct'`** (defaults to `entry-navigate` so entry-page login guards & `app.globalData` initialize naturally before route navigation; opt into `--boot-mode direct` for maximum speed).
-- **Clean-Room Native Component Bridges & `--provider hybrid` Auto-Routing**:
-  - Clean-room MIT bridges for `<canvas type="2d">` & legacy `<canvas>` (replayed on Chromium's native Skia `<canvas>` + `wx.canvasToTempFilePath`), `<map>` (`wx.createMapContext` + live SVG projection), `<video>` (state machine + danmu + offline `<mp-video>` UI), and Skyline `wx.worklet` / `applyAnimatedStyle` anti-crash shims.
-  - `--provider hybrid` (`--hybrid-policy smart|strict`, `--hybrid-fallback`) routes standard & bridged routes to fast local headless while sending strict native/Skyline/hardware/payment routes (`camera`, `live-player`, `plugin://`, `renderer: "skyline"`, `wx.requestPayment`) to official WeChat DevTools (`miniprogram-automator`), producing a unified **`PASS_HYBRID`** sealed run.
+- **Bidirectional Chromium WebView Engine v2 & `--provider hybrid` Auto-Escalation to Built-In WeChat IDE**:
+  - **Bidirectional Layout & Event Feedback**: Bridges Chromium's real CSS `getBoundingClientRect()` / `scrollOffset` / `computedStyle` back into `wx.createSelectorQuery()`, dispatches real `<image bindload>` natural dimensions, performs zero-`innerHTML` incremental DOM patching (preserving scroll positions), inlines local `.ttf/.woff/.woff2` webfonts offline, and projects `<swiper>`, `<progress>`, `<radio>`, `<checkbox>`, and WeChat `<button type="primary|warn">` widgets faithfully.
+  - **Clean-Room Native Component Bridges**: MIT bridges for `<canvas type="2d">` & legacy `<canvas>` (replayed on Chromium's native Skia `<canvas>` + `wx.canvasToTempFilePath`), `<map>` (`wx.createMapContext` + live SVG projection), `<video>` (state machine + danmu + offline `<mp-video>` UI), and Skyline `wx.worklet` / `applyAnimatedStyle` anti-crash shims.
+  - **Production Dual-Track UI/UX Gate (`--provider hybrid`)**: Runs ~90% of routes on fast local headless while routing strict native/Skyline/payment pages and explicit **`--official-routes`** globs directly to WeChat DevTools (`official-ide`); with **`autoEscalate: true` (default)**, any out-of-scope complex-component blank screen or headless render failure automatically escalates to built-in/WS WeChat DevTools—and `official-ide` now runs the exact same **UX Scorecard (`runUxAudit`)** and **pixel-diff snapshot approval (`compareScreenshots`)**, emitting a unified **`PASS_HYBRID`** sealed run & sticky PR card.
 - **Multi-Device Matrix, MiniTest-Grade Performance Audits & Report 3.0**:
   - Reuses `playwright-core` `devices`, `colorScheme`, `locator.screenshot()`, `locator.boundingBox()`, and native `context.tracing` (`--playwright-trace` → `.zip`).
   - Built-in WeChat presets (`mp-headless devices`): `iphone-15-pro`, `iphone-se`, `iphone-se-compact`, `android-360`, `pixel-7`, `ipad-mini`, `wechat-dark`, `wechat-large-font` + `--devices a,b,c` side-by-side matrix runner.
@@ -202,14 +203,16 @@ npx mp-headless test \
   --out runs
 ```
 
-### 5. Hybrid Dual-Engine Auto-Routing (`--provider hybrid`)
+### 5. Hybrid Dual-Engine Routing & Built-In WeChat IDE Auto-Escalation (`--provider hybrid`)
 
 ```bash
-# Smart policy: standard & bridged canvas/map/video -> headless; strict native/Skyline -> official-ide (with optional fallback)
-npx mp-headless test \
-  --artifact fixtures/native-hybrid-demo \
-  --spec fixtures/contracts/hybrid-eval.spec.mjs \
+# autoEscalate is ON by default: 90% routes run fast headlessly; out-of-scope blank complex parsers, strict native/Skyline,
+# or --official-routes globs seamlessly offload to local/WS WeChat DevTools with unified UX Audit & visual diff snapshots!
+npx mp-headless-runtime test \
+  --artifact dist/weapp \
+  --test-dir mp-tests \
   --provider hybrid \
+  --official-routes "/pages/parser/*,/pages/checkout/*" \
   --hybrid-policy smart \
   --hybrid-fallback \
   --ux-audit \
@@ -299,7 +302,7 @@ npx mp-headless record --artifact dist/weapp --out recorded.json --spec recorded
 npx mp-headless gate --run runs/<run-uuid> --strict-mocks
 npx mp-headless policy --run runs/<run-uuid> --mode pr
 
-# Full automated test suite & engineering guardrails from repo checkout (95 tests across 29 suites)
+# Full automated test suite & engineering guardrails from repo checkout (98 tests across 30 suites)
 npm run check && npm test
 ```
 
@@ -355,7 +358,7 @@ npm run check && npm test
 npm run pack:offline
 ```
 
-Builds `dist-offline/mp-headless-runtime-offline-v1.1.0.zip` (and `.tar.gz`) containing:
+Builds `dist-offline/mp-headless-runtime-offline-v1.2.0.zip` (and `.tar.gz`) containing:
 - Zero-network `npm-cache/` (verified offline install)
 - `LICENSES.json` & `SHA256SUMS.txt`
 - `ci-templates/` (GitHub Actions, GitLab CI, Jenkins)

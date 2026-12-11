@@ -25,6 +25,8 @@ export const STRICT_NATIVE_COMPONENTS = new Set([
   'official-account'
 ]);
 
+const COMPLEX_PARSER_COMPONENT_RE = /(?:^|\/|-)(?:mp-html|towxml|wxparse|wx-parse|rich-parser|html-parser|parser)(?:$|\/|-)/i;
+
 const NATIVE_WX_APIS = [
   'requestPayment',
   'scanCode',
@@ -274,7 +276,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
   async function scanUnit(baseRelPath, visited = new Set()) {
     const cleanBase = String(baseRelPath || '').replace(/^\/+/, '').replace(/\.(wxml|js|json|wxss)$/i, '');
     if (!cleanBase || visited.has(cleanBase)) {
-      return { skyline: false, strictComponents: [], bridgedComponents: [], nativeApis: [], plugins: [] };
+      return { skyline: false, strictComponents: [], bridgedComponents: [], nativeApis: [], plugins: [], complexParsers: [] };
     }
     visited.add(cleanBase);
 
@@ -282,6 +284,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
     const bridgedComponents = new Set();
     const nativeApis = new Set();
     const plugins = new Set();
+    const complexParsers = new Set();
     let skyline = false;
 
     const wxml = await readTextSafe(`${cleanBase}.wxml`);
@@ -308,11 +311,14 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       if (String(cfg.renderer || '').toLowerCase() === 'skyline') skyline = true;
       const mergedUsing = { ...globalUsing, ...(cfg.usingComponents || {}) };
       const baseDir = path.posix.dirname(cleanBase);
-      for (const target of Object.values(mergedUsing)) {
+      for (const [alias, target] of Object.entries(mergedUsing)) {
         if (typeof target !== 'string') continue;
         if (target.startsWith('plugin://')) {
           plugins.add(target);
           continue;
+        }
+        if (COMPLEX_PARSER_COMPONENT_RE.test(alias) || COMPLEX_PARSER_COMPONENT_RE.test(target)) {
+          complexParsers.add(alias);
         }
         const compRel = target.startsWith('/')
           ? target.slice(1)
@@ -323,6 +329,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
         for (const c of sub.bridgedComponents) bridgedComponents.add(c);
         for (const a of sub.nativeApis) nativeApis.add(a);
         for (const pl of sub.plugins) plugins.add(pl);
+        for (const cp of sub.complexParsers || []) complexParsers.add(cp);
       }
     }
 
@@ -331,7 +338,8 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       strictComponents: [...strictComponents],
       bridgedComponents: [...bridgedComponents],
       nativeApis: [...nativeApis],
-      plugins: [...plugins]
+      plugins: [...plugins],
+      complexParsers: [...complexParsers]
     };
   }
 
@@ -349,9 +357,11 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       ...info.plugins.map((p) => `plugin:${p}`)
     ];
     const bridgedReasons = info.bridgedComponents.map((c) => `bridged:<${c}>`);
+    const complexParserReasons = (info.complexParsers || []).map((c) => `complex-parser:<${c}>`);
     const routeKey = `/${r}`;
     const requiresOfficialSmart = strictReasons.length > 0;
-    const requiresOfficialStrict = strictReasons.length > 0 || bridgedReasons.length > 0;
+    const requiresOfficialStrict =
+      strictReasons.length > 0 || bridgedReasons.length > 0 || complexParserReasons.length > 0;
     if (requiresOfficialSmart) strictOfficialRoutes += 1;
     else if (bridgedReasons.length > 0) bridgedRoutes += 1;
     else cleanRoutes += 1;
@@ -362,9 +372,11 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       strictNativeReasons: strictReasons,
       bridgedComponents: info.bridgedComponents,
       bridgedReasons,
+      complexParsers: info.complexParsers || [],
+      complexParserReasons,
       requiresOfficialSmart,
       requiresOfficialStrict,
-      riskLevel: requiresOfficialSmart ? 'HIGH' : bridgedReasons.length > 0 ? 'MEDIUM' : 'LOW'
+      riskLevel: requiresOfficialSmart ? 'HIGH' : bridgedReasons.length > 0 || complexParserReasons.length > 0 ? 'MEDIUM' : 'LOW'
     };
   }
 
