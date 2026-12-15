@@ -1,0 +1,33 @@
+# 完整能力说明
+
+> 本文档是 [`README.md`](../README.md) 的完整能力明细（v1.4.0），包含实现细节与实测数据；速览版见 README「核心能力速览」。
+
+## 核心能力亮点
+
+- **三栈真实产物与主流组件库只读保真（零 `node_modules` 魔改，`artifactBefore.sha256 === artifactAfter.sha256`）**：
+  - 全面覆盖 **原生小程序**、**Taro 3/4（`dist/weapp`）**、**UniApp Vue 2/3（`dist/build/mp-weixin`）**，已完成 **`@vant/weapp@1.11.7`**、**`tdesign-miniprogram@1.18.0`**、**`weui-miniprogram@1.5.6`** 全量实测（`0` `wx.*` 缺口），并端到端跑通三大标杆开源小程序：**`EastWorld/wechat-app-mall`**（21.9k★ / 97 路由）、**`wechat-miniprogram/miniprogram-demo`**（7.2k★ / 356 路由）、**`Tencent/tdesign-miniprogram-starter-retail`**（29 路由 / `custom-tab-bar` / 免构建 npm）以及 15MB / 381 路由企业级生产包。
+  - **免微信开发者工具虚拟 `miniprogram_npm` 映射与真实微信模块解析**：Linux CI 执行 `npm ci` 后无需打开开发者工具点击「构建 npm」，内存只读直连 `node_modules/<pkg>/<pkg.miniprogram || main>`；同时支持微信裸本地/根路径 `require('config.js')`、`require('/utils/auth')` 与 `custom-tab-bar` 样式投影 + 灵动岛/胶囊几何精准对齐。
+  - 内置 WXML 注释清理（防止 `<include>` 内打断 `wx:if`/`wx:elif`/`wx:else` 链）、`<template data="{{a, b}}"/>` ES6 简写展开、WXS 分词级 `.constructor` 与 `getRegExp(pattern[, flags])` 语义对齐、Taro 动态/重复 `id` 与 `selectComponent('#id')` 同步、自定义组件宿主点击委派（Vant `bind:click` / TDesign `catch:tap`）、`virtualHost: true`（`display: contents`）与 `<block>` 文本几何投影、`<picker>` 原生 `change`/`detail`、`[hidden]` 显隐与命中穿透投影、UniApp Vue 3 作用域插槽 / `:class` 数组表达式 / `externalClasses`（`data-v-*`），以及 45+ 常用冷启动 `wx.*` API。
+- **Playwright 风格编程式测试框架（`mp-headless-runtime/test`、原生 `.spec.ts` / `.spec.mjs` & `npx mp-headless init`）**：
+  - **30 秒零配置上手（`npx mp-headless init`）**：自动识别编译产物与框架栈、自动兜底冷启动接口、立刻产出首页实拍 Report 3.0 + UX 体验体检报告，并生成可直接跑绿的 `mp-test.config.mjs` 与 `mp-tests/smoke.spec.{ts,mjs}`。
+  - 支持标准 JS/TS `.spec.ts` / `.spec.mjs`：`test`、`test.describe`、`beforeEach`/`afterEach`、`test.use`、`test.step`、`test.extend(...)` 自定义 Fixture、链式 `Locator`（`locator`、`getByText`、`getByPlaceholder`、`getByRole`、`.within`、`.first`、`.nth`、`.waitFor`、`.boundingBox`、`.screenshot`）、`page.waitForSelector`，以及自动重试断言 `expect(page)` / `expect(locator)`（`toHaveText`、`toHaveNoOverflow`、`toMatchScreenshot`、`toHaveCSS`、`toBeInViewport`、`toBeDisabled`、`toBeChecked`、`toHaveValue`、`toHaveAttribute`、`toPassUxAudit`）与 `expect.soft`。
+  - 支持 **`bootMode: 'entry-navigate' | 'direct'`**：默认 `entry-navigate` 先走 `app.json` 入口页生命周期（保留登录守卫与全局上下文初始化）再跳转业务路由；无需入口页初始化时可通过 `--boot-mode direct` 获得极致冷启动提速。
+- **双向 Chromium WebView 渲染引擎 v2 & `--provider hybrid` 双引擎自动升舱至内置微信 IDE**：
+  - **双向布局与事件闭环**：真实将 Chromium 排出的 `getBoundingClientRect()` / `scrollOffset` / `computedStyle` 回传给 `wx.createSelectorQuery()`，真实回流 `<image bindload>` 宽高，支持同路由增量 DOM Patch（保留滚动位置与字体）、本地 `.ttf/.woff/.woff2` 字体图标离线内联，以及 `<swiper>` / `<progress>` / `<radio>` / `<checkbox>` / `<button type="primary|warn">` 微信原生控件保真。
+  - **洁净室原生组件桥接**：MIT 洁净室桥接 `<canvas type="2d">` / 旧版 `<canvas>`（Chromium Skia `<canvas>` 逐条重放真实像素 + `wx.canvasToTempFilePath`）、`<map>`（`wx.createMapContext` + 实时 SVG 点线圆投影）、`<video>`（状态机 + 弹幕 + 离线播放器 UI），以及 Skyline `wx.worklet` / `applyAnimatedStyle` 防崩溃垫片。
+  - **`--provider hybrid` 双轨 UI/UX 门禁（无头极速 + 超范围自动转交微信 IDE）**：90% 常规与桥接页走本地无头引擎；支持 **`--official-routes /pages/parser/*,/pages/pay/*`** 按路径精准分流，且默认开启 **`autoEscalate`**（一旦检测到复杂组件空屏或无头渲染报错，自动无缝升舱至本地/WS 微信开发者工具 `official-ide`）；`official-ide` 现已完整支持同等 **UX 评分审计（`runUxAudit`）** 与 **像素级视觉基线审批（`compareScreenshots` / `snapshots`）**，统一合出 **`PASS_HYBRID`** 封签报告与 Sticky PR 卡片。
+- **多端矩阵、小程序专项 UX/性能体检与 Report 3.0**：
+  - 复用 `playwright-core` 内置 `devices`、`colorScheme`、`locator.screenshot()`、`locator.boundingBox()` 与原生 `context.tracing`（`--playwright-trace`）。
+  - 内置 8 款微信/移动端预设（`mp-headless devices`：`iphone-15-pro`、`iphone-se`、`iphone-se-compact`、`android-360`、`pixel-7`、`ipad-mini`、`wechat-dark`、`wechat-large-font`）。
+  - **Report 3.0 专业可视化（零额外依赖单文件离线 HTML）**：自动产出 **页面路由覆盖率**（对比 `app.json` 主包与分包声明路由）、**SVG 页面交互流转图（Page Flow Graph）**、**Steps + `wx.request` + `setData` 三泳道联合毫秒瀑布图**、**一站式失败根因诊断卡**，以及按需开启的 **V8 CPU 热点剖析**（`--cpu-profile` 导出标准 `.cpuprofile` 火焰图 + 热点条形图）。
+  - **自动化小程序 UX & MiniTest 级性能审计 + 可卡点 CI 门禁阈值（`--ux-audit` / `--min-route-coverage` / `--min-ux-score` / `--max-ux-errors` / `--fail-on-perf-warnings`）**：热区尺寸、WCAG 对比度（自动豁免 placeholder / disabled 控件）、极小字号、安全区/吸底遮挡、裂图/拉伸、无障碍名称、`setData` 单次体积（>256KB）/高频突发/**冗余未绑定字段（`redundant-setdata`）**、**重复网络请求（`duplicate-network-request`）**、**串行请求瀑布阻塞（`serial-request-waterfall`）**、`tap` 响应延迟与死点击检测，采用 Lighthouse 风格按规则封顶计分，并可在 `mp-test.config.mjs` / CLI / MCP 直接配置硬门禁阈值。
+- **真多核并行池、视觉基线审批 CLI 与官方 GitHub Action**：
+  - **视觉基线审批工作台（`--update-snapshots [all|changed|missing|none]` / `-u` + `snapshots` / `snapshots approve`）**：支持 Playwright 风格按需更新基线（`-u` 仅更新发生像素差异的基线，不产生无谓 Git 变更），生成单文件离线交互式 Diff 审批页 `snapshots-review.html`（3-Up / 卷帘滑块 / 闪烁切换 / 差异热图），并支持按 ID 或全量 `snapshots approve --dry-run` 安全晋升基线（绝不破坏 `seal.json` 封签）。
+  - **官方 GitHub Action（`uses: Wangjian-damon/mp-headless-runtime@v1`）与零明文 Sticky PR 评论卡片（`pr-comment`）**：5 行 YAML 即可在 PR 中跑完无头测试 + UX/路由覆盖率门禁 + 自动上传 Report 3.0 产物，并原位更新（绝不刷屏）带 KPI 表格、失败根因、视觉 Diff 与待补路由建议的 PR 质量验收卡片。
+  - `--concurrency N`（多进程 Worker 池 + Chromium 复用）、`--retries N`（`FLAKY` 归类 + `--fail-on-flaky`）、`expectedFail`（已知缺口标记与过期治理）、`--shard K/N` + SHA-256 验签合并 `merge-reports`、JUnit XML 与 `pr-summary.md`。
+- **AI 原生 MCP Server（14 工具，95%+ Token 压缩 + 增量 `mp_reload` + 运行日志 + 结构化 `handoff`）**：
+  - 零额外依赖 stdio JSON-RPC 2.0 MCP 服务（`mp-headless-mcp` / `node src/cli.mjs mcp`）：`mp_launch`（支持 `device` / `viewport` / `colorScheme` / `wechatChrome` / `buildCommand` / `hybrid` + `mtime+size` 指纹防陈旧温热池 + 零明文脱敏 **`consoleLogs`**）、**`mp_reload`（支持安全 `shell: false` 的 `runBuild` / `buildCommand` 构建后热重载，构建失败或超时保留活跃会话；增量复用未变资源、选择性清样式缓存、保活 Chromium 并支持 `includeUxAudit` 单轮审计与 `refreshStats`）**、`mp_snapshot`（语义 WXML 树与稳定 `[ref=e1]`）、`mp_act`（返回 `newConsoleLogs` 与增量请求）、`mp_inspect_state`、`mp_network`、`mp_screenshot`（支持 `includeWeChatChrome` 原生顶栏与胶囊渲染，自定义导航栏自动校验 **`capsule-overlap`**）、**`mp_ux_audit`**、`mp_mock`、`mp_diagnose`（一键白屏、缺 Mock、`CONSOLE_ERRORS` 与 `handoff` 诊断）、`mp_export_contract`、`mp_verify_gate`、`mp_inspect_artifact`、`mp_close`。
+  - **可执行 Handoff 闭环 CLI**：`mp-headless handoff --run <dir>` 一键导出仅含超范围路由的 `handoff-contract.json` 与 GFM 检查单 `handoff-ticket.md`；`official-ide` 补跑后通过 `mp-headless handoff merge --headless <dir> --official <dir> --out runs` 验签归并产出 `RELEASE_GATE_PASS_HYBRID` 封签报告。
+- **防篡改质量门禁 & 全链路敏感信息脱敏**：
+  - `seal.json` 对被测产物、契约、结果、截图、Trace 全量 SHA-256 封签；支持只读 `gate` 复核与 `policy --mode pr|release` 两级放行策略。
+  - 全链路 0 明文自动脱敏覆盖 `results.json`、Trace（含 `stateDiff` / `pageData` / `networkDelta` / `diagnostics` / `wxml`）、`events.jsonl`、`assertions.csv`、`report.html`、`inspect` 与 MCP 输出，覆盖 Token、Cookie、`openid`/`union_id`/`sessionId`、手机号/卡号/证件号以及企业客户号与操作员号（`custNo`、`customerNo`、`custId`、`cifNo`、`acctNo`、`certNo`、`operNo`、`staffNo`、`empNo`，含嵌套/截断 JSON 字符串与控制台日志）。

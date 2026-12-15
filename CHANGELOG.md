@@ -2,6 +2,14 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [Unreleased]
+
+### Changed (Trust-First Docs & Dependency Hygiene)
+- **README first-screen restructure (`README.md`, `README.en.md`)**: lead with a 30-second runnable result and real measured numbers; the detailed capability wall moved to `docs/CAPABILITIES.md` / `docs/CAPABILITIES.en.md`, while README keeps a one-screen summary table.
+- **New support matrix & boundaries doc (`docs/SUPPORT_MATRIX.md`)**: must-handoff checklist, approximation notes for bridged native components (`canvas` / `map` / `video` / Skyline `worklet`), verified framework & UI-library versions, explicit non-promises, and reproduction commands.
+- **Dependency overrides (`package.json`, `package-lock.json`)**: pin `css-what@8.1.0`, `debug@4.4.3`, `jpeg-js@0.4.4`, `minimist@1.2.8`, `mkdirp@0.5.6`, `phin@3.7.1` to clear `npm audit` (12 → 0) without changing direct dependencies.
+- **Dependabot config (`.github/dependabot.yml`)**: weekly npm + GitHub Actions update PRs, minor/patch grouped.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added & Improved (Incremental Reload, Console Capture, WeChat Chrome & Actionable Handoff Closure)
