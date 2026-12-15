@@ -1,29 +1,56 @@
 import { getRuntimeMetadata } from '../core/runtime-meta.mjs';
+import { runCleanups } from '../core/lifecycle.mjs';
 import { createMcpToolset } from './tools.mjs';
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+
+function raceWithTimeout(promise, ms) {
+  const effectiveMs = Math.max(20, Number(ms) || 5000);
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, effectiveMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 /**
  * Starts a zero-dependency, standards-compliant MCP (Model Context Protocol) JSON-RPC 2.0
  * stdio server supporting both newline-delimited JSON (MCP standard) and Content-Length framing.
  */
-export async function startMcpStdioServer({ input = process.stdin, output = process.stdout } = {}) {
+export async function startMcpStdioServer({
+  input = process.stdin,
+  output = process.stdout,
+  maxFrameBytes = 16 * 1024 * 1024,
+  shutdownTimeoutMs = 5000
+} = {}) {
   const runtimeMeta = await getRuntimeMetadata();
   const toolset = createMcpToolset();
 
   let framingMode = 'ndjson'; // automatically switches to 'lsp' if Content-Length headers arrive
   let rawBuf = Buffer.alloc(0);
   let closed = false;
-  let shuttingDown = false;
+  let shutdownPromise = null;
 
   const sendMessage = (msg) => {
-    if (closed) return;
+    if (closed || output.destroyed || output.writableEnded) return;
     const payload = JSON.stringify(msg);
-    if (framingMode === 'lsp') {
-      const byteLen = Buffer.byteLength(payload, 'utf8');
-      output.write(`Content-Length: ${byteLen}\r\n\r\n${payload}`);
-    } else {
-      output.write(`${payload}\n`);
+    try {
+      if (framingMode === 'lsp') {
+        const byteLen = Buffer.byteLength(payload, 'utf8');
+        output.write(`Content-Length: ${byteLen}\r\n\r\n${payload}`);
+      } else {
+        output.write(`${payload}\n`);
+      }
+    } catch (err) {
+      if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED' || err?.code === 'ERR_STREAM_WRITE_AFTER_END') {
+        closed = true;
+        void shutdown();
+        return;
+      }
+      throw err;
     }
   };
 
@@ -50,7 +77,7 @@ export async function startMcpStdioServer({ input = process.stdin, output = proc
             version: runtimeMeta.version || '0.14.0'
           },
           instructions:
-            'WeChat Mini Program Playwright-grade headless runtime & quality gate MCP server. Call mp_launch to open a compiled mini-program artifact (dist/weapp or native root), inspect UI via mp_snapshot (compact semantic tree with ref IDs e1, e2...), interact via mp_act, inspect live state via mp_inspect_state, capture Chromium screenshots via mp_screenshot, run live UX audits (overflow, tap target size, WCAG contrast, setData payload) via mp_ux_audit (provider=browser-visual), and run SHA-256 sealed quality gates + compact ai-summary.json via mp_verify_gate.'
+            'WeChat Mini Program Playwright-grade headless runtime & AI coding fast-loop MCP server (14 tools). Typical loop: mp_launch (supports headless-logic / browser-visual / hybrid + device presets) -> edit & rebuild code -> mp_reload (auto-invalidates stale cache while keeping Chromium warm and returns semantic diff) -> mp_act / mp_screenshot / mp_ux_audit -> mp_verify_gate (contract or .spec.ts/.spec.mjs). Always inspect handoff.handoffRequired and hand off Skyline, strict native components, or real payment/hardware flows to official-ide or physical devices instead of faking coverage.'
         });
         return;
       }
@@ -130,7 +157,13 @@ export async function startMcpStdioServer({ input = process.stdin, output = proc
       // Detect Content-Length header framing (LSP / legacy MCP clients)
       if (rawBuf.subarray(0, 15).toString('ascii').toLowerCase().startsWith('content-length:')) {
         const sepIdx = rawBuf.indexOf('\r\n\r\n');
-        if (sepIdx === -1) break; // wait for complete header
+        if (sepIdx === -1) {
+          if (rawBuf.length > maxFrameBytes) {
+            sendError(null, -32600, `Invalid Request: frame exceeds maxFrameBytes (${maxFrameBytes})`);
+            rawBuf = Buffer.alloc(0);
+          }
+          break; // wait for complete header
+        }
         const headerStr = rawBuf.subarray(0, sepIdx).toString('ascii');
         const m = /content-length:\s*(\d+)/i.exec(headerStr);
         if (!m) {
@@ -138,6 +171,11 @@ export async function startMcpStdioServer({ input = process.stdin, output = proc
           continue;
         }
         const contentLen = Number(m[1]);
+        if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > maxFrameBytes) {
+          sendError(null, -32600, `Invalid Request: Content-Length exceeds maxFrameBytes (${maxFrameBytes})`);
+          rawBuf = Buffer.alloc(0);
+          return;
+        }
         const bodyStart = sepIdx + 4;
         if (rawBuf.length < bodyStart + contentLen) break; // wait for complete body
         framingMode = 'lsp';
@@ -149,40 +187,95 @@ export async function startMcpStdioServer({ input = process.stdin, output = proc
 
       // Standard MCP stdio newline-delimited JSON
       const nlIdx = rawBuf.indexOf(0x0a);
-      if (nlIdx === -1) break;
+      if (nlIdx === -1) {
+        if (rawBuf.length > maxFrameBytes) {
+          sendError(null, -32600, `Invalid Request: frame exceeds maxFrameBytes (${maxFrameBytes})`);
+          rawBuf = Buffer.alloc(0);
+        }
+        break;
+      }
+      if (nlIdx > maxFrameBytes) {
+        sendError(null, -32600, `Invalid Request: frame exceeds maxFrameBytes (${maxFrameBytes})`);
+        rawBuf = rawBuf.subarray(nlIdx + 1);
+        continue;
+      }
       const line = rawBuf.subarray(0, nlIdx).toString('utf8');
       rawBuf = rawBuf.subarray(nlIdx + 1);
       enqueueMessage(line);
     }
   }
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await processingChain.catch(() => {});
-    closed = true;
-    await toolset.closeAll();
+  let onOutputError;
+  let onInputError;
+  let onInputData;
+  let onInputEnd;
+  let onSigint;
+  let onSigterm;
+
+  const detachListeners = () => {
+    output.off?.('error', onOutputError);
+    input.off?.('error', onInputError);
+    input.off?.('data', onInputData);
+    input.off?.('end', onInputEnd);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
   };
 
-  input.on('data', (chunk) => {
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      detachListeners();
+      await raceWithTimeout(processingChain, Math.min(2000, shutdownTimeoutMs));
+      closed = true;
+      await raceWithTimeout(toolset.closeAll(), shutdownTimeoutMs);
+      await raceWithTimeout(
+        runCleanups('mcp-shutdown', { timeoutMs: Math.min(1500, shutdownTimeoutMs) }),
+        Math.min(1500, shutdownTimeoutMs)
+      );
+    })();
+    return shutdownPromise;
+  };
+
+  onOutputError = () => {
+    closed = true;
+    void shutdown();
+  };
+
+  onInputError = () => {
+    void shutdown();
+  };
+
+  onInputData = (chunk) => {
     rawBuf = Buffer.concat([rawBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
     drainBuffer();
-  });
+  };
 
-  input.on('end', () => {
+  onInputEnd = () => {
     if (rawBuf.length > 0) {
-      enqueueMessage(rawBuf.toString('utf8'));
+      if (rawBuf.length <= maxFrameBytes) {
+        enqueueMessage(rawBuf.toString('utf8'));
+      } else {
+        sendError(null, -32600, `Invalid Request: frame exceeds maxFrameBytes (${maxFrameBytes})`);
+      }
       rawBuf = Buffer.alloc(0);
     }
-    shutdown().catch(() => {});
-  });
+    void shutdown();
+  };
 
-  process.once('SIGINT', () => {
-    shutdown().finally(() => process.exit(0));
-  });
-  process.once('SIGTERM', () => {
-    shutdown().finally(() => process.exit(0));
-  });
+  onSigint = () => {
+    void shutdown().finally(() => process.exit(0));
+  };
+
+  onSigterm = () => {
+    void shutdown().finally(() => process.exit(0));
+  };
+
+  output.on('error', onOutputError);
+  input.on('error', onInputError);
+  input.on('data', onInputData);
+  input.on('end', onInputEnd);
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
 
   return { shutdown, toolset };
 }

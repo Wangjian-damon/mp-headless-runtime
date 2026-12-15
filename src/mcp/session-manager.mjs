@@ -6,16 +6,48 @@
  *   - MAX_SESSIONS with automatic LRU eviction of oldest idle sessions
  *   - SESSION_IDLE_TTL_MS periodic & on-demand idle session reaping
  *   - WARM_POOL_MAX_SIZE & WARM_POOL_TTL_MS eviction for unused pooled providers
+ *   - Metadata-based artifact fingerprinting to auto-invalidate stale caches on edits
  */
+
+import fs from 'node:fs/promises';
+import { computeArtifactFingerprint } from '../core/artifact-fingerprint.mjs';
 
 function parsePositiveInt(val, fallback) {
   const n = Number(val);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+function normalizeProviderOptionsForKey(opts) {
+  if (!opts || typeof opts !== 'object') return 'default';
+  const picked = {};
+  if (opts.device) picked.device = String(opts.device);
+  if (opts.colorScheme) picked.colorScheme = String(opts.colorScheme);
+  if (opts.viewport && typeof opts.viewport === 'object') {
+    picked.viewport = `${Number(opts.viewport.width) || 375}x${Number(opts.viewport.height) || 812}`;
+  }
+  if (opts.policy) picked.policy = String(opts.policy);
+  if (Array.isArray(opts.officialRoutes) && opts.officialRoutes.length > 0) {
+    picked.officialRoutes = [...opts.officialRoutes].map(String).sort();
+  }
+  if (opts.onOfficialUnavailable) picked.onOfficialUnavailable = String(opts.onOfficialUnavailable);
+  if (opts.autoEscalate !== undefined) picked.autoEscalate = Boolean(opts.autoEscalate);
+  if (opts.wechatChrome !== undefined) picked.wechatChrome = Boolean(opts.wechatChrome);
+  if (opts.hybridFallback !== undefined) picked.hybridFallback = Boolean(opts.hybridFallback);
+  const keys = Object.keys(picked).sort();
+  if (keys.length === 0) return 'default';
+  const sortedObj = {};
+  for (const k of keys) sortedObj[k] = picked[k];
+  return JSON.stringify(sortedObj);
+}
+
+export function buildWarmPoolKey(providerName, artifactRoot, providerOptions = null) {
+  return `${providerName}:${normalizeProviderOptionsForKey(providerOptions)}:${artifactRoot}`;
+}
+
 export function createMcpSessionManager({
   getProviderInstance,
   analyzeArtifactRisk,
+  analyzeArtifactRiskByRoute = null,
   activeSessionStorage,
   maxSessions = parsePositiveInt(process.env.MP_MCP_MAX_SESSIONS, 8),
   sessionIdleTtlMs = parsePositiveInt(process.env.MP_MCP_SESSION_TTL_MS, 15 * 60 * 1000),
@@ -27,6 +59,7 @@ export function createMcpSessionManager({
   const warmProviders = new Map();
   let totalEvictedLru = 0;
   let totalEvictedTtl = 0;
+  let totalArtifactInvalidations = 0;
   let disposed = false;
 
   async function closeEntrySafely(entry) {
@@ -41,6 +74,11 @@ export function createMcpSessionManager({
       }
       await new Promise((r) => setTimeout(r, 0));
     });
+    if (entry.tempFiles instanceof Set && entry.tempFiles.size > 0) {
+      const files = [...entry.tempFiles];
+      entry.tempFiles.clear();
+      await Promise.allSettled(files.map((p) => fs.rm(p, { force: true }).catch(() => {})));
+    }
   }
 
   function isProviderInUse(provider) {
@@ -67,6 +105,7 @@ export function createMcpSessionManager({
   async function reapExpired(now = Date.now()) {
     const evictedSessions = [];
     for (const [id, entry] of [...sessions.entries()]) {
+      if ((entry.inFlightOps || 0) > 0) continue;
       const idleMs = now - (entry.lastActiveAt || entry.createdAt || now);
       if (idleMs >= sessionIdleTtlMs) {
         sessions.delete(id);
@@ -99,6 +138,7 @@ export function createMcpSessionManager({
       let oldestId = null;
       let oldestAt = Infinity;
       for (const [id, entry] of sessions.entries()) {
+        if ((entry.inFlightOps || 0) > 0) continue;
         const ts = entry.lastActiveAt ?? entry.createdAt ?? 0;
         if (ts < oldestAt) {
           oldestAt = ts;
@@ -115,20 +155,66 @@ export function createMcpSessionManager({
     return evictedSessions;
   }
 
-  async function acquireWarmProvider(providerName, artifactRoot, { skipRiskScan = false } = {}) {
+  async function acquireWarmProvider(
+    providerName,
+    artifactRoot,
+    { skipRiskScan = false, providerOptions = null, forceRefresh = false } = {}
+  ) {
     const now = Date.now();
-    const key = `${providerName}:${artifactRoot}`;
+    const key = buildWarmPoolKey(providerName, artifactRoot, providerOptions);
+    const fp = await computeArtifactFingerprint(artifactRoot);
     const existing = warmProviders.get(key);
     if (existing) {
       existing.lastUsedAt = now;
-      if (!skipRiskScan && !existing.riskProfile) {
-        existing.riskProfile = await analyzeArtifactRisk(artifactRoot);
+      const changed = forceRefresh || existing.fingerprint !== fp.fingerprint;
+      if (changed) {
+        totalArtifactInvalidations += 1;
+        if (typeof existing.provider.refreshArtifact === 'function') {
+          await existing.provider.refreshArtifact(artifactRoot, { forceRefresh });
+          existing.fingerprint = fp.fingerprint;
+          if (!skipRiskScan) {
+            const [rp, rrp] = await Promise.all([
+              analyzeArtifactRisk(artifactRoot),
+              typeof analyzeArtifactRiskByRoute === 'function'
+                ? analyzeArtifactRiskByRoute(artifactRoot)
+                : Promise.resolve(null)
+            ]);
+            existing.riskProfile = rp;
+            existing.routeRiskProfile = rrp;
+          } else {
+            existing.riskProfile = null;
+            existing.routeRiskProfile = null;
+          }
+          return {
+            provider: existing.provider,
+            riskProfile: existing.riskProfile,
+            routeRiskProfile: existing.routeRiskProfile,
+            warmPoolHit: true,
+            artifactChanged: true,
+            artifactFingerprint: fp.fingerprint,
+            warmKey: key
+          };
+        }
+        await disposeWarmEntry(key, existing);
+      } else {
+        if (!skipRiskScan) {
+          if (!existing.riskProfile) {
+            existing.riskProfile = await analyzeArtifactRisk(artifactRoot);
+          }
+          if (!existing.routeRiskProfile && typeof analyzeArtifactRiskByRoute === 'function') {
+            existing.routeRiskProfile = await analyzeArtifactRiskByRoute(artifactRoot);
+          }
+        }
+        return {
+          provider: existing.provider,
+          riskProfile: skipRiskScan ? null : existing.riskProfile,
+          routeRiskProfile: skipRiskScan ? null : existing.routeRiskProfile,
+          warmPoolHit: true,
+          artifactChanged: false,
+          artifactFingerprint: fp.fingerprint,
+          warmKey: key
+        };
       }
-      return {
-        provider: existing.provider,
-        riskProfile: skipRiskScan ? null : existing.riskProfile,
-        warmPoolHit: true
-      };
     }
 
     // Evict unused warm providers if pool is at capacity
@@ -147,20 +233,34 @@ export function createMcpSessionManager({
       await disposeWarmEntry(oldestKey, warmProviders.get(oldestKey));
     }
 
-    const provider = getProviderInstance(providerName);
-    const [, riskProfile] = await Promise.all([
+    const provider = getProviderInstance(providerName, providerOptions);
+    const [, riskProfile, routeRiskProfile] = await Promise.all([
       typeof provider.beginRun === 'function' ? provider.beginRun(artifactRoot) : Promise.resolve(),
-      skipRiskScan ? Promise.resolve(null) : analyzeArtifactRisk(artifactRoot)
+      skipRiskScan ? Promise.resolve(null) : analyzeArtifactRisk(artifactRoot),
+      !skipRiskScan && typeof analyzeArtifactRiskByRoute === 'function'
+        ? analyzeArtifactRiskByRoute(artifactRoot)
+        : Promise.resolve(null)
     ]);
     warmProviders.set(key, {
       provider,
       riskProfile,
+      routeRiskProfile,
       artifactRoot,
       providerName,
+      providerOptions,
+      fingerprint: fp.fingerprint,
       createdAt: now,
       lastUsedAt: now
     });
-    return { provider, riskProfile, warmPoolHit: false };
+    return {
+      provider,
+      riskProfile,
+      routeRiskProfile,
+      warmPoolHit: false,
+      artifactChanged: existing ? true : false,
+      artifactFingerprint: fp.fingerprint,
+      warmKey: key
+    };
   }
 
   async function releaseAllWarmProviders() {
@@ -173,6 +273,9 @@ export function createMcpSessionManager({
     const now = Date.now();
     entry.createdAt = now;
     entry.lastActiveAt = now;
+    entry.inFlightOps = 0;
+    entry._opChain = Promise.resolve();
+    entry.tempFiles = entry.tempFiles instanceof Set ? entry.tempFiles : new Set();
     sessions.set(sessionId, entry);
   }
 
@@ -182,24 +285,50 @@ export function createMcpSessionManager({
       throw new Error(`unknown or closed sessionId: ${sessionId}`);
     }
     const now = Date.now();
-    if (now - (entry.lastActiveAt || entry.createdAt || now) >= sessionIdleTtlMs) {
+    if ((entry.inFlightOps || 0) === 0 && now - (entry.lastActiveAt || entry.createdAt || now) >= sessionIdleTtlMs) {
       sessions.delete(sessionId);
       void closeEntrySafely(entry);
       totalEvictedTtl += 1;
       throw new Error(`session expired due to idle timeout (${sessionIdleTtlMs}ms): ${sessionId}`);
     }
     entry.lastActiveAt = now;
-    const warmKey = `${entry.providerName}:${entry.artifactRoot}`;
+    const warmKey = entry.warmKey || buildWarmPoolKey(entry.providerName, entry.artifactRoot, entry.providerOptions);
     const wp = warmProviders.get(warmKey);
     if (wp) wp.lastUsedAt = now;
     return entry;
   }
 
-  async function closeSession(sessionId) {
+  function withSessionLock(sessionId, fn) {
     const entry = requireSession(sessionId);
-    sessions.delete(sessionId);
-    await closeEntrySafely(entry);
-    return sessionId;
+    entry.inFlightOps = (entry.inFlightOps || 0) + 1;
+    const prev = entry._opChain || Promise.resolve();
+    const runTask = async () => {
+      try {
+        if (entry._closed || sessions.get(sessionId) !== entry) {
+          throw new Error(`unknown or closed sessionId: ${sessionId}`);
+        }
+        const runNow = Date.now();
+        entry.lastActiveAt = runNow;
+        const warmKey = entry.warmKey || buildWarmPoolKey(entry.providerName, entry.artifactRoot, entry.providerOptions);
+        const wp = warmProviders.get(warmKey);
+        if (wp) wp.lastUsedAt = runNow;
+        return await fn(entry);
+      } finally {
+        entry.inFlightOps = Math.max(0, (entry.inFlightOps || 1) - 1);
+        entry.lastActiveAt = Date.now();
+      }
+    };
+    const next = prev.catch(() => {}).then(runTask);
+    entry._opChain = next.catch(() => {});
+    return next;
+  }
+
+  async function closeSession(sessionId) {
+    return withSessionLock(sessionId, async (entry) => {
+      sessions.delete(sessionId);
+      await closeEntrySafely(entry);
+      return sessionId;
+    });
   }
 
   async function closeAllSessions({ releasePool = false } = {}) {
@@ -238,7 +367,8 @@ export function createMcpSessionManager({
       warmPoolMaxSize,
       warmPoolTtlMs,
       totalEvictedLru,
-      totalEvictedTtl
+      totalEvictedTtl,
+      artifactInvalidations: totalArtifactInvalidations
     };
   }
 
@@ -250,6 +380,7 @@ export function createMcpSessionManager({
     ensureSessionCapacity,
     registerSession,
     requireSession,
+    withSessionLock,
     closeSession,
     closeAllSessions,
     reapExpired,

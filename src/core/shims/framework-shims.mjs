@@ -1,9 +1,11 @@
 import {
   HeadlessTestingNodeHandle,
-  resolveMiniProgramEventBinding
+  resolveMiniProgramEventBinding,
+  querySelectorAll
 } from '../simulator-adapter.mjs';
 
 const TRIGGER_PATCHED = Symbol.for('mp-headless-runtime.nodeHandleTriggerPatched.v11');
+const QUERY_PATCHED = Symbol.for('mp-headless-runtime.nodeHandleQueryPatched.v143');
 
 const STRUCTURAL_EVENT_KEYS = new Set([
   'detail',
@@ -51,12 +53,59 @@ export function normalizeTriggerEventArg(event) {
   };
 }
 
+function resolvePageScopeId(scopeId) {
+  if (!scopeId || typeof scopeId !== 'string') return null;
+  const pagePathIndex = scopeId.indexOf('/page/');
+  return pagePathIndex >= 0 ? scopeId.slice(0, pagePathIndex) : scopeId;
+}
+
 /**
- * Patches `HeadlessTestingNodeHandle.prototype.trigger` once (idempotently) so both
- * runtime contract steps and direct `handle.trigger(...)` calls always deliver
- * WeChat-compatible `event.detail` payloads.
+ * Patches `HeadlessTestingNodeHandle.prototype.query` once (idempotently) so CSS selector
+ * queries (`[data-sim-node="..."]`, `#parser_container`, `picker`, `.cls`, etc.) pierce
+ * nested custom component scopes using ancestor-scope prefix matching instead of strict
+ * scope equality, while keeping `component` queries direct-child scoped for `@mpcore/test`
+ * BFS helpers and preserving component-level isolation when querying from a component handle.
+ */
+export function ensureNodeHandleQueryFidelity() {
+  const proto = HeadlessTestingNodeHandle?.prototype;
+  if (!proto || proto[QUERY_PATCHED]) return;
+  const origQuery = proto.query;
+  if (typeof origQuery !== 'function') return;
+
+  proto.query = function patchedQuery(selector) {
+    const scope = this.node?.attribs?.['data-sim-scope'];
+    if (!scope || !this.interactions) {
+      return origQuery.call(this, selector);
+    }
+    if (typeof selector === 'string' && selector.trim() === 'component') {
+      return origQuery.call(this, selector);
+    }
+    const nodes = this.interactions.projectionOnly
+      ? querySelectorAll(this.node, selector)
+      : origQuery.call({ node: this.node, interactions: null }, selector);
+    const prefix = scope.endsWith('/') ? scope : `${scope}/`;
+    return nodes.filter((node) => {
+      const nodeScope = node.attribs?.['data-sim-scope'];
+      if (!nodeScope || nodeScope === scope || nodeScope.startsWith(prefix)) {
+        return true;
+      }
+      if (node.attribs?.['data-sim-component']) {
+        const owner = this.interactions.ownerScopeId?.(nodeScope) ?? resolvePageScopeId(nodeScope);
+        return owner === scope || (typeof owner === 'string' && owner.startsWith(prefix));
+      }
+      return false;
+    });
+  };
+  Object.defineProperty(proto, QUERY_PATCHED, { value: true });
+}
+
+/**
+ * Patches `HeadlessTestingNodeHandle.prototype.trigger` and `.query` once (idempotently) so both
+ * runtime contract steps and direct `handle.trigger(...)` / `page.$$(...)` calls deliver
+ * WeChat-compatible `event.detail` payloads and pierce nested custom component scopes.
  */
 export function ensureNodeHandleTriggerFidelity() {
+  ensureNodeHandleQueryFidelity();
   const proto = HeadlessTestingNodeHandle?.prototype;
   if (!proto || proto[TRIGGER_PATCHED]) return;
   const origTrigger = proto.trigger;
@@ -339,7 +388,18 @@ function serializeRenderedDomNode(node) {
 export function normalizeUniAppRenderedTree(session, rendered) {
   if (!rendered?.root) return false;
   let mutated = false;
-  const tapAttrNames = ['bindtap', 'bind:tap', 'catchtap', 'catch:tap'];
+  const tapAttrNames = [
+    'bindtap',
+    'bind:tap',
+    'catchtap',
+    'catch:tap',
+    'mut-bind:tap',
+    'mut-bindtap',
+    'capture-bind:tap',
+    'capture-catch:tap',
+    'capture-bindtap',
+    'capture-catchtap'
+  ];
 
   const walk = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -353,13 +413,33 @@ export function normalizeUniAppRenderedTree(session, rendered) {
         const curTap = String(node.attribs['data-sim-tap'] ?? '');
         if (resolved && (!curTap || curTap.includes('{{'))) {
           node.attribs['data-sim-tap'] = resolved;
-        } else if (!resolved && curTap.includes('{{')) {
+        } else if (!resolved && (curTap.includes('{{') || curTap === '')) {
           delete node.attribs['data-sim-tap'];
         }
+        const sc = node.attribs['data-sim-scope'];
+        const hostScopeObj =
+          sc && node.attribs['data-sim-component'] && session?.componentScopes instanceof Map
+            ? session.componentScopes.get(sc)
+            : null;
         for (const attr of tapAttrNames) {
           if (typeof node.attribs[attr] === 'string' && node.attribs[attr].includes('{{')) {
-            node.attribs[attr] = resolved;
+            if (resolved) {
+              node.attribs[attr] = resolved;
+              if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
+                hostScopeObj.hostNode.attribs[attr] = resolved;
+              }
+            } else {
+              // Empty dynamic event binding (e.g. `catchtap="{{disabled ? 'noop' : ''}}"`) is a no-op
+              // in WeChat and must be deleted so `@mpcore/simulator` does not stop event propagation.
+              delete node.attribs[attr];
+              if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
+                delete hostScopeObj.hostNode.attribs[attr];
+              }
+            }
           }
+        }
+        if (hostScopeObj?.hostNode?.attribs && 'data-mp-tap-handler' in hostScopeObj.hostNode.attribs) {
+          delete hostScopeObj.hostNode.attribs['data-mp-tap-handler'];
         }
         mutated = true;
       }
@@ -402,15 +482,16 @@ export function normalizeUniAppRenderedTree(session, rendered) {
  *  - `Component()`-as-`Page` fallback methods (`triggerEvent`, `groupSetData`) so UniApp Vue 3's
  *    `created()` triggerEvent wrapper & `attached()` `initRelation` never crash on PageInstance.
  */
-export function installUniAppVmGlobalsShim(session) {
+export function installUniAppVmGlobalsShim(session, { onComponentLifecycle = null } = {}) {
   if (!session?.moduleLoader || typeof session.moduleLoader.evaluate !== 'function') return;
   if (!Array.isArray(session.__mpSetDataLog)) {
     session.__mpSetDataLog = [];
   }
   try {
     session.moduleLoader.evaluate(
-      `function(onSetData) {
+      `function(onSetData, onComponentHook) {
         globalThis.__mpRecordSetData = onSetData;
+        globalThis.__mpOnComponentHook = onComponentHook;
         if (globalThis.__mpRuntimeVmGlobalsPatched) return;
         globalThis.__mpRuntimeVmGlobalsPatched = true;
         if (typeof global === 'undefined') {
@@ -418,6 +499,13 @@ export function installUniAppVmGlobalsShim(session) {
         }
         const ensureCommonInstanceMethods = function(inst) {
           if (!inst || typeof inst !== 'object') return;
+          try {
+            if (typeof globalThis.__mpOnComponentHook === 'function') {
+              globalThis.__mpOnComponentHook(inst);
+            }
+          } catch {
+            // never block lifecycle hooks on host shim error
+          }
           if (typeof inst.setData === 'function' && !inst.__mpSetDataWrapped) {
             const origSetData = inst.setData;
             inst.__mpSetDataWrapped = true;
@@ -546,6 +634,9 @@ export function installUniAppVmGlobalsShim(session) {
             bytes,
             keyBytes
           });
+        },
+        (inst) => {
+          onComponentLifecycle?.(inst);
         }
       ]
     );

@@ -237,6 +237,14 @@ export async function evaluatePolicyGate({ runDir, diffReportPath = null, mode =
   let policyVerdict = 'REJECTED';
   let ok = false;
 
+  const hybridSatisfiedOfficial =
+    manifest.evidenceLevel === 'HYBRID' &&
+    manifest.hybridSummary &&
+    manifest.hybridSummary.fallbackCount === 0 &&
+    manifest.hybridSummary.blockedCount === 0 &&
+    (manifest.hybridSummary.officialCount > 0 ||
+      manifest.hybridSummary.routeRiskSummary?.strictOfficialRoutes === 0);
+
   if (!gate.ok) {
     policyVerdict = gate.layerVerdict === 'BLOCKED' ? 'BLOCKED' : 'REJECTED';
     ok = false;
@@ -245,6 +253,9 @@ export async function evaluatePolicyGate({ runDir, diffReportPath = null, mode =
     ok = true;
   } else if (manifest.evidenceLevel === 'OFFICIAL_SIMULATOR') {
     policyVerdict = 'RELEASE_GATE_PASS_OFFICIAL';
+    ok = true;
+  } else if (hybridSatisfiedOfficial) {
+    policyVerdict = 'RELEASE_GATE_PASS_HYBRID';
     ok = true;
   } else if (diffReport && diffReport.status === 'MATCH' && diffReport.right?.evidenceLevel === 'OFFICIAL_SIMULATOR') {
     policyVerdict = 'RELEASE_GATE_PASS_WITH_OFFICIAL_DIFF';

@@ -2,15 +2,20 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHeadlessLogicProvider } from '../providers/headless-logic.mjs';
 import { createBrowserVisualProvider } from '../providers/browser-visual.mjs';
+import { createHybridProvider } from '../providers/hybrid.mjs';
 import { runContract } from '../core/runner.mjs';
+import { discoverTestFiles, runProgrammaticTests } from '../core/test-runner.mjs';
 import { evaluateGate } from '../core/gate.mjs';
 import { generateHtmlReport } from '../core/html-report.mjs';
 import { generateJUnitXml, generatePrSummary } from '../core/ci-export.mjs';
-import { analyzeArtifactRisk, scanArtifactWxApiGaps } from '../core/risk-router.mjs';
+import { analyzeArtifactRisk, analyzeArtifactRiskByRoute, scanArtifactWxApiGaps } from '../core/risk-router.mjs';
+import { buildHandoffManifest, buildRouteHandoffForMcp } from '../core/handoff.mjs';
 import { prepareArtifactForSimulator, resolveMiniprogramRootReadOnly } from '../core/artifact-resolver.mjs';
+import { parseJsonLenient } from '../core/json-lenient.mjs';
 import { launchWithFidelity } from '../core/fidelity-shims.mjs';
 import { getRuntimeMetadata } from '../core/runtime-meta.mjs';
 import { stableJson, serializeDiagnosticValue } from '../core/evidence.mjs';
@@ -21,39 +26,46 @@ import { buildAiRunSummary } from '../core/ai-summary.mjs';
 import { buildSemanticSnapshot, diffSemanticSnapshots } from './snapshot.mjs';
 import { MCP_TOOL_DEFINITIONS } from './tool-schemas.mjs';
 import { createMcpSessionManager } from './session-manager.mjs';
+import { parseSafeBuildCommand, runSafeBuildCommand } from './build-runner.mjs';
+import {
+  textResult,
+  extractProviderOptions,
+  collectComponentIds,
+  buildCompactUxSummaryForMcp,
+  renderExportedSdk
+} from './tool-helpers.mjs';
 
 export { MCP_TOOL_DEFINITIONS };
 
-function textResult(payload, isError = false) {
-  return {
-    content: [
-      {
-        type: 'text',
-        text: typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)
-      }
-    ],
-    ...(isError ? { isError: true } : {})
+function getProviderInstance(name = 'headless-logic', opts = null) {
+  const o = opts || {};
+  const visualOpts = {
+    ...(o.device ? { device: o.device } : {}),
+    ...(o.viewport ? { viewport: o.viewport } : {}),
+    ...(o.colorScheme ? { colorScheme: o.colorScheme } : {}),
+    ...(o.wechatChrome !== undefined ? { wechatChrome: Boolean(o.wechatChrome) } : {})
   };
-}
-
-function getProviderInstance(name = 'headless-logic') {
-  if (name === 'browser-visual') return createBrowserVisualProvider();
-  if (name === 'headless-logic') return createHeadlessLogicProvider();
-  throw new Error(`unsupported provider "${name}" (expected headless-logic | browser-visual)`);
-}
-
-function collectComponentIds(coreSession) {
-  const out = [];
-  if (!coreSession?.componentScopes) return out;
-  for (const [scopeId, scope] of coreSession.componentScopes.entries()) {
-    if (!scopeId.includes('/')) continue;
-    out.push({
-      scopeId,
-      alias: scope?.alias || null,
-      id: scope?.id || scope?.hostId || null
+  if (name === 'browser-visual') return createBrowserVisualProvider(visualOpts);
+  if (name === 'hybrid') {
+    return createHybridProvider({
+      ...visualOpts,
+      ...(Array.isArray(o.officialRoutes) && o.officialRoutes.length > 0 ? { officialRoutes: o.officialRoutes } : {}),
+      onOfficialUnavailable: o.hybridFallback ? 'fallback' : 'block',
+      ...(o.autoEscalate !== undefined ? { autoEscalate: Boolean(o.autoEscalate) } : {})
     });
   }
-  return out;
+  if (name === 'headless-logic') return createHeadlessLogicProvider();
+  throw new Error(`unsupported provider "${name}" (expected headless-logic | browser-visual | hybrid)`);
+}
+
+async function readSessionConsoleLogs(session) {
+  if (typeof session?.consoleLogs !== 'function') return [];
+  try {
+    const logs = await session.consoleLogs();
+    return Array.isArray(logs) ? logs : [];
+  } catch {
+    return [];
+  }
 }
 
 export function createMcpToolset(options = {}) {
@@ -61,10 +73,22 @@ export function createMcpToolset(options = {}) {
   const sessionManager = createMcpSessionManager({
     getProviderInstance,
     analyzeArtifactRisk,
+    analyzeArtifactRiskByRoute,
     activeSessionStorage,
     ...options
   });
-  const { sessions, acquireWarmProvider, releaseAllWarmProviders, requireSession } = sessionManager;
+  const { sessions, acquireWarmProvider, releaseAllWarmProviders, requireSession, withSessionLock } = sessionManager;
+
+  async function captureInlinePngBase64(session, prefix) {
+    const shotPath = path.join(os.tmpdir(), `${prefix}-${Date.now()}-${randomUUID().slice(0, 6)}.png`);
+    try {
+      await session.screenshot(shotPath);
+      const buf = await fs.readFile(shotPath);
+      return buf.toString('base64');
+    } finally {
+      await fs.rm(shotPath, { force: true }).catch(() => {});
+    }
+  }
 
   const onUnhandledRejection = (reason) => {
     const entry = activeSessionStorage.getStore();
@@ -173,13 +197,14 @@ export function createMcpToolset(options = {}) {
         );
       }
       return {
+        nodeId: refInfo.nodeId,
         selector: `[data-sim-node="${refInfo.nodeId}"]`,
         timeoutMs: args.timeoutMs ?? 2000,
         force: Boolean(args.force)
       };
     }
     const loc = {};
-    for (const k of ['selector', 'id', 'text', 'className', 'placeholder', 'dataKey', 'role', 'name', 'nth', 'within', 'timeoutMs', 'force']) {
+    for (const k of ['nodeId', 'selector', 'id', 'text', 'className', 'placeholder', 'dataKey', 'role', 'name', 'nth', 'within', 'timeoutMs', 'force']) {
       if (args[k] !== undefined) loc[k] = args[k];
     }
     return loc;
@@ -187,12 +212,16 @@ export function createMcpToolset(options = {}) {
 
   async function handleLaunch(args) {
     if (!args?.artifact) throw new Error('mp_launch requires "artifact"');
+    if (args.buildCommand !== undefined && args.buildCommand !== null) {
+      parseSafeBuildCommand(args.buildCommand);
+    }
     const providerName = args.provider || 'headless-logic';
+    const providerOptions = extractProviderOptions(args);
     const artifactRoot = path.resolve(args.artifact);
     let initialRoute = args.route;
     if (!initialRoute) {
       const resolved = await resolveMiniprogramRootReadOnly(artifactRoot);
-      const appJson = JSON.parse(await fs.readFile(path.join(resolved.miniprogramRoot, 'app.json'), 'utf8'));
+      const appJson = parseJsonLenient(await fs.readFile(path.join(resolved.miniprogramRoot, 'app.json'), 'utf8'));
       const entryPage = appJson.entryPagePath || appJson.pages?.[0] || 'pages/index/index';
       initialRoute = `/${String(entryPage).replace(/^\/+/, '')}`;
     }
@@ -201,20 +230,38 @@ export function createMcpToolset(options = {}) {
 
     const skipRiskScan = Boolean(args.skipRiskScan);
     const skipInitialSnapshot = Boolean(args.skipInitialSnapshot);
-    const [{ provider, riskProfile, warmPoolHit }, runtimeMeta] = await Promise.all([
-      acquireWarmProvider(providerName, artifactRoot, { skipRiskScan }),
-      getRuntimeMetadata()
-    ]);
+    const [{ provider, riskProfile, routeRiskProfile, warmPoolHit, artifactChanged, artifactFingerprint, warmKey }, runtimeMeta] =
+      await Promise.all([
+        acquireWarmProvider(providerName, artifactRoot, { skipRiskScan, providerOptions }),
+        getRuntimeMetadata()
+      ]);
     const sessionId = `mp_${randomUUID().slice(0, 8)}`;
     const initialMocks = Array.isArray(args.mocks) ? args.mocks : [];
     const initialStorage = args.storage && typeof args.storage === 'object' ? { ...args.storage } : null;
+    const networkMode = args.networkMode || 'mock';
+    const allowHosts = Array.isArray(args.allowHosts) ? args.allowHosts : [];
+    const bootMode = args.bootMode || (args.route ? 'direct' : 'entry-navigate');
+    const systemInfo = args.systemInfo && typeof args.systemInfo === 'object' ? { ...args.systemInfo } : null;
     const entry = {
       sessionId,
       artifactRoot,
       providerName,
+      providerOptions,
+      warmKey,
       provider,
       initialRoute,
       initialStorage,
+      networkMode,
+      allowHosts,
+      bootMode,
+      initialSettleMs: typeof args.initialSettleMs === 'number' ? args.initialSettleMs : undefined,
+      systemInfo,
+      buildCommand:
+        args.buildCommand !== undefined && args.buildCommand !== null ? String(args.buildCommand).trim() : null,
+      buildCwd: typeof args.buildCwd === 'string' && args.buildCwd.trim() ? args.buildCwd.trim() : null,
+      buildTimeoutMs: typeof args.buildTimeoutMs === 'number' ? args.buildTimeoutMs : undefined,
+      riskProfile,
+      routeRiskProfile,
       recordedMocks: [...initialMocks],
       recordedWxApiMocks: args.wxApiMocks && typeof args.wxApiMocks === 'object' ? { ...args.wxApiMocks } : null,
       recordedSteps: [],
@@ -230,20 +277,20 @@ export function createMcpToolset(options = {}) {
       id: sessionId,
       ac: 'MCP',
       route: initialRoute,
-      bootMode: args.bootMode || (args.route ? 'direct' : 'entry-navigate'),
-      ...(typeof args.initialSettleMs === 'number' ? { initialSettleMs: args.initialSettleMs } : {}),
+      bootMode,
+      ...(entry.initialSettleMs !== undefined ? { initialSettleMs: entry.initialSettleMs } : {}),
       storage: initialStorage || undefined,
       mocks: {
         request: initialMocks,
         ...(entry.recordedWxApiMocks ? { wxApi: entry.recordedWxApiMocks } : {})
       },
-      ...(args.systemInfo && typeof args.systemInfo === 'object' ? { systemInfo: args.systemInfo } : {})
+      ...(systemInfo ? { systemInfo } : {})
     };
 
     await activeSessionStorage.run(entry, async () => {
       entry.session = await provider.open(artifactRoot, testCase, {
-        networkMode: args.networkMode || 'mock',
-        allowHosts: Array.isArray(args.allowHosts) ? args.allowHosts : [],
+        networkMode,
+        allowHosts,
         lazySync: true
       });
     });
@@ -256,13 +303,38 @@ export function createMcpToolset(options = {}) {
     } else {
       ({ routeInfo, sem } = await captureSessionSnapshot(entry));
     }
-    const netLogs = await entry.session.requestLog();
+    const [netLogs, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
+      entry.session.requestLog(),
+      typeof entry.session.usedWxStubs === 'function' ? entry.session.usedWxStubs().catch(() => []) : Promise.resolve([]),
+      typeof entry.session.usedBuiltInStubs === 'function'
+        ? entry.session.usedBuiltInStubs().catch(() => [])
+        : Promise.resolve([]),
+      readSessionConsoleLogs(entry.session)
+    ]);
+    const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
+    const routingMeta = entry.session.__routingMeta || null;
+    const handoff = buildRouteHandoffForMcp({
+      artifactRoot,
+      route: routeInfo.route,
+      providerName,
+      evidenceLevel: routingMeta?.evidenceLevel || provider.evidenceLevel,
+      riskProfile,
+      routeRiskProfile,
+      wxApiStubsUsed,
+      builtInStubHits,
+      routingMeta
+    });
 
     return textResult({
       sessionId,
       provider: providerName,
-      evidenceLevel: provider.evidenceLevel,
+      evidenceLevel: routingMeta?.evidenceLevel || provider.evidenceLevel,
+      device: provider.deviceProfile?.id || providerOptions?.device || null,
       warmPoolHit,
+      artifactChanged,
+      artifactFingerprint,
+      ...(routingMeta ? { routing: routingMeta } : {}),
+      ...(entry.buildCommand ? { buildCommand: entry.buildCommand } : {}),
       ...(evictedSessionIds.length ? { evictedSessionIds } : {}),
       runtime: `${runtimeMeta.name}@${runtimeMeta.version}`,
       route: routeInfo.route,
@@ -279,16 +351,209 @@ export function createMcpToolset(options = {}) {
             }
           }
         : { riskProfile: null }),
+      handoff,
       ...(sem
         ? { snapshot: sem.tree, snapshotStats: sem.stats }
         : { snapshot: null, snapshotSkipped: true }),
       networkRequestCount: netLogs.length,
+      consoleLogs: allConsoleLogs.slice(-30),
+      consoleErrorCount,
       unhandledRejections: entry.unhandledRejections
     });
   }
 
-  async function handleSnapshot(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleReload(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
+    const t0 = performance.now();
+    const prevSnapshotTree = entry.lastSnapshotTree || '';
+    const prevRouteInfo = await entry.session.routeInfo().catch(() => ({ route: entry.initialRoute }));
+    const preserveMocks = args.preserveMocks !== false;
+    const preserveStorage = args.preserveStorage !== false;
+    const snapshotMode = args.snapshotMode || 'diff';
+
+    const rawBuildCmd = args.buildCommand !== undefined ? args.buildCommand : args.runBuild ? entry.buildCommand : undefined;
+    let buildResult = null;
+    if (args.runBuild !== false && rawBuildCmd !== undefined && rawBuildCmd !== null) {
+      buildResult = await runSafeBuildCommand({
+        command: rawBuildCmd,
+        cwd: args.buildCwd ?? entry.buildCwd,
+        projectRoot: entry.artifactRoot,
+        timeoutMs: args.buildTimeoutMs ?? entry.buildTimeoutMs
+      });
+      if (!buildResult.ok) {
+        return textResult(
+          {
+            ok: false,
+            error: buildResult.error || 'BUILD_FAILED',
+            code: buildResult.error || 'BUILD_FAILED',
+            sessionId: entry.sessionId,
+            route: prevRouteInfo?.route || entry.initialRoute,
+            sessionPreserved: true,
+            build: buildResult
+          },
+          true
+        );
+      }
+    }
+
+    let liveStorage = null;
+    if (preserveStorage) {
+      liveStorage = await entry.session.storageSnapshot().catch(() => entry.initialStorage || null);
+    }
+
+    const targetRoute = args.route || prevRouteInfo?.route || entry.initialRoute;
+    if (!preserveMocks) {
+      entry.recordedMocks = [];
+      entry.recordedWxApiMocks = null;
+    }
+
+    entry.inTeardown = true;
+    try {
+      await entry.session?.close();
+    } catch {
+      // ignore close errors before reload
+    } finally {
+      entry.inTeardown = false;
+    }
+
+    const {
+      provider,
+      riskProfile,
+      routeRiskProfile,
+      warmPoolHit,
+      artifactChanged,
+      artifactFingerprint,
+      warmKey
+    } = await acquireWarmProvider(entry.providerName, entry.artifactRoot, {
+      skipRiskScan: false,
+      providerOptions: entry.providerOptions,
+      forceRefresh: Boolean(args.forceRefresh || buildResult)
+    });
+
+    entry.provider = provider;
+    entry.warmKey = warmKey;
+    entry.riskProfile = riskProfile;
+    entry.routeRiskProfile = routeRiskProfile;
+    entry.unhandledRejections = [];
+    entry.cleanupWarnings = [];
+    entry.lastRefMap = new Map();
+
+    const testCase = {
+      id: entry.sessionId,
+      ac: 'MCP',
+      route: targetRoute,
+      bootMode: args.route ? 'direct' : entry.bootMode || 'direct',
+      ...(entry.initialSettleMs !== undefined ? { initialSettleMs: entry.initialSettleMs } : {}),
+      storage: liveStorage || undefined,
+      mocks: {
+        request: preserveMocks ? entry.recordedMocks : [],
+        ...(preserveMocks && entry.recordedWxApiMocks ? { wxApi: entry.recordedWxApiMocks } : {})
+      },
+      ...(entry.systemInfo ? { systemInfo: entry.systemInfo } : {})
+    };
+
+    await activeSessionStorage.run(entry, async () => {
+      entry.session = await provider.open(entry.artifactRoot, testCase, {
+        networkMode: entry.networkMode || 'mock',
+        allowHosts: entry.allowHosts || [],
+        lazySync: true
+      });
+    });
+    entry.lastActiveAt = Date.now();
+
+    let routeInfo;
+    let sem = null;
+    let snapshotDiff = null;
+    if (snapshotMode === 'none') {
+      routeInfo = await entry.session.routeInfo();
+    } else {
+      ({ routeInfo, sem } = await captureSessionSnapshot(entry));
+      if (snapshotMode === 'diff') {
+        snapshotDiff = diffSemanticSnapshots(prevSnapshotTree, sem.tree);
+      }
+    }
+
+    const [allLogs, diagnostics, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
+      entry.session.requestLog(),
+      entry.session.diagnostics().catch(() => []),
+      typeof entry.session.usedWxStubs === 'function' ? entry.session.usedWxStubs().catch(() => []) : Promise.resolve([]),
+      typeof entry.session.usedBuiltInStubs === 'function'
+        ? entry.session.usedBuiltInStubs().catch(() => [])
+        : Promise.resolve([]),
+      readSessionConsoleLogs(entry.session)
+    ]);
+    const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
+    const refreshStats = typeof provider.getLastRefreshStats === 'function' ? provider.getLastRefreshStats() : null;
+    let uxAuditSummary = null;
+    if (args.includeUxAudit && typeof entry.session.runUxAudit === 'function') {
+      const rawAudit = await entry.session.runUxAudit();
+      uxAuditSummary = buildCompactUxSummaryForMcp(rawAudit, routeInfo.route);
+    }
+    const unmatchedRequests = buildMissingMockSuggestions(allLogs);
+    const reloadMs = Math.round((performance.now() - t0) * 100) / 100;
+    const routingMeta = entry.session.__routingMeta || null;
+    const handoff = args.includeHandoff
+      ? buildRouteHandoffForMcp({
+          artifactRoot: entry.artifactRoot,
+          route: routeInfo.route,
+          providerName: entry.providerName,
+          evidenceLevel: routingMeta?.evidenceLevel || provider.evidenceLevel,
+          riskProfile,
+          routeRiskProfile,
+          wxApiStubsUsed,
+          builtInStubHits,
+          routingMeta
+        })
+      : null;
+
+    const payload = {
+      ok: true,
+      sessionId: entry.sessionId,
+      route: routeInfo.route,
+      query: routeInfo.query,
+      stackDepth: routeInfo.stackDepth,
+      reloadMs,
+      warmPoolHit,
+      artifactChanged,
+      artifactFingerprint,
+      ...(buildResult ? { build: buildResult } : {}),
+      ...(refreshStats ? { refreshStats } : {}),
+      preservedMocks: preserveMocks,
+      preservedStorage: preserveStorage,
+      ...(snapshotMode === 'diff' && snapshotDiff
+        ? {
+            snapshot: null,
+            snapshotMode: 'diff',
+            snapshotDiff,
+            snapshotStats: sem.stats
+          }
+        : sem
+        ? { snapshot: sem.tree, snapshotMode: 'full', snapshotStats: sem.stats }
+        : { snapshot: null, snapshotMode: 'none', snapshotSkipped: true }),
+      networkRequestCount: allLogs.length,
+      unmatchedRequests,
+      diagnosticsCount: diagnostics.length,
+      consoleLogs: allConsoleLogs.slice(-30),
+      consoleErrorCount,
+      unhandledRejections: entry.unhandledRejections,
+      ...(uxAuditSummary ? { uxAudit: uxAuditSummary } : {}),
+      ...(handoff ? { handoff } : {})
+    };
+
+    const content = [{ type: 'text', text: JSON.stringify(payload, null, 2) }];
+    if (args.includeScreenshot && provider.capabilities().screenshot) {
+      const data = await captureInlinePngBase64(entry.session, `mp-mcp-reload-${entry.sessionId}`);
+      content.push({
+        type: 'image',
+        data,
+        mimeType: 'image/png'
+      });
+    }
+    return { content };
+  }
+
+  async function handleSnapshot(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const { routeInfo, rendered, sem } = await captureSessionSnapshot(entry, {
       withinRef: args.withinRef || null,
       maxNodes: args.maxNodes,
@@ -309,10 +574,11 @@ export function createMcpToolset(options = {}) {
     });
   }
 
-  async function handleAct(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleAct(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const action = args.action;
     const prevNetCount = (await entry.session.requestLog()).length;
+    const prevConsoleCount = (await readSessionConsoleLogs(entry.session)).length;
     const prevRejCount = entry.unhandledRejections.length;
     const prevSnapshotTree = entry.lastSnapshotTree || '';
     const portableStep = buildPortableStepFromAct(entry, args);
@@ -391,8 +657,12 @@ export function createMcpToolset(options = {}) {
         snapshotDiff = diffSemanticSnapshots(prevSnapshotTree, sem.tree);
       }
     }
-    const allLogs = await entry.session.requestLog();
+    const [allLogs, allConsoleLogs] = await Promise.all([
+      entry.session.requestLog(),
+      readSessionConsoleLogs(entry.session)
+    ]);
     const newRequests = redactNetworkLogs(allLogs.slice(prevNetCount));
+    const newConsoleLogs = allConsoleLogs.slice(prevConsoleCount);
     const newRejections = entry.unhandledRejections.slice(prevRejCount);
     const toast = await entry.session.toastInfo();
 
@@ -414,12 +684,13 @@ export function createMcpToolset(options = {}) {
         ? { snapshot: sem.tree, snapshotMode: 'full', snapshotStats: sem.stats }
         : { snapshot: null, snapshotMode: 'none', snapshotSkipped: true }),
       newRequests,
+      newConsoleLogs,
       newUnhandledRejections: newRejections
     });
   }
 
-  async function handleInspectState(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleInspectState(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const s = entry.session;
     const routeInfo = await s.routeInfo();
     const safeRouteInfo = routeInfo ? { ...routeInfo, query: redactSensitiveData(routeInfo.query || {}) } : routeInfo;
@@ -429,6 +700,7 @@ export function createMcpToolset(options = {}) {
     const modals = await s.modalLogs();
     const navTitle = await s.navTitle();
     const diagnostics = redactSensitiveData(await s.diagnostics(), 0, { maxDepth: 8, maxStringLength: 1000 });
+    const consoleLogs = (await readSessionConsoleLogs(s)).slice(-50);
     const components = collectComponentIds(s.session);
     const rawWxml = args.includeRawWxml ? redactString((await s.lastWxml()).slice(0, 16384)) : undefined;
 
@@ -442,13 +714,14 @@ export function createMcpToolset(options = {}) {
       navTitle,
       components,
       diagnostics,
+      consoleLogs,
       unhandledRejections: entry.unhandledRejections,
       ...(rawWxml !== undefined ? { rawWxml } : {})
     });
   }
 
-  async function handleNetwork(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleNetwork(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     let logs = await entry.session.requestLog();
     if (args.urlIncludes) {
       logs = logs.filter((l) => String(l.url || '').includes(args.urlIncludes));
@@ -465,8 +738,8 @@ export function createMcpToolset(options = {}) {
     });
   }
 
-  async function handleScreenshot(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleScreenshot(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     if (!entry.provider.capabilities().screenshot) {
       return textResult(
         {
@@ -479,8 +752,18 @@ export function createMcpToolset(options = {}) {
     }
     const outPath = args.outPath
       ? path.resolve(args.outPath)
-      : path.join(os.tmpdir(), `mp-mcp-${entry.sessionId}-${Date.now()}.png`);
-    const meta = await entry.session.screenshot(outPath);
+      : path.join(os.tmpdir(), `mp-mcp-${entry.sessionId}-${Date.now()}-${randomUUID().slice(0, 6)}.png`);
+    if (!args.outPath && entry.tempFiles instanceof Set) {
+      while (entry.tempFiles.size >= 20) {
+        const oldest = entry.tempFiles.values().next().value;
+        entry.tempFiles.delete(oldest);
+        await fs.rm(oldest, { force: true }).catch(() => {});
+      }
+      entry.tempFiles.add(outPath);
+    }
+    const shotOpts =
+      args.includeWeChatChrome !== undefined ? { includeWeChatChrome: Boolean(args.includeWeChatChrome) } : undefined;
+    const meta = await entry.session.screenshot(outPath, shotOpts);
     let layout = null;
     if (args.layoutCheck) {
       layout = await entry.session.layoutCheck({ check: args.layoutCheck });
@@ -514,8 +797,8 @@ export function createMcpToolset(options = {}) {
     return { content };
   }
 
-  async function handleUxAudit(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleUxAudit(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     if (typeof entry.session?.runUxAudit !== 'function') {
       return textResult(
         {
@@ -542,61 +825,26 @@ export function createMcpToolset(options = {}) {
       entry.session.routeInfo().catch(() => ({ route: null }))
     ]);
 
-    const safeAudit = redactSensitiveData(audit, 0, { maxDepth: 8, maxStringLength: 500 });
-    const topIssues = (safeAudit.issues || []).slice(0, 20);
-    const perfIssues = topIssues.filter((i) => i.category === 'performance');
-    const perfAudit = {
-      redundantSetDataCount: safeAudit.telemetry?.redundantSetDataCount ?? 0,
-      duplicateRequestCount: safeAudit.telemetry?.duplicateRequestCount ?? 0,
-      serialWaterfallCount: safeAudit.telemetry?.serialWaterfallCount ?? 0,
-      setDataOversizedCalls: safeAudit.telemetry?.setDataOversizedCalls ?? 0,
-      setDataMaxBurst100ms: safeAudit.telemetry?.setDataMaxBurst100ms ?? 0,
-      issues: perfIssues.slice(0, 10)
-    };
-    const nextActions = [];
-    const errIssues = topIssues.filter((i) => i.severity === 'error');
-    if (errIssues.length > 0) {
-      nextActions.push(`Fix ${errIssues.length} error-level UX issue(s), starting with ${errIssues[0].rule} on ${errIssues[0].selector || routeInfo.route || 'page'}.`);
-    }
-    if (perfIssues.length > 0) {
-      nextActions.push(`Optimize ${perfIssues.length} performance issue(s) (${[...new Set(perfIssues.map((p) => p.rule))].join(', ')}).`);
-    }
-    if (nextActions.length === 0 && (safeAudit.warningCount || 0) > 0) {
-      nextActions.push(`Review ${safeAudit.warningCount} warning-level UX suggestion(s) to improve UX score (${safeAudit.score}/100).`);
-    } else if (nextActions.length === 0) {
-      nextActions.push('Page passes all Mini Program UX & performance audit checks cleanly.');
-    }
-
+    const summary = buildCompactUxSummaryForMcp(audit, routeInfo.route);
     const payload = {
       sessionId: entry.sessionId,
-      route: routeInfo.route || null,
-      pass: Boolean(safeAudit.pass),
-      score: safeAudit.score,
-      grade: safeAudit.grade,
-      errorCount: safeAudit.errorCount,
-      warningCount: safeAudit.warningCount,
-      telemetry: safeAudit.telemetry || {},
-      perfAudit,
-      issues: topIssues,
-      nextActions
+      ...summary
     };
 
     const content = [{ type: 'text', text: JSON.stringify(payload, null, 2) }];
     if (args.includeScreenshot) {
-      const shotPath = path.join(os.tmpdir(), `mp-mcp-ux-${entry.sessionId}-${Date.now()}.png`);
-      await entry.session.screenshot(shotPath);
-      const buf = await fs.readFile(shotPath);
+      const data = await captureInlinePngBase64(entry.session, `mp-mcp-ux-${entry.sessionId}`);
       content.push({
         type: 'image',
-        data: buf.toString('base64'),
+        data,
         mimeType: 'image/png'
       });
     }
     return { content };
   }
 
-  async function handleMock(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleMock(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const coreSession = entry.session.session;
     let addedMocks = 0;
     if (Array.isArray(args.requestMocks)) {
@@ -637,27 +885,55 @@ export function createMcpToolset(options = {}) {
     if (!contract && args.contractPath) {
       contract = JSON.parse(await fs.readFile(path.resolve(args.contractPath), 'utf8'));
     }
-    if (!contract) throw new Error('mp_verify_gate requires either "contractPath" or inline "contract"');
+    const hasSpecMode = Boolean(args.specPath || args.testDir);
+    if (!contract && !hasSpecMode) {
+      throw new Error('mp_verify_gate requires one of "contractPath", "contract", "specPath", or "testDir"');
+    }
 
     const providerName = args.provider || 'headless-logic';
-    const provider = getProviderInstance(providerName);
+    const providerOptions = extractProviderOptions(args);
+    const provider = getProviderInstance(providerName, providerOptions);
     const outDir = args.outDir ? path.resolve(args.outDir) : await fs.mkdtemp(path.join(os.tmpdir(), 'mp-mcp-gate-'));
 
-    const res = await runContract({
-      artifact: path.resolve(args.artifact),
-      contract,
-      outDir,
-      provider,
-      concurrency: args.concurrency ?? 1,
-      retries: args.retries ?? 0,
-      caseTimeoutMs: args.caseTimeoutMs ?? 0,
-      trace: args.trace ?? (providerName === 'browser-visual' ? 'retain-on-failure' : 'off'),
-      acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
-      caseFilter: Array.isArray(args.cases) && args.cases.length ? args.cases : null,
-      strictMocks: Boolean(args.strictMocks),
-      uxAudit: Boolean(args.uxAudit),
-      cpuProfile: Boolean(args.cpuProfile)
-    });
+    const specFiles = hasSpecMode
+      ? await discoverTestFiles({
+          ...(args.specPath ? { specs: [path.resolve(args.specPath)] } : {}),
+          ...(args.testDir ? { testDir: path.resolve(args.testDir) } : {})
+        })
+      : [];
+    if (hasSpecMode && specFiles.length === 0) {
+      throw new Error(`mp_verify_gate found no spec files (specPath=${args.specPath || ''}, testDir=${args.testDir || ''})`);
+    }
+
+    const res = hasSpecMode
+      ? await runProgrammaticTests({
+          artifact: path.resolve(args.artifact),
+          files: specFiles,
+          outDir,
+          provider,
+          retries: args.retries ?? 0,
+          caseTimeoutMs: args.caseTimeoutMs ?? 0,
+          trace: args.trace ?? (providerName === 'browser-visual' || providerName === 'hybrid' ? 'retain-on-failure' : 'off'),
+          acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
+          strictMocks: Boolean(args.strictMocks),
+          uxAudit: Boolean(args.uxAudit),
+          cpuProfile: Boolean(args.cpuProfile)
+        })
+      : await runContract({
+          artifact: path.resolve(args.artifact),
+          contract,
+          outDir,
+          provider,
+          concurrency: args.concurrency ?? 1,
+          retries: args.retries ?? 0,
+          caseTimeoutMs: args.caseTimeoutMs ?? 0,
+          trace: args.trace ?? (providerName === 'browser-visual' || providerName === 'hybrid' ? 'retain-on-failure' : 'off'),
+          acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
+          caseFilter: Array.isArray(args.cases) && args.cases.length ? args.cases : null,
+          strictMocks: Boolean(args.strictMocks),
+          uxAudit: Boolean(args.uxAudit),
+          cpuProfile: Boolean(args.cpuProfile)
+        });
     const gateOpts = {
       strictMocks: Boolean(args.strictMocks),
       failOnFlaky: Boolean(args.failOnFlaky),
@@ -705,6 +981,7 @@ export function createMcpToolset(options = {}) {
       reasons: gate.reasons,
       routeCoverage: aiSummary.routeCoverage,
       suggestedCoverageTests: aiSummary.suggestedCoverageTests,
+      handoff: aiSummary.handoff ?? null,
       failures,
       aiSummary
     });
@@ -716,14 +993,17 @@ export function createMcpToolset(options = {}) {
     const prepared = await prepareArtifactForSimulator(artifactRoot);
     let handle = null;
     try {
-      const appJson = JSON.parse(await fs.readFile(path.join(prepared.miniprogramRoot, 'app.json'), 'utf8'));
+      const appJson = parseJsonLenient(await fs.readFile(path.join(prepared.miniprogramRoot, 'app.json'), 'utf8'));
       const pages = Array.isArray(appJson.pages) ? appJson.pages : [];
       const subpackages = (appJson.subpackages || appJson.subPackages || []).map((sp) => ({
         root: sp.root,
         pages: sp.pages || []
       }));
       const targetRoute = args.route || (pages[0] ? `/${pages[0].replace(/^\/+/, '')}` : '/pages/index/index');
-      const riskProfile = await analyzeArtifactRisk(artifactRoot);
+      const [riskProfile, routeRiskProfile] = await Promise.all([
+        analyzeArtifactRisk(artifactRoot),
+        analyzeArtifactRiskByRoute(artifactRoot).catch(() => null)
+      ]);
 
       handle = await launchWithFidelity({
         projectPath: prepared.launchProjectPath,
@@ -742,6 +1022,15 @@ export function createMcpToolset(options = {}) {
       const liveWx = typeof handle.session.getWx === 'function' ? handle.session.getWx() : {};
       const supportedWxNames = Object.keys(liveWx).filter((k) => typeof liveWx[k] === 'function');
       const wxApiGaps = await scanArtifactWxApiGaps(artifactRoot, supportedWxNames);
+      const handoff = buildHandoffManifest({
+        artifactRoot,
+        provider: 'headless-logic',
+        evidenceLevel: 'HEADLESS_LOGIC',
+        riskProfile,
+        routeRiskProfile,
+        visitedRoutes: [targetRoute],
+        builtInStubHits: [...(handle.session.__mpBuiltInStubHits || [])]
+      });
 
       return textResult({
         artifact: artifactRoot,
@@ -750,6 +1039,7 @@ export function createMcpToolset(options = {}) {
         subpackages,
         inspectedRoute: targetRoute,
         riskProfile,
+        handoff,
         wxApiGaps,
         snapshot: sem.tree,
         snapshotStats: sem.stats,
@@ -767,8 +1057,8 @@ export function createMcpToolset(options = {}) {
     }
   }
 
-  async function handleDiagnose(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleDiagnose(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const s = entry.session;
     const routeInfo = await s.routeInfo();
     const rendered = s.session.renderCurrentPage();
@@ -785,7 +1075,7 @@ export function createMcpToolset(options = {}) {
       const mpRoot = resolved.miniprogramRoot;
       for (const rel of ['app.json', `${String(routeInfo.route || '').replace(/^\/+/, '')}.json`]) {
         try {
-          const cfg = JSON.parse(await fs.readFile(path.join(mpRoot, rel), 'utf8'));
+          const cfg = parseJsonLenient(await fs.readFile(path.join(mpRoot, rel), 'utf8'));
           if (cfg?.usingComponents && typeof cfg.usingComponents === 'object') {
             for (const alias of Object.keys(cfg.usingComponents)) declaredAliases.add(alias);
           }
@@ -817,8 +1107,44 @@ export function createMcpToolset(options = {}) {
       scanText(u?.message);
     }
 
+    const [wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
+      typeof s.usedWxStubs === 'function' ? s.usedWxStubs().catch(() => []) : Promise.resolve([]),
+      typeof s.usedBuiltInStubs === 'function' ? s.usedBuiltInStubs().catch(() => []) : Promise.resolve([]),
+      readSessionConsoleLogs(s)
+    ]);
+    const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
+    const routingMeta = s.__routingMeta || null;
+    const handoff = buildRouteHandoffForMcp({
+      artifactRoot: entry.artifactRoot,
+      route: routeInfo.route,
+      providerName: entry.providerName,
+      evidenceLevel: routingMeta?.evidenceLevel || entry.provider.evidenceLevel,
+      riskProfile: entry.riskProfile || null,
+      routeRiskProfile: entry.routeRiskProfile || null,
+      wxApiStubsUsed,
+      builtInStubHits,
+      routingMeta
+    });
+
     const likelyBlankScreen = sem.stats.emittedNodes <= 2 && sem.stats.interactiveRefs === 0;
     const findings = [];
+    if (consoleErrorCount > 0) {
+      const latestErr = [...allConsoleLogs].reverse().find((l) => l.level === 'error');
+      findings.push({
+        severity: 'HIGH',
+        category: 'CONSOLE_ERRORS',
+        summary: `${consoleErrorCount} console.error call(s) recorded (latest: ${latestErr?.text || ''}).`,
+        nextAction: 'Inspect consoleLogs for stack/context and fix the runtime error before continuing.'
+      });
+    }
+    if (handoff.activeRouteRequiresHandoff) {
+      findings.push({
+        severity: 'MEDIUM',
+        category: 'HANDOFF_REQUIRED',
+        summary: `Active route ${routeInfo.route} uses out-of-scope native/Skyline capabilities (${handoff.activeRouteItems.filter((h) => h.severity === 'required').flatMap((h) => h.reasons).join(', ')}).`,
+        nextAction: `Do not work around Skyline/strict-native behavior in headless; hand off to official-ide / real device (${handoff.activeRouteItems.find((h) => h.severity === 'required')?.suggestedCommand || ''}).`
+      });
+    }
     if (missingMocks.totalUnmatchedEndpoints > 0) {
       findings.push({
         severity: 'HIGH',
@@ -868,68 +1194,22 @@ export function createMcpToolset(options = {}) {
       likelyBlankScreen,
       snapshotStats: sem.stats,
       findings,
+      handoff,
       unmatchedRequests: missingMocks,
       missingWxApis: [...missingWxApis],
       mountedComponents,
       unmountedComponents,
       diagnosticsCount: diagnostics.length,
       recentDiagnostics: redactSensitiveData(diagnostics.slice(-10), 0, { maxDepth: 8, maxStringLength: 1000 }),
+      consoleLogs: allConsoleLogs.slice(-30),
+      consoleErrorCount,
       unhandledRejections: entry.unhandledRejections,
       cleanupWarnings: entry.cleanupWarnings
     });
   }
 
-  function renderExportedSdk(contract) {
-    const tc = contract.cases[0];
-    const lines = [
-      "import { createSuite } from 'mp-headless-runtime';",
-      '',
-      `export const suite = createSuite(${JSON.stringify(contract.name)})`,
-      `  .test(${JSON.stringify(tc.id)}, ${JSON.stringify(tc.ac)}, ${JSON.stringify(tc.route)}, (t) => {`,
-      ...(tc.title ? [`    t.title(${JSON.stringify(tc.title)}${tc.summary ? `, ${JSON.stringify(tc.summary)}` : ''});`] : []),
-      ...(tc.storage ? [`    t.storage(${JSON.stringify(tc.storage)});`] : []),
-      ...(tc.mocks?.request || []).map((m) => {
-        const pattern = m.urlRegex || String(m.url || '.*').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const { urlRegex: _ur, url: _u, response, ...rest } = m;
-        return `    t.mockRequest(${JSON.stringify(pattern)}, ${JSON.stringify(response ?? {})}${Object.keys(rest).length ? `, ${JSON.stringify(rest)}` : ''});`;
-      })
-    ];
-    for (const st of tc.steps) {
-      if (st.op === 'tap') {
-        const { op: _op, ...loc } = st;
-        lines.push(`    t.tap(${JSON.stringify(loc)});`);
-      } else if (st.op === 'input') {
-        const { op: _op, value, ...loc } = st;
-        lines.push(`    t.fill(${JSON.stringify(loc)}, ${JSON.stringify(value)});`);
-      } else if (st.op === 'waitText') {
-        lines.push(`    t.waitText(${JSON.stringify(st.expected)}, ${st.timeoutMs ?? 2000});`);
-      } else if (st.op === 'wait') {
-        lines.push(`    t.wait(${st.ms ?? 100});`);
-      } else if (st.op === 'back') {
-        lines.push(`    t.back(${st.delta ?? 1});`);
-      } else if (st.op === 'switchTab') {
-        lines.push(`    t.switchTab(${JSON.stringify(st.route)});`);
-      } else if (st.op === 'routeAssert') {
-        lines.push(
-          `    t.expectRoute(${JSON.stringify(st.expectedRoute)}, ${JSON.stringify({
-            expectedDepth: st.expectedDepth,
-            ...(st.expectedQueryContains ? { expectedQueryContains: st.expectedQueryContains } : {})
-          })});`
-        );
-      } else if (st.op === 'text') {
-        lines.push(`    t.expectText(${JSON.stringify(st.expected)});`);
-      } else if (st.op === 'requestAssert') {
-        lines.push(`    t.expectRequest(${JSON.stringify(st.urlIncludes)}, ${st.minCount ?? 1});`);
-      } else {
-        lines.push(`    t._case.steps.push(${JSON.stringify(st)});`);
-      }
-    }
-    lines.push('  });', '');
-    return lines.join('\n');
-  }
-
-  async function handleExportContract(args) {
-    const entry = requireSession(args.sessionId);
+  async function handleExportContract(args, lockedEntry = null) {
+    const entry = lockedEntry || requireSession(args.sessionId);
     const routeInfo = await entry.session.routeInfo();
     const rendered = entry.session.session.renderCurrentPage();
     const sem = buildSemanticSnapshot(rendered, { route: routeInfo.route, query: routeInfo.query, maxNodes: 80 });
@@ -1036,34 +1316,33 @@ export function createMcpToolset(options = {}) {
     return textResult({ ok: true, closed: [closedId], poolReleased });
   }
 
+  const LOCKED_SESSION_HANDLERS = {
+    mp_reload: handleReload,
+    mp_snapshot: handleSnapshot,
+    mp_act: handleAct,
+    mp_inspect_state: handleInspectState,
+    mp_network: handleNetwork,
+    mp_screenshot: handleScreenshot,
+    mp_ux_audit: handleUxAudit,
+    mp_mock: handleMock,
+    mp_diagnose: handleDiagnose,
+    mp_export_contract: handleExportContract
+  };
+
   async function callTool(name, rawArgs = {}) {
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
     try {
+      const lockedHandler = LOCKED_SESSION_HANDLERS[name];
+      if (lockedHandler) {
+        return await withSessionLock(args.sessionId, (entry) => lockedHandler(args, entry));
+      }
       switch (name) {
         case 'mp_launch':
           return await handleLaunch(args);
-        case 'mp_snapshot':
-          return await handleSnapshot(args);
-        case 'mp_act':
-          return await handleAct(args);
-        case 'mp_inspect_state':
-          return await handleInspectState(args);
-        case 'mp_network':
-          return await handleNetwork(args);
-        case 'mp_screenshot':
-          return await handleScreenshot(args);
-        case 'mp_ux_audit':
-          return await handleUxAudit(args);
-        case 'mp_mock':
-          return await handleMock(args);
         case 'mp_verify_gate':
           return await handleVerifyGate(args);
         case 'mp_inspect_artifact':
           return await handleInspectArtifact(args);
-        case 'mp_diagnose':
-          return await handleDiagnose(args);
-        case 'mp_export_contract':
-          return await handleExportContract(args);
         case 'mp_close':
           return await handleClose(args);
         default:

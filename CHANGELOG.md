@@ -2,6 +2,57 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.4.0] - 2026-12-15
+
+### Added & Improved (Incremental Reload, Console Capture, WeChat Chrome & Actionable Handoff Closure)
+- **Incremental `mp_reload` File/Asset Caching & Selective Style Invalidation (`src/providers/visual/wxss-projector.mjs`, `src/providers/browser-visual.mjs`, `src/providers/hybrid.mjs`)**:
+  - Updated `loadVirtualFilesAndAssets(root, prevCache)` to reuse unchanged text files and base64-encoded image/font data URIs via `mtime+size` cache hits instead of re-reading and re-encoding unchanged multi-thousand-file bundles on every edit.
+  - Added selective per-route `styleCache` invalidation on page-local edits and exposed `provider.getLastRefreshStats()` + `refreshStats` in `mp_reload`.
+- **Per-Session Zero-Plaintext Mini-Program `console.*` Capture (`src/core/shims/runtime-wx-shims.mjs`, `src/providers/*`, `src/mcp/*`)**:
+  - Subscribed to simulator `console` events into a bounded per-session ring buffer and redacted output using runtime secret taint collection + `redactForEvidence`.
+  - Exposed `session.consoleLogs()` across providers and returned `consoleLogs` / `consoleErrorCount` in `mp_launch`, `mp_reload`, `mp_inspect_state`, `mp_diagnose` (with `CONSOLE_ERRORS` findings), plus `newConsoleLogs` in `mp_act`.
+  - Added `includeUxAudit` to `mp_reload` so AI agents can reload, get semantic diff, inspect console logs, and audit UX in a single MCP round-trip (while extracting `src/mcp/tool-helpers.mjs`).
+- **WeChat Native Navigation Bar / Floating Capsule Chrome & `capsule-overlap` Audit (`src/providers/browser-visual.mjs`, `src/core/ux-audit.mjs`, `src/mcp/tool-schemas.mjs`)**:
+  - Added automatic non-interactive floating `.mp-simulated-capsule` projection on `navigationStyle: "custom"` routes plus opt-in `wechatChrome: true` / `mp_screenshot({ includeWeChatChrome: true })` `.mp-simulated-navbar` rendering synced with `wx.setNavigationBarTitle` and `wx.getMenuButtonBoundingClientRect()`.
+  - Added `capsule-overlap` detection in `auditBrowserDomUx` to flag top-right interactive controls/labels colliding with the WeChat capsule button.
+- **Actionable Handoff Package Export & Cryptographic Merge Closure (`src/core/handoff-workflow.mjs`, `src/cli.mjs`, `src/sdk.mjs`, `types/index.d.ts`)**:
+  - Added `exportHandoffPackage` (`mp-headless handoff --run DIR`) to slice out-of-scope required routes into `handoff-contract.json`, synthesize smoke checks for uncovered required routes, and generate `handoff-ticket.md` without modifying sealed files.
+  - Added `mergeHandoffRun` (`mp-headless handoff merge --headless DIR --official DIR --out DIR`) to cryptographically verify both runs against identical artifact SHA-256 hashes, deduplicate cases in favor of `official-ide`, resolve verified routes out of `handoffRequired`, and emit a newly sealed `HYBRID` release run achieving `RELEASE_GATE_PASS_HYBRID`.
+- **Safe MCP `buildCommand` / `runBuild` & Extended Public UI Library Coverage (`src/mcp/build-runner.mjs`, `src/providers/visual/dom-geometry-bridge.mjs`, `tests/v141-ecosystem-ui-libraries.test.mjs`)**:
+  - Added optional `buildCommand` / `buildCwd` / `buildTimeoutMs` to `mp_launch` and `runBuild` / `buildCommand` overrides to `mp_reload`, executing direct `shell: false` commands with metacharacter rejection (`UNSAFE_BUILD_COMMAND`), redacted bounded stdout/stderr tails, `SIGTERM -> SIGKILL` timeout handling, and live session preservation on `BUILD_FAILED` / `BUILD_TIMEOUT`.
+  - Excluded `.mp-simulated-capsule` and `.mp-simulated-navbar` overlays from `captureBrowserDomGeometry` so simulated WeChat chrome never pollutes `SelectorQuery` geometry.
+  - Verified `wot-design-uni`, `uview-plus`, and `nutui-taro` component conventions end-to-end under `browser-visual` and MCP quality gates.
+- **P0/P1 Runtime & MCP Robustness Hardening (`src/mcp/*`, `src/providers/browser-visual.mjs`, `src/core/json-lenient.mjs`, `tests/v142-robustness-hardening.test.mjs`)**:
+  - Isolated `wechatChrome` & `hybridFallback` in MCP warm pool keys (`buildWarmPoolKey`), added per-session serialized `withSessionLock` + busy-session reaper/LRU protection, auto-cleaned inline and temporary MCP screenshots, and added Chromium disconnect/page-crash self-healing in `browser-visual`.
+  - Upgraded `build-runner.mjs` to terminate child+grandchild process trees cleanly (`detached` process groups / `taskkill`), hardened MCP stdio server against `EPIPE`, unbounded frame buffers, and hung shutdowns, upgraded artifact fingerprinting/caching to nanosecond `mtimeNs` with symlink cycle protection + `mp_reload.forceRefresh`, and added lenient read-only JSONC/BOM config parsing (`parseJsonLenient`).
+- **Nested Custom-Component Query Piercing, Direct `ref`/`nodeId` Action Channel & Cross-Component Event Bubbling Fidelity (`src/core/shims/framework-shims.mjs`, `src/core/shims/event-fidelity-shim.mjs`, `src/providers/headless-logic.mjs`, `src/mcp/tools.mjs`, `tests/v143-nested-component-query-and-event-bubbling.test.mjs`)**:
+  - Patched `HeadlessTestingNodeHandle.prototype.query` idempotently to use ancestor-scope prefix matching (while preserving direct-child `component` queries and component-scoped isolation), fixing selector/ref timeouts on nested `parser`/`trees`/`custom-select`/`picker` nodes.
+  - Added direct live `nodeId` resolution in `mp_act({ ref })` and `headless-logic` (`resolveLiveHandle`) and skipped `hidden="true"` / `display: none` subtrees in `resolveCustomComponentTapTarget` so tapping component hosts never hijacks hidden modal `catchtap` masks.
+  - Added `event-fidelity-shim.mjs` for full cross-component `tap` bubbling and `triggerEvent` fidelity: deletes empty/dynamic-empty `catchtap=""` bindings so they never swallow bubbling, collects ancestor `mark:*` attributes onto `event.mark`, supports `capture-bind`/`capture-catch`, `mut-bind` mutual exclusion, hyphenated/case-tolerant custom event bindings (`bindcustomtap` <-> `customTap`, `bindcustom-tap`), WeChat `catchtap="true"` stop-propagation idiom, slotted `!composed` boundary handling, and page-owned `selectOwnerComponent()`.
+
+## [1.3.0] - 2026-12-14
+
+### Added & Changed (AI Coding Fast Loop & Explicit Honest Handoff Release)
+- **Zero-Stale MCP Warm Pool & Hot `mp_reload` Tool #14 (`src/core/artifact-fingerprint.mjs`, `src/mcp/session-manager.mjs`, `src/mcp/tools.mjs`, `src/providers/*`)**:
+  - Added read-only metadata fingerprinting (`mtime+size` via `computeArtifactFingerprint`) across warm-pool acquisitions so rebuilt artifacts automatically invalidate cached bundles (`refreshArtifact`) while keeping the live Chromium browser instance warm.
+  - Added MCP tool #14 **`mp_reload`**: rebuild-aware session hot-reload preserving active mocks, storage, and route (`snapshotMode: "diff" | "full" | "none"`, optional inline PNG screenshot & `handoff`).
+  - Expanded MCP `mp_launch` with `device`, `viewport`, `colorScheme`, `officialRoutes`, `hybridFallback`, `autoEscalate`, `bootMode`, and expanded `mp_verify_gate` to execute `.spec.ts` / `.spec.mjs` or `testDir` directly alongside frozen contracts.
+- **Cross-Module Risk Tracing, Built-In Stub Tracking & First-Class Structured `handoff` Manifest (`src/core/risk-router.mjs`, `src/core/handoff.mjs`, `src/core/shims/runtime-wx-shims.mjs`, `src/sdk.mjs`)**:
+  - Upgraded `analyzeArtifactRiskByRoute` with local JS module graph scanning (`require` / `require.async` / `import` / `export ... from`, depth 6, skipping compiled runtime bundles) so page routes calling native APIs via helper modules accurately attribute `nativeApiSources`.
+  - Tracked runtime built-in `wx.*` stub hits (`session.__mpBuiltInStubHits`) and surfaced first-class `handoff` (`verifiedInHeadless`, `verifiedInOfficialIde`, `handoffRequired` with `suggestedCommand` & `manualChecklist`) across `runner.mjs`, `test-runner.mjs`, `ai-summary.json`, `pr-comment.mjs`, `html-report.mjs`, and MCP tools (`mp_launch`, `mp_reload`, `mp_diagnose`, `mp_inspect_artifact`, `mp_verify_gate`).
+- **First-Render `Page.onReady` & Navigation `wx.createSelectorQuery()` Real Chromium Geometry (`src/providers/visual/dom-geometry-bridge.mjs`, `src/providers/headless-logic.mjs`, `src/providers/browser-visual.mjs`)**:
+  - Installed `configureSessionHook` prior to initial `reLaunch` and route-tagged `captureBrowserDomGeometry` with pending query queuing + `_selectorFlushDepth` flushing so `wx.createSelectorQuery()` inside `Page.onReady` and right after `wx.navigateTo` receives exact Chromium layout metrics instead of premature empty/static guesses.
+- **Reproducible Zero-Network AI-Loop Benchmark (`scripts/bench-ai-loop.mjs`, `npm run bench:ai`)**:
+  - Added deterministic 4-pillar benchmark verifying AI edit -> `mp_reload` latency & diff compression, 100% cross-module handoff recall with 0 false positives, 100% UX defect recall with 0 gradient/media/clipped-container false positives, and exact `Page.onReady` `SelectorQuery` geometry (`report/ai-loop-benchmark.json`).
+
+### Fixed (Visual/UX False Positives & Reporting Honesty)
+- **Visual/UX False-Positive Calibration (`src/providers/visual/wxss-projector.mjs`, `src/providers/browser-visual.mjs`, `src/core/ux-audit.mjs`)**:
+  - Replaced `body { zoom: ... }` with typography-only `scaleCssFontSizes` + per-scale cache keys (`${route}@${fontScale}`) so `wechat-large-font` scales text cleanly without artificially inflating fixed `750rpx` box widths into false horizontal overflows.
+  - Exempted `color-contrast` on non-flat CSS gradient / `backdrop-filter` / overlapping media (`img`, `canvas`, `svg`, `mp-video`) backgrounds unless separated by an opaque surface, and exempted `horizontal-overflow` when clipped inside an in-viewport `overflow: hidden|clip|auto|scroll` ancestor; preserved backwards-compatible legacy `ignoreRules` aliases (`tap-target-too-small`, `tiny-font`).
+- **Honesty & Consistency Fixes (`src/providers/official-ide.mjs`, `src/core/diff.mjs`, `src/core/ci-export.mjs`)**:
+  - Aligned `official-ide` `runUxAudit` rule names (`tap-target-size`, `small-font`), cropped `elementScreenshot` output PNGs to actual element bounds via Chromium `<canvas>`, and returned `{ pass: false, unsupported: true }` for unsupported `layoutCheck` operations instead of silent `pass: true`.
+  - Classified double-failed provider comparisons (`ERROR`/`FAIL` on both sides) in `computeStructuredDiff` as `BOTH_FAILED` rather than `MATCH`, and recognized clean `HYBRID` sealed runs in `evaluatePolicyGate` as `RELEASE_GATE_PASS_HYBRID`.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

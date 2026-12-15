@@ -12,10 +12,12 @@ import { resolveDeviceProfile } from '../core/devices.mjs';
 import { auditBrowserDomUx, buildUxScorecard } from '../core/ux-audit.mjs';
 import { buildRouteWxmlBindingsFromVirtualFiles } from '../core/observability.mjs';
 import { registerCleanup } from '../core/lifecycle.mjs';
+import { parseJsonLenient } from '../core/json-lenient.mjs';
 import {
   loadVirtualFilesAndAssets,
   WECHAT_BASE_STYLESHEET,
   convertRpxToPx,
+  scaleCssFontSizes,
   projectExternalClasses,
   sanitizeWxmlToHtml,
   rewriteWechatCssTags,
@@ -91,6 +93,77 @@ export async function launchChromiumWithGuidance(launchOpts = { headless: true }
   }
 }
 
+export function resolvePageNavConfig(virtualFiles, appWindow, route, liveNavTitle = null) {
+  const normRoute = String(route || '').replace(/^\/+/, '');
+  let pageCfg = null;
+  if (normRoute && virtualFiles) {
+    const raw = virtualFiles.get(`${normRoute}.json`);
+    if (typeof raw === 'string') {
+      try {
+        pageCfg = parseJsonLenient(raw);
+      } catch {
+        pageCfg = null;
+      }
+    }
+  }
+  const win = appWindow && typeof appWindow === 'object' ? appWindow : {};
+  const pg = pageCfg && typeof pageCfg === 'object' ? pageCfg : {};
+  const navigationStyle = pg.navigationStyle === 'custom' || (pg.navigationStyle === undefined && win.navigationStyle === 'custom')
+    ? 'custom'
+    : 'default';
+  const textStyle = (pg.navigationBarTextStyle ?? win.navigationBarTextStyle) === 'white' ? 'white' : 'black';
+  const bgColor = pg.navigationBarBackgroundColor || win.navigationBarBackgroundColor || '#ffffff';
+  const title = liveNavTitle || pg.navigationBarTitleText || win.navigationBarTitleText || '';
+  return {
+    navigationStyle,
+    title: String(title || ''),
+    bgColor: String(bgColor),
+    textStyle
+  };
+}
+
+function buildWeChatChromeOverlay({ navConfig, menuRect, safeTop = 20, viewportWidth = 375, includeWeChatChrome = false }) {
+  const cap = menuRect || {
+    top: safeTop + 4,
+    right: Math.max(87, viewportWidth - 12),
+    left: Math.max(0, viewportWidth - 99),
+    width: 87,
+    height: 32,
+    bottom: safeTop + 36
+  };
+  const isWhiteText = navConfig?.textStyle === 'white';
+  const capBg = isWhiteText ? 'rgba(0,0,0,0.22)' : 'rgba(255,255,255,0.72)';
+  const capBorder = isWhiteText ? 'rgba(255,255,255,0.28)' : 'rgba(15,23,42,0.12)';
+  const capInk = isWhiteText ? '#ffffff' : '#0f172a';
+  const capsuleInner = `<svg width="${cap.width}" height="${cap.height}" viewBox="0 0 87 32" style="display:block;width:100%;height:100%;"><circle cx="22" cy="16" r="2.2" fill="${capInk}"/><circle cx="15" cy="16" r="1.5" fill="${capInk}"/><circle cx="29" cy="16" r="1.5" fill="${capInk}"/><line x1="43.5" y1="7" x2="43.5" y2="25" stroke="${capBorder}" stroke-width="1"/><circle cx="65" cy="16" r="7" fill="none" stroke="${capInk}" stroke-width="1.6"/><circle cx="65" cy="16" r="2.5" fill="${capInk}"/></svg>`;
+
+  if (navConfig?.navigationStyle === 'custom') {
+    return {
+      chromeHtml: `<div class="mp-simulated-capsule" data-nav-style="custom" style="position:fixed;top:${cap.top}px;left:${cap.left}px;width:${cap.width}px;height:${cap.height}px;border-radius:999px;background:${capBg};border:1px solid ${capBorder};box-sizing:border-box;pointer-events:none;z-index:1000;">${capsuleInner}</div>`,
+      paddingCss: ''
+    };
+  }
+  if (!includeWeChatChrome) {
+    return { chromeHtml: '', paddingCss: '' };
+  }
+  const navTotalHeight = safeTop + 44;
+  const safeTitle = String(navConfig?.title || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const titleColor = isWhiteText ? '#ffffff' : '#0f172a';
+  const bg = String(navConfig?.bgColor || '#ffffff').replace(/"/g, '&quot;');
+  const chromeHtml = `<div class="mp-simulated-navbar" style="position:fixed;top:0;left:0;right:0;height:${navTotalHeight}px;background:${bg};color:${titleColor};border-bottom:1px solid rgba(15,23,42,0.08);box-sizing:border-box;pointer-events:none;z-index:999;display:flex;align-items:flex-end;justify-content:center;padding-top:${safeTop}px;padding-bottom:10px;font-size:17px;font-weight:600;line-height:24px;"><span class="mp-navbar-title" style="max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safeTitle}</span><div class="mp-simulated-capsule" style="position:fixed;top:${cap.top}px;left:${cap.left}px;width:${cap.width}px;height:${cap.height}px;border-radius:999px;background:${capBg};border:1px solid ${capBorder};box-sizing:border-box;pointer-events:none;z-index:1000;">${capsuleInner}</div></div>`;
+  return {
+    chromeHtml,
+    paddingCss: `page:not([data-sim-component]) { padding-top: ${navTotalHeight}px; }\n`
+  };
+}
+
+function isBrowserAlive(browser) {
+  return Boolean(browser && (typeof browser.isConnected !== 'function' || browser.isConnected()));
+}
+
 export function createBrowserVisualProvider(options = {}) {
   const deviceProfile = options.device ? resolveDeviceProfile(options.device) : null;
   const viewport = options.viewport ?? deviceProfile?.viewport ?? { width: 375, height: 812 };
@@ -98,25 +171,31 @@ export function createBrowserVisualProvider(options = {}) {
   const colorScheme = options.colorScheme ?? deviceProfile?.colorScheme ?? 'light';
   const fontScale = options.fontScale ?? deviceProfile?.fontScale ?? 1;
   const safeAreaInsets = deviceProfile?.safeAreaInsets ?? { top: 20, bottom: 0, left: 0, right: 0 };
+  const wechatChrome = Boolean(options.wechatChrome);
   const playwrightTrace = Boolean(options.playwrightTrace);
   const logicProvider = createHeadlessLogicProvider();
   let activeRun = null;
+  let runModeRoot = null;
 
-  async function loadRunBundle(root) {
-    const { virtualFiles, assetDataUris } = await loadVirtualFilesAndAssets(root);
+  async function loadRunBundle(root, prevCache = null) {
+    const { virtualFiles, assetDataUris, fileCache, stats } = await loadVirtualFilesAndAssets(root, prevCache);
     let appTabBar = null;
+    let appWindow = null;
     try {
       const appJsonRaw = virtualFiles.get('app.json');
       if (typeof appJsonRaw === 'string') {
-        const parsed = JSON.parse(appJsonRaw);
+        const parsed = parseJsonLenient(appJsonRaw);
         if (parsed?.tabBar && Array.isArray(parsed.tabBar.list)) {
           appTabBar = parsed.tabBar;
+        }
+        if (parsed?.window && typeof parsed.window === 'object') {
+          appWindow = parsed.window;
         }
       }
     } catch {
       // ignore
     }
-    return { virtualFiles, assetDataUris, appTabBar };
+    return { virtualFiles, assetDataUris, appTabBar, appWindow, fileCache, stats };
   }
 
   return {
@@ -129,10 +208,20 @@ export function createBrowserVisualProvider(options = {}) {
         deviceScaleFactor,
         ...(options.device ? { device: options.device } : {}),
         colorScheme,
-        fontScale
+        fontScale,
+        ...(wechatChrome ? { wechatChrome: true } : {})
       }
     },
     deviceProfile,
+    getLastRefreshStats() {
+      return activeRun?.lastRefreshStats || null;
+    },
+    isBrowserConnected() {
+      return isBrowserAlive(activeRun?.browser);
+    },
+    _getActiveBrowser() {
+      return activeRun?.browser || null;
+    },
     capabilities() {
       return {
         logic: true,
@@ -150,42 +239,115 @@ export function createBrowserVisualProvider(options = {}) {
     },
     async beginRun(artifactRoot) {
       const root = path.resolve(artifactRoot);
-      if (activeRun && activeRun.root === root) return;
-      if (activeRun) await this.dispose();
+      runModeRoot = root;
+      if (activeRun && activeRun.root === root && isBrowserAlive(activeRun.browser)) return;
+      if (activeRun) await this.dispose().catch(() => {});
       await logicProvider.beginRun(root);
       let browser = null;
       try {
-        const [{ virtualFiles, assetDataUris, appTabBar }, launchOpts] = await Promise.all([
+        const [{ virtualFiles, assetDataUris, appTabBar, appWindow, fileCache }, launchOpts] = await Promise.all([
           loadRunBundle(root),
           resolveBrowserLaunchOptions()
         ]);
         browser = await launchChromiumWithGuidance(launchOpts);
-        const unregisterCleanup = registerCleanup('browser-visual:run', () => browser.close());
-        activeRun = {
+        const unregisterCleanup = registerCleanup('browser-visual:run', () => browser.close().catch(() => {}));
+        const runRecord = {
           root,
           virtualFiles,
           assetDataUris,
           appTabBar,
+          appWindow,
+          fileCache,
+          lastRefreshStats: null,
           browser,
           unregisterCleanup,
           styleCache: new Map()
         };
+        activeRun = runRecord;
+        if (typeof browser.once === 'function') {
+          browser.once('disconnected', () => {
+            unregisterCleanup();
+            if (activeRun === runRecord) {
+              activeRun = null;
+            }
+          });
+        }
       } catch (err) {
         if (browser) await browser.close().catch(() => {});
         await logicProvider.dispose().catch(() => {});
         throw err;
       }
     },
+    async refreshArtifact(artifactRoot, { forceRefresh = false } = {}) {
+      const root = path.resolve(artifactRoot);
+      if (!activeRun || activeRun.root !== root || !isBrowserAlive(activeRun.browser)) {
+        await this.beginRun(root);
+        return;
+      }
+      const [{ virtualFiles, assetDataUris, appTabBar, appWindow, fileCache, stats }] = await Promise.all([
+        loadRunBundle(root, forceRefresh ? null : activeRun.fileCache),
+        logicProvider.refreshArtifact(root)
+      ]);
+      const changed = stats.changedFiles || [];
+      if (forceRefresh) {
+        activeRun.styleCache.clear();
+      } else if (changed.length > 0) {
+        const pageRouteStems = new Set();
+        let canSelectiveClear = true;
+        for (const rel of changed) {
+          const clean = String(rel).replace(/\\/g, '/').replace(/^\/+/, '');
+          const stem = clean.replace(/\.(?:wxss|wxml|js|json|wxs|css)$/i, '');
+          const jsonRaw = virtualFiles.get(`${stem}.json`);
+          let isComponentJson = false;
+          if (typeof jsonRaw === 'string') {
+            try {
+              isComponentJson = Boolean(parseJsonLenient(jsonRaw)?.component);
+            } catch {
+              isComponentJson = false;
+            }
+          }
+          const isPageLocal =
+            !isComponentJson &&
+            stem !== 'app' &&
+            !clean.startsWith('miniprogram_npm/') &&
+            !clean.startsWith('custom-tab-bar/') &&
+            /(?:^|\/)pages\//.test(stem);
+          if (!isPageLocal) {
+            canSelectiveClear = false;
+            break;
+          }
+          pageRouteStems.add(stem);
+        }
+        if (canSelectiveClear) {
+          for (const key of [...activeRun.styleCache.keys()]) {
+            const keyStem = key.split('@')[0].replace(/^\/+/, '');
+            if (pageRouteStems.has(keyStem)) {
+              activeRun.styleCache.delete(key);
+            }
+          }
+        } else {
+          activeRun.styleCache.clear();
+        }
+      }
+      activeRun.virtualFiles = virtualFiles;
+      activeRun.assetDataUris = assetDataUris;
+      activeRun.appTabBar = appTabBar;
+      activeRun.appWindow = appWindow;
+      activeRun.fileCache = fileCache;
+      activeRun.lastRefreshStats = stats;
+    },
     async dispose() {
+      runModeRoot = null;
       const run = activeRun;
       activeRun = null;
       run?.unregisterCleanup?.();
       let err = null;
       if (run?.browser) {
+        const wasAlive = isBrowserAlive(run.browser);
         try {
           await run.browser.close();
         } catch (e) {
-          err = e;
+          if (wasAlive) err = e;
         }
       }
       await logicProvider.dispose();
@@ -193,8 +355,13 @@ export function createBrowserVisualProvider(options = {}) {
     },
     async open(artifactRoot, testCase, runtimeOptions = {}) {
       const root = path.resolve(artifactRoot);
-      const useRunCache = Boolean(activeRun && activeRun.root === root);
-      const mergedRuntimeOptions = deviceProfile
+      if ((activeRun && activeRun.root === root && !isBrowserAlive(activeRun.browser)) || (!activeRun && runModeRoot === root)) {
+        await this.beginRun(root);
+      }
+      const useRunCache = Boolean(activeRun && activeRun.root === root && isBrowserAlive(activeRun.browser));
+      let latestDomGeometry = null;
+      let sqController = null;
+      const baseRuntimeOptions = deviceProfile
         ? {
             ...runtimeOptions,
             systemInfo: {
@@ -202,25 +369,34 @@ export function createBrowserVisualProvider(options = {}) {
               ...(runtimeOptions.systemInfo || {})
             }
           }
-        : runtimeOptions;
+        : { ...runtimeOptions };
+      const prevHook = baseRuntimeOptions.configureSessionHook;
+      const mergedRuntimeOptions = {
+        ...baseRuntimeOptions,
+        configureSessionHook(sess) {
+          prevHook?.(sess);
+          sqController = installSelectorQueryGeometryBridge(sess, () => latestDomGeometry);
+        }
+      };
       const logicSession = await logicProvider.open(root, testCase, mergedRuntimeOptions);
       let virtualFiles;
       let assetDataUris;
       let appTabBar;
+      let appWindow;
       let browser;
       let ownsBrowser = false;
       let unregisterSessionBrowser = () => {};
-      const styleCache = useRunCache ? activeRun.styleCache : new Map();
+      let styleCache = useRunCache ? activeRun.styleCache : new Map();
 
       try {
         if (useRunCache) {
-          ({ virtualFiles, assetDataUris, appTabBar, browser } = activeRun);
+          ({ virtualFiles, assetDataUris, appTabBar, appWindow, browser } = activeRun);
         } else {
-          ({ virtualFiles, assetDataUris, appTabBar } = await loadRunBundle(root));
+          ({ virtualFiles, assetDataUris, appTabBar, appWindow } = await loadRunBundle(root));
           const launchOpts = await resolveBrowserLaunchOptions();
           browser = await launchChromiumWithGuidance(launchOpts);
           ownsBrowser = true;
-          unregisterSessionBrowser = registerCleanup('browser-visual:session', () => browser.close());
+          unregisterSessionBrowser = registerCleanup('browser-visual:session', () => browser.close().catch(() => {}));
         }
       } catch (err) {
         unregisterSessionBrowser();
@@ -231,19 +407,51 @@ export function createBrowserVisualProvider(options = {}) {
       let context;
       let browserPage;
       let tracingActive = false;
-      try {
-        context = await browser.newContext({
+      let pageCrashed = false;
+      const attachPageCrashGuard = (pg) => {
+        pageCrashed = false;
+        if (typeof pg?.once === 'function') {
+          pg.once('crash', () => {
+            pageCrashed = true;
+          });
+        }
+      };
+      const initContextAndPage = async (targetBrowser) => {
+        const ctx = await targetBrowser.newContext({
           viewport,
           deviceScaleFactor,
           colorScheme,
           ...(deviceProfile ? { isMobile: deviceProfile.isMobile, hasTouch: deviceProfile.hasTouch } : {}),
           ...(deviceProfile?.userAgent ? { userAgent: deviceProfile.userAgent } : {})
         });
-        if (playwrightTrace) {
-          await context.tracing.start({ screenshots: true, snapshots: true });
-          tracingActive = true;
+        try {
+          if (playwrightTrace) {
+            await ctx.tracing.start({ screenshots: true, snapshots: true });
+            tracingActive = true;
+          }
+          const pg = await ctx.newPage();
+          attachPageCrashGuard(pg);
+          return { ctx, pg };
+        } catch (ctxErr) {
+          tracingActive = false;
+          await ctx.close().catch(() => {});
+          throw ctxErr;
         }
-        browserPage = await context.newPage();
+      };
+
+      try {
+        try {
+          ({ ctx: context, pg: browserPage } = await initContextAndPage(browser));
+        } catch (err) {
+          if (useRunCache && !isBrowserAlive(browser)) {
+            await this.beginRun(root);
+            ({ virtualFiles, assetDataUris, appTabBar, appWindow, browser } = activeRun);
+            styleCache = activeRun.styleCache;
+            ({ ctx: context, pg: browserPage } = await initContextAndPage(browser));
+          } else {
+            throw err;
+          }
+        }
       } catch (err) {
         unregisterSessionBrowser();
         if (ownsBrowser) await browser.close().catch(() => {});
@@ -256,13 +464,19 @@ export function createBrowserVisualProvider(options = {}) {
       let domDirty = true;
       let syncCount = 0;
       let domPatchCount = 0;
-      let latestDomGeometry = null;
       const dispatchedImageEvents = new Set();
 
-      installSelectorQueryGeometryBridge(logicSession.session, () => latestDomGeometry);
+      if (!sqController) {
+        sqController = installSelectorQueryGeometryBridge(logicSession.session, () => latestDomGeometry);
+      }
 
-      async function syncToBrowser({ force = false, _imageFeedbackDepth = 0 } = {}) {
-        if (!force && !domDirty && lastSyncedHtml !== null) {
+      async function syncToBrowser({
+        force = false,
+        includeWeChatChrome = wechatChrome,
+        _imageFeedbackDepth = 0,
+        _selectorFlushDepth = 0
+      } = {}) {
+        if (!force && !domDirty && lastSyncedHtml !== null && !sqController?.hasPending()) {
           return;
         }
         const currentPages = logicSession.session.getCurrentPages();
@@ -270,15 +484,22 @@ export function createBrowserVisualProvider(options = {}) {
         const route = top ? top.route : testCase.route.replace(/^\//, '');
         const routeDir = path.posix.dirname(route.replace(/^\//, ''));
         const rendered = logicSession.session.renderCurrentPage();
-        let cachedStyles = styleCache.get(route);
+        const styleCacheKey = `${route}@${fontScale}`;
+        let cachedStyles = styleCache.get(styleCacheKey);
         if (!cachedStyles) {
           const styles = resolveBrowserPageStyles(virtualFiles, route, {
             viewportWidth: viewport.width
           });
-          const pageCss = rewriteWechatCssTags(inlineCssUrls(styles.cssText, routeDir, assetDataUris));
-          const compCss = collectComponentStyles(virtualFiles, route, viewport.width, assetDataUris);
+          const pageCss = scaleCssFontSizes(
+            rewriteWechatCssTags(inlineCssUrls(styles.cssText, routeDir, assetDataUris)),
+            fontScale
+          );
+          const compCss = scaleCssFontSizes(
+            collectComponentStyles(virtualFiles, route, viewport.width, assetDataUris),
+            fontScale
+          );
           cachedStyles = { pageCss, compCss };
-          styleCache.set(route, cachedStyles);
+          styleCache.set(styleCacheKey, cachedStyles);
         }
         const { pageCss, compCss } = cachedStyles;
         let externalClassesByScope = null;
@@ -333,7 +554,7 @@ export function createBrowserVisualProvider(options = {}) {
           assetDataUris,
           viewport.width,
           externalClassesByScope,
-          { externalClassValuesByScope, virtualHostScopes, mapSnapshots, videoSnapshots }
+          { externalClassValuesByScope, virtualHostScopes, mapSnapshots, videoSnapshots, fontScale }
         );
         const extraCss = testCase.injectVisualCss || '';
         const extraHtml = testCase.injectVisualHtml || '';
@@ -362,10 +583,28 @@ export function createBrowserVisualProvider(options = {}) {
         const deviceCss = `:root { --mp-safe-top: ${safeAreaInsets.top}px; --mp-safe-bottom: ${safeAreaInsets.bottom}px; }${
           colorScheme === 'dark' ? '\nhtml, body { background: #111111; color: #f1f5f9; }' : ''
         }${
-          fontScale !== 1 ? `\nhtml { font-size: ${Math.round(fontScale * 1000) / 10}%; } body { zoom: ${fontScale}; }` : ''
+          fontScale !== 1
+            ? `\nhtml { font-size: ${Math.round(fontScale * 16 * 10) / 10}px; --mp-font-scale: ${fontScale}; }`
+            : ''
         }`;
-        const styleText = `${WECHAT_BASE_STYLESHEET}\n${deviceCss}\n${pageCss}\n${compCss}\n${tabBarHtml ? 'page:not([data-sim-component]) { padding-bottom: 56px; }\n' : ''}${extraCss}`;
-        const bodyMarkup = `${htmlBody}${tabBarHtml}${extraHtml}`;
+        const liveNavTitle = typeof logicSession.navTitle === 'function' ? await logicSession.navTitle().catch(() => null) : null;
+        const navConfig = resolvePageNavConfig(virtualFiles, appWindow, route, liveNavTitle);
+        let menuRect = null;
+        try {
+          menuRect = logicSession.session?.getWx?.()?.getMenuButtonBoundingClientRect?.() || null;
+        } catch {
+          menuRect = null;
+        }
+        const { chromeHtml, paddingCss } = buildWeChatChromeOverlay({
+          navConfig,
+          menuRect,
+          safeTop: safeAreaInsets.top,
+          viewportWidth: viewport.width,
+          includeWeChatChrome
+        });
+        const baseCss = fontScale !== 1 ? scaleCssFontSizes(WECHAT_BASE_STYLESHEET, fontScale) : WECHAT_BASE_STYLESHEET;
+        const styleText = `${baseCss}\n${deviceCss}\n${pageCss}\n${compCss}\n${paddingCss}${tabBarHtml ? 'page:not([data-sim-component]) { padding-bottom: 56px; }\n' : ''}${extraCss}`;
+        const bodyMarkup = `${chromeHtml}${htmlBody}${tabBarHtml}${extraHtml}`;
         const safeRouteAttr = String(route || '').replace(/"/g, '&quot;');
         const fullHtml = `<!DOCTYPE html>
 <html lang="zh-CN" data-color-scheme="${colorScheme}" data-device="${deviceProfile?.id || 'default'}">
@@ -380,6 +619,16 @@ export function createBrowserVisualProvider(options = {}) {
         domDirty = false;
         if (!force && fullSyncKey === lastSyncedHtml) {
           return;
+        }
+        if ((pageCrashed || browserPage.isClosed?.()) && isBrowserAlive(browser)) {
+          try {
+            browserPage = await context.newPage();
+            attachPageCrashGuard(browserPage);
+            lastSyncedHtml = null;
+            domDirty = true;
+          } catch {
+            // Fall through if browser disconnected concurrently.
+          }
         }
         const canIncrementalPatch = lastSyncedHtml !== null && lastSyncedRoute === route;
         lastSyncedHtml = fullSyncKey;
@@ -504,15 +753,24 @@ export function createBrowserVisualProvider(options = {}) {
 
         // Capture real Chromium CSS layout geometry & image decode states for SelectorQuery + bindload feedback
         try {
-          latestDomGeometry = await captureBrowserDomGeometry(browserPage);
+          latestDomGeometry = await captureBrowserDomGeometry(browserPage, route);
         } catch {
           // ignore transient navigation errors
+        }
+        if (_selectorFlushDepth < 2 && sqController?.hasPending()) {
+          const flushed = sqController.flushPending();
+          if (flushed > 0) {
+            await new Promise((r) => setTimeout(r, 0));
+            domDirty = true;
+            await syncToBrowser({ force: true, _imageFeedbackDepth, _selectorFlushDepth: _selectorFlushDepth + 1 });
+            return;
+          }
         }
         if (_imageFeedbackDepth === 0 && latestDomGeometry?.images?.length > 0) {
           const firedCount = await dispatchBrowserImageEvents(logicSession, latestDomGeometry.images, dispatchedImageEvents);
           if (firedCount > 0) {
             domDirty = true;
-            await syncToBrowser({ force: true, _imageFeedbackDepth: 1 });
+            await syncToBrowser({ force: true, _imageFeedbackDepth: 1, _selectorFlushDepth });
           }
         }
       }
@@ -628,7 +886,7 @@ export function createBrowserVisualProvider(options = {}) {
       }
 
       const lazySync = Boolean(runtimeOptions.lazySync);
-      if (!lazySync) {
+      if (!lazySync || sqController?.hasPending()) {
         await syncToBrowser();
       }
 
@@ -655,6 +913,7 @@ export function createBrowserVisualProvider(options = {}) {
         async waitText(expected, timeoutMs) {
           const ok = await logicSession.waitText(expected, timeoutMs);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return ok;
         },
         async hasText(expected) { return logicSession.hasText(expected); },
@@ -663,30 +922,36 @@ export function createBrowserVisualProvider(options = {}) {
           const actionability = await assertActionable(step);
           await logicSession.tap(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
         },
         async longpress(step) {
           const actionability = await assertActionable(step);
           await logicSession.longpress(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
         },
         async trigger(step) {
           await logicSession.trigger(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async switchTab(step) {
           await logicSession.switchTab(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async back(step) {
           await logicSession.back(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async input(step) {
           const actionability = await assertActionable(step);
           await logicSession.input(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
         },
         async blur(step) {
@@ -697,11 +962,13 @@ export function createBrowserVisualProvider(options = {}) {
           const actionability = await assertActionable(step);
           await logicSession.change(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
         },
         async confirm(step) {
           await logicSession.confirm(step);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async scroll(step) {
           await logicSession.scroll(step);
@@ -714,15 +981,18 @@ export function createBrowserVisualProvider(options = {}) {
         async wait(ms) {
           await logicSession.wait(ms);
           domDirty = true;
+          if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async requestLog() { return logicSession.requestLog(); },
         async usedWxStubs() { return logicSession.usedWxStubs ? logicSession.usedWxStubs() : []; },
+        async usedBuiltInStubs() { return logicSession.usedBuiltInStubs ? logicSession.usedBuiltInStubs() : []; },
         async setDataTelemetry() { return logicSession.setDataTelemetry ? logicSession.setDataTelemetry() : []; },
         async runUxAudit(opts = {}) {
           domDirty = true;
           await syncToBrowser();
           const domAudit = await auditBrowserDomUx(browserPage, {
             ...opts,
+            viewportWidth: opts.viewportWidth ?? viewport.width,
             safeAreaBottom: opts.safeAreaBottom ?? safeAreaInsets.bottom ?? 0
           });
           const setDataLog = logicSession.setDataTelemetry ? await logicSession.setDataTelemetry() : [];
@@ -751,21 +1021,36 @@ export function createBrowserVisualProvider(options = {}) {
         async navTitle() { return logicSession.navTitle(); },
         async lastWxml() { return logicSession.lastWxml(); },
         async diagnostics() { return logicSession.diagnostics(); },
-        async screenshot(filePath) {
-          domDirty = true;
-          await syncToBrowser();
-          await fs.mkdir(path.dirname(filePath), { recursive: true });
-          await browserPage.screenshot({ path: filePath, fullPage: true });
-          const stat = await fs.stat(filePath);
-          return {
-            path: filePath,
-            bytes: stat.size,
-            viewport,
-            deviceScaleFactor,
-            device: deviceProfile?.id || null,
-            colorScheme,
-            fontFamily: '-apple-system, BlinkMacSystemFont, PingFang SC, Helvetica Neue, Arial, sans-serif'
-          };
+        async consoleLogs() { return typeof logicSession.consoleLogs === 'function' ? logicSession.consoleLogs() : []; },
+        async screenshot(filePath, opts = {}) {
+          const overrideChrome =
+            opts?.includeWeChatChrome !== undefined && Boolean(opts.includeWeChatChrome) !== wechatChrome;
+          if (overrideChrome) {
+            domDirty = true;
+            await syncToBrowser({ force: true, includeWeChatChrome: Boolean(opts.includeWeChatChrome) });
+          } else {
+            domDirty = true;
+            await syncToBrowser();
+          }
+          try {
+            await fs.mkdir(path.dirname(filePath), { recursive: true });
+            await browserPage.screenshot({ path: filePath, fullPage: true });
+            const stat = await fs.stat(filePath);
+            return {
+              path: filePath,
+              bytes: stat.size,
+              viewport,
+              deviceScaleFactor,
+              device: deviceProfile?.id || null,
+              colorScheme,
+              fontFamily: '-apple-system, BlinkMacSystemFont, PingFang SC, Helvetica Neue, Arial, sans-serif'
+            };
+          } finally {
+            if (overrideChrome) {
+              domDirty = true;
+              await syncToBrowser({ force: true, includeWeChatChrome: wechatChrome }).catch(() => {});
+            }
+          }
         },
         async elementScreenshot(step, filePath) {
           domDirty = true;
@@ -1010,9 +1295,10 @@ export function createBrowserVisualProvider(options = {}) {
           let browserErr = null;
           try {
             if (ownsBrowser) await browser.close();
-            else await context.close();
+            else if (isBrowserAlive(browser)) await context.close();
+            else await context.close().catch(() => {});
           } catch (err) {
-            browserErr = err;
+            if (isBrowserAlive(browser)) browserErr = err;
           }
           try {
             await logicSession.close();

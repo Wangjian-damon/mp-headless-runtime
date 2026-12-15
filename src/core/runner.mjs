@@ -6,7 +6,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { digestTree, sha256, stableJson, toCsv, serializeDiagnosticValue } from './evidence.mjs';
 import { validateContract, resolveContractDefaults, requiredCapabilityForOp, analyzeContractCapabilities } from './contract.mjs';
 import { normalizeTraceMode, parseShardSpec } from './config.mjs';
-import { analyzeArtifactRisk } from './risk-router.mjs';
+import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './risk-router.mjs';
+import { buildHandoffManifest } from './handoff.mjs';
 import { buildRecordedMocksFixture, buildMissingMockSuggestions, loadReplayMocks } from './network-mocks.mjs';
 import {
   collectSensitiveValues,
@@ -578,6 +579,7 @@ export function createTaskExecutor({
         caseResult.storageFinal = sanitizeStateForTrace(rawStorageSnap);
         caseResult.diagnostics = redactSensitiveData(await session.diagnostics(), 0, { maxDepth: 10, maxStringLength: 2000 });
         caseResult.wxApiStubsUsed = typeof session.usedWxStubs === 'function' ? await session.usedWxStubs() : [];
+        caseResult.builtInStubsUsed = typeof session.usedBuiltInStubs === 'function' ? await session.usedBuiltInStubs() : [];
         if (typeof session.pageDataSnapshot === 'function') {
           try {
             caseResult.pageDataFinal = sanitizeStateForTrace(await session.pageDataSnapshot());
@@ -717,6 +719,8 @@ export function createTaskExecutor({
             caseResult.networkLogs = redactNetworkLogs(rawNetworkLogs);
             caseResult.storageFinal = sanitizeStateForTrace(catchRawStorage);
             caseResult.diagnostics = redactSensitiveData(await session.diagnostics(), 0, { maxDepth: 10, maxStringLength: 2000 });
+            caseResult.wxApiStubsUsed = typeof session.usedWxStubs === 'function' ? await session.usedWxStubs().catch(() => []) : [];
+            caseResult.builtInStubsUsed = typeof session.usedBuiltInStubs === 'function' ? await session.usedBuiltInStubs().catch(() => []) : [];
             rawSetDataLog = typeof session.setDataTelemetry === 'function' ? await session.setDataTelemetry().catch(() => []) : [];
           } catch {
             // ignore secondary error
@@ -1115,7 +1119,10 @@ export async function runContract({
   }
 
   const artifactBefore = await digestTree(digestRoot);
-  const riskProfile = await analyzeArtifactRisk(root);
+  const [riskProfile, routeRiskProfile] = await Promise.all([
+    analyzeArtifactRisk(root),
+    analyzeArtifactRiskByRoute(root).catch(() => null)
+  ]);
   const runId = randomUUID();
   const dir = path.join(output, runId);
   await fs.mkdir(output, { recursive: true });
@@ -1286,6 +1293,19 @@ export async function runContract({
   const uniqueSentinels = [...new Set(runtimeIdentities.map((r) => r.sentinel).filter(Boolean))];
 
   const allWxStubs = [...new Set(results.flatMap((r) => r.wxApiStubsUsed || []))];
+  const allBuiltInStubs = [...new Set(results.flatMap((r) => r.builtInStubsUsed || []))];
+  const hybridSummary = typeof provider.getRoutingSummary === 'function' ? provider.getRoutingSummary() : null;
+  const handoff = buildHandoffManifest({
+    artifactRoot: root,
+    provider: provider.name,
+    evidenceLevel: provider.evidenceLevel,
+    riskProfile,
+    routeRiskProfile,
+    results,
+    wxApiStubsUsed: allWxStubs,
+    builtInStubHits: allBuiltInStubs,
+    hybridSummary
+  });
   const unmatchedRequestsSummary = buildMissingMockSuggestions(results);
   let recordedMocksOutput = null;
   if (recordMocksPath) {
@@ -1331,13 +1351,15 @@ export async function runContract({
     replayMocksUsed: Boolean(replayMocksPath),
     recordedMocks: recordedMocksOutput,
     wxApiStubsUsed: allWxStubs,
+    builtInStubHits: allBuiltInStubs,
     riskProfile,
+    handoff,
     device: provider.deviceProfile || null,
     uxSummary: summarizeRunUx(results),
     routeCoverage: runObservability?.routeCoverage || null,
     flowGraph: runObservability?.flowGraph || null,
     cpuProfileSummary: runObservability?.cpuProfileSummary || null,
-    hybridSummary: typeof provider.getRoutingSummary === 'function' ? provider.getRoutingSummary() : null,
+    hybridSummary,
     runtimeIdentity: {
       source: 'LIVE_APP_MODULE',
       expectedNonce: expectedRuntimeNonce,

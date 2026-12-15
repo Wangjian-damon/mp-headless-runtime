@@ -10,6 +10,7 @@
  */
 
 const BRIDGE_INSTALLED = Symbol.for('mp-headless-runtime.selectorQueryBridge.v12');
+const SQ_WRAPPER_INSTALLED = Symbol.for('mp-headless-runtime.selectorQueryCreateWrapper.v13');
 
 function normalizeTagForDom(tag) {
   const lower = String(tag || '').toLowerCase();
@@ -202,13 +203,19 @@ export async function patchBrowserDomInPlace(browserPage, { bodyHtml, styleText,
  * Captures real Chromium CSS layout geometry, image decode dimensions, and render-health signals
  * in one single Playwright evaluate round-trip.
  */
-export async function captureBrowserDomGeometry(browserPage) {
+export async function captureBrowserDomGeometry(browserPage, route = null) {
   const raw = await browserPage.evaluate(() => {
     const MAX_NODES = 4000;
     const vw = window.innerWidth || 375;
     const vh = window.innerHeight || 812;
+    const domRoute = document.body?.getAttribute('data-mp-route') || null;
     const all = Array.from(document.querySelectorAll('body *')).filter(
-      (el) => !el.closest('.mp-simulated-tabbar') && !el.closest('.mp-map-stage') && !el.closest('.mp-video-stage')
+      (el) =>
+        !el.closest('.mp-simulated-tabbar') &&
+        !el.closest('.mp-simulated-capsule') &&
+        !el.closest('.mp-simulated-navbar') &&
+        !el.closest('.mp-map-stage') &&
+        !el.closest('.mp-video-stage')
     );
 
     const elToIdx = new WeakMap();
@@ -346,6 +353,7 @@ export async function captureBrowserDomGeometry(browserPage) {
     }
 
     return {
+      route: domRoute,
       viewport: {
         width: vw,
         height: vh,
@@ -366,6 +374,8 @@ export async function captureBrowserDomGeometry(browserPage) {
   });
 
   // Pre-index class sets and domIdx map on the Node side for O(1) selector resolution
+  const normRoute = route ? String(route).replace(/^\/+/, '') : raw.route ? String(raw.route).replace(/^\/+/, '') : null;
+  raw.route = normRoute;
   const byDomIdx = new Map();
   for (const n of raw.nodes) {
     n._classSet = new Set(n.classes);
@@ -406,64 +416,196 @@ function overlayFieldsFromDomNode(baseItem, domNode, fields = {}) {
   return next;
 }
 
+function needsGeometryFields(requests = []) {
+  return requests.some((req) => {
+    const f = req?.fields || {};
+    return Boolean(f.rect || f.size || f.scrollOffset || (Array.isArray(f.computedStyle) && f.computedStyle.length > 0));
+  });
+}
+
+function activeSessionRoute(session) {
+  try {
+    const pages = session.getCurrentPages?.() || [];
+    const top = pages[pages.length - 1];
+    return top?.route ? String(top.route).replace(/^\/+/, '') : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Wraps `session.executeSelectorQuery` on a live simulator session instance (never modifying `node_modules`)
- * so mini-program `wx.createSelectorQuery().select(...).boundingClientRect()` receives real Chromium layout.
+ * Wraps `session.executeSelectorQuery` and `wx.createSelectorQuery` on a live simulator
+ * session instance (never modifying `node_modules`) so mini-program
+ * `wx.createSelectorQuery().select(...).boundingClientRect()` receives real Chromium layout
+ * even during initial `Page.onReady()` and post-navigation `onReady()` lifecycles.
  */
 export function installSelectorQueryGeometryBridge(session, getLatestGeometry) {
-  if (!session || typeof session.executeSelectorQuery !== 'function' || session[BRIDGE_INSTALLED]) {
-    return;
+  if (!session || typeof session.executeSelectorQuery !== 'function') {
+    return { hasPending: () => false, flushPending: () => 0 };
   }
-  const origExecute = session.executeSelectorQuery.bind(session);
-  session.executeSelectorQuery = function bridgedExecuteSelectorQuery(requests, scope) {
-    const baseResults = origExecute(requests, scope);
-    const geom = typeof getLatestGeometry === 'function' ? getLatestGeometry() : null;
-    if (!geom || !Array.isArray(requests) || !Array.isArray(baseResults)) {
-      return baseResults;
-    }
-
-    let scopeId = null;
-    if (scope && scope !== session.currentPageInstance) {
-      try {
-        scopeId = typeof session.getComponentScopeId === 'function' ? session.getComponentScopeId(scope) : null;
-      } catch {
-        scopeId = null;
+  if (!session[BRIDGE_INSTALLED]) {
+    const origExecute = session.executeSelectorQuery.bind(session);
+    session.executeSelectorQuery = function bridgedExecuteSelectorQuery(requests, scope) {
+      const baseResults = origExecute(requests, scope);
+      const geom = typeof getLatestGeometry === 'function' ? getLatestGeometry() : null;
+      if (!geom || !Array.isArray(requests) || !Array.isArray(baseResults)) {
+        return baseResults;
       }
-    }
 
-    return requests.map((req, idx) => {
-      const base = baseResults[idx];
-      if (!req || base == null) return base;
-      const fields = req.fields || {};
+      let scopeId = null;
+      if (scope && scope !== session.currentPageInstance) {
+        try {
+          scopeId = typeof session.getComponentScopeId === 'function' ? session.getComponentScopeId(scope) : null;
+        } catch {
+          scopeId = null;
+        }
+      }
 
-      if (req.target === 'viewport') {
-        if (fields.scrollOffset && geom.viewport && typeof base === 'object') {
-          return {
-            ...base,
-            scrollLeft: geom.viewport.scrollLeft,
-            scrollTop: geom.viewport.scrollTop
-          };
+      return requests.map((req, idx) => {
+        const base = baseResults[idx];
+        if (!req || base == null) return base;
+        const fields = req.fields || {};
+
+        if (req.target === 'viewport') {
+          if (fields.scrollOffset && geom.viewport && typeof base === 'object') {
+            return {
+              ...base,
+              scrollLeft: geom.viewport.scrollLeft,
+              scrollTop: geom.viewport.scrollTop
+            };
+          }
+          return base;
+        }
+
+        if (!fields.rect && !fields.size && !fields.scrollOffset && !Array.isArray(fields.computedStyle)) {
+          return base;
+        }
+
+        const domMatches = matchGeometryNodes(geom, req.selector, scopeId);
+        if (domMatches.length === 0) return base;
+
+        if (req.single) {
+          return overlayFieldsFromDomNode(base, domMatches[0], fields);
+        }
+        if (Array.isArray(base)) {
+          return base.map((item, i) => overlayFieldsFromDomNode(item, domMatches[i] || domMatches[0], fields));
         }
         return base;
-      }
+      });
+    };
+    Object.defineProperty(session, BRIDGE_INSTALLED, { value: true });
+  }
 
-      if (!fields.rect && !fields.size && !fields.scrollOffset && !Array.isArray(fields.computedStyle)) {
-        return base;
+  const pendingQueries = [];
+  const wx = typeof session.getWx === 'function' ? session.getWx() : session.moduleLoader?.wx;
+  if (wx && typeof wx.createSelectorQuery === 'function' && !wx[SQ_WRAPPER_INSTALLED]) {
+    const invokeNextTick = (fn) => {
+      if (typeof wx.nextTick === 'function') {
+        wx.nextTick(fn);
+      } else {
+        setTimeout(fn, 0);
       }
+    };
 
-      const domMatches = matchGeometryNodes(geom, req.selector, scopeId);
-      if (domMatches.length === 0) return base;
+    wx.createSelectorQuery = () => {
+      const requests = [];
+      let scope;
+      const callbacks = [];
+      let query;
 
-      if (req.single) {
-        return overlayFieldsFromDomNode(base, domMatches[0], fields);
+      const createNode = (target, selector, single = true) => ({
+        boundingClientRect: (callback) => {
+          requests.push({ fields: { rect: true, size: true }, selector, single, target });
+          callbacks.push(callback);
+          return query;
+        },
+        fields: (fields, callback) => {
+          requests.push({ fields: { ...(fields || {}) }, selector, single, target });
+          callbacks.push(callback);
+          return query;
+        },
+        node: (callback) => {
+          requests.push({ fields: { node: true }, selector, single, target });
+          callbacks.push(callback);
+          return query;
+        },
+        scrollOffset: (callback) => {
+          requests.push({ fields: { scrollOffset: true }, selector, single, target });
+          callbacks.push(callback);
+          return query;
+        }
+      });
+
+      query = {
+        exec: (callback) => {
+          const queuedRequests = [...requests];
+          const queuedCallbacks = [...callbacks];
+          const geom = typeof getLatestGeometry === 'function' ? getLatestGeometry() : null;
+          const curRoute = activeSessionRoute(session);
+          const geomMatchesRoute = Boolean(geom && (!geom.route || !curRoute || geom.route === curRoute));
+          const requiresDomGeom = needsGeometryFields(queuedRequests);
+
+          const immediate = session.executeSelectorQuery(queuedRequests, scope);
+          if (!requiresDomGeom || geomMatchesRoute) {
+            invokeNextTick(() => {
+              if (session.isClosed) return;
+              for (const [index, item] of immediate.entries()) {
+                queuedCallbacks[index]?.(item);
+              }
+              callback?.(immediate);
+            });
+            return immediate;
+          }
+
+          pendingQueries.push({
+            requests: queuedRequests,
+            callbacks: queuedCallbacks,
+            execCallback: callback,
+            scope,
+            route: curRoute
+          });
+          return immediate;
+        },
+        in: (component) => {
+          scope = component;
+          return query;
+        },
+        select: (selector) => createNode('selector', selector, true),
+        selectAll: (selector) => createNode('selector', selector, false),
+        selectViewport: () => createNode('viewport', undefined, true)
+      };
+
+      return query;
+    };
+    Object.defineProperty(wx, SQ_WRAPPER_INSTALLED, { value: true });
+  }
+
+  return {
+    hasPending() {
+      return pendingQueries.length > 0;
+    },
+    flushPending() {
+      if (pendingQueries.length === 0 || session.isClosed) return 0;
+      const geom = typeof getLatestGeometry === 'function' ? getLatestGeometry() : null;
+      if (!geom) return 0;
+
+      const batch = pendingQueries.splice(0, pendingQueries.length);
+      let flushed = 0;
+      for (const item of batch) {
+        if (item.route && geom.route && item.route !== geom.route) {
+          pendingQueries.push(item);
+          continue;
+        }
+        const result = session.executeSelectorQuery(item.requests, item.scope);
+        for (const [index, val] of result.entries()) {
+          item.callbacks[index]?.(val);
+        }
+        item.execCallback?.(result);
+        flushed += 1;
       }
-      if (Array.isArray(base)) {
-        return base.map((item, i) => overlayFieldsFromDomNode(item, domMatches[i] || domMatches[0], fields));
-      }
-      return base;
-    });
+      return flushed;
+    }
   };
-  Object.defineProperty(session, BRIDGE_INSTALLED, { value: true });
 }
 
 /**

@@ -9,6 +9,9 @@ import { createBrowserVisualProvider } from './providers/browser-visual.mjs';
 import { createOfficialIdeProvider, probeWeChatDevTools } from './providers/official-ide.mjs';
 import { createHybridProvider, matchOfficialRoutePattern, assessHeadlessRenderHealth } from './providers/hybrid.mjs';
 import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './core/risk-router.mjs';
+import { buildHandoffManifest } from './core/handoff.mjs';
+import { exportHandoffPackage, mergeHandoffRun } from './core/handoff-workflow.mjs';
+import { computeArtifactFingerprint } from './core/artifact-fingerprint.mjs';
 import { WECHAT_DEVICE_PRESETS, resolveDeviceProfile, listDevicePresets } from './core/devices.mjs';
 import { runDeviceMatrix, generateDeviceMatrixHtml } from './core/device-matrix.mjs';
 import { auditBrowserDomUx, buildUxScorecard, computeStateDiff } from './core/ux-audit.mjs';
@@ -56,6 +59,10 @@ export {
   assessHeadlessRenderHealth,
   analyzeArtifactRisk,
   analyzeArtifactRiskByRoute,
+  buildHandoffManifest,
+  exportHandoffPackage,
+  mergeHandoffRun,
+  computeArtifactFingerprint,
   WECHAT_DEVICE_PRESETS,
   resolveDeviceProfile,
   listDevicePresets,

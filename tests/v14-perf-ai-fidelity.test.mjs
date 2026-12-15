@@ -141,12 +141,13 @@ test('v0.14 Pillar 2: MCP warm pool, scoped snapshot (withinRef), semantic diff 
   const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mp-v14-mcp-out-'));
   const toolset = createMcpToolset();
   try {
-    // Verify 13 MCP tools including mp_diagnose, mp_export_contract, and mp_ux_audit
+    // Verify 14 MCP tools including mp_reload, mp_diagnose, mp_export_contract, and mp_ux_audit
     const toolNames = toolset.toolDefinitions.map((t) => t.name);
+    assert.ok(toolNames.includes('mp_reload'));
     assert.ok(toolNames.includes('mp_diagnose'));
     assert.ok(toolNames.includes('mp_export_contract'));
     assert.ok(toolNames.includes('mp_ux_audit'));
-    assert.equal(toolNames.length, 13);
+    assert.equal(toolNames.length, 14);
 
     // Unit verify diffSemanticSnapshots
     const d = diffSemanticSnapshots(

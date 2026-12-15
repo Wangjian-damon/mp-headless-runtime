@@ -131,7 +131,7 @@ test('v100-2: Official MCP Registry server.json parity & modern MCP protocol ver
   assert.equal(reply.result?.serverInfo?.version, pkg.version);
 });
 
-test('v100-3: v1.0.0 public SDK, test runner, and 13-tool MCP API stability contract', async () => {
+test('v100-3: v1.0.0 public SDK, test runner, and 14-tool MCP API stability contract', async () => {
   const requiredSdkExports = [
     'defineConfig',
     'createSuite',
@@ -188,6 +188,7 @@ test('v100-3: v1.0.0 public SDK, test runner, and 13-tool MCP API stability cont
     'mp_launch',
     'mp_mock',
     'mp_network',
+    'mp_reload',
     'mp_screenshot',
     'mp_snapshot',
     'mp_ux_audit',

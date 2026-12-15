@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { MiniProgramScreen } from './simulator-adapter.mjs';
 import { prepareArtifactForSimulator, resolveMiniprogramRootReadOnly } from './artifact-resolver.mjs';
+import { parseJsonLenient } from './json-lenient.mjs';
 import { launchWithFidelity } from './fidelity-shims.mjs';
 import { analyzeArtifactRisk, scanArtifactWxApiGaps } from './risk-router.mjs';
 import { redactUrl } from './redaction.mjs';
@@ -139,7 +140,7 @@ export async function initMiniProgramProject({
   const miniprogramRoot = resolved.miniprogramRoot;
   const detectedStack = await detectFrameworkStack(miniprogramRoot, stackHint);
 
-  const appJson = JSON.parse(await fs.readFile(path.join(miniprogramRoot, 'app.json'), 'utf8'));
+  const appJson = parseJsonLenient(await fs.readFile(path.join(miniprogramRoot, 'app.json'), 'utf8'));
   const pages = (appJson.pages || []).map((p) => `/${String(p).replace(/^\/+/, '')}`);
   const subpackages = (appJson.subpackages || appJson.subPackages || []).flatMap((sp) =>
     (sp.pages || []).map((p) => `/${sp.root.replace(/^\/+|\/+$/g, '')}/${String(p).replace(/^\/+/, '')}`)

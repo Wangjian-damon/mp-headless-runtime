@@ -60,9 +60,11 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
   const minContrastLarge = options.minContrastLarge ?? 3.0;
   const minFontSizePx = options.minFontSizePx ?? 11;
   const safeAreaBottom = options.safeAreaBottom ?? 0;
+  const configuredViewportWidth =
+    typeof options.viewportWidth === 'number' && options.viewportWidth > 0 ? options.viewportWidth : 0;
 
   return browserPage.evaluate(
-    ({ minTap, severeTap, minCR, minCRLarge, minFont, safeBottom }) => {
+    ({ minTap, severeTap, minCR, minCRLarge, minFont, safeBottom, configuredVw }) => {
       function parseRgba(str) {
         if (!str || str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
         const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i.exec(str);
@@ -134,16 +136,75 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
       }
       function isVisible(el, cs, r) {
         if (el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')) return false;
-        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+        if (cs.display === 'none' || cs.display === 'contents' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
         if (r.width <= 0 || r.height <= 0) return false;
         return true;
       }
+      function isClippedByInViewportAncestor(el, viewportW) {
+        let cur = el.parentElement;
+        while (cur && cur !== document.documentElement) {
+          const pCs = window.getComputedStyle(cur);
+          const ox = pCs.overflowX;
+          const ov = pCs.overflow;
+          if (
+            ox === 'hidden' || ox === 'clip' || ox === 'auto' || ox === 'scroll' ||
+            ov === 'hidden' || ov === 'clip' || ov === 'auto' || ov === 'scroll'
+          ) {
+            const pr = cur.getBoundingClientRect();
+            if (pr.right <= viewportW + 2) return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+      function hasNonFlatBackground(el, rect) {
+        let cur = el;
+        let opaqueSurface = null;
+        while (cur && cur.nodeType === 1) {
+          const curCs = window.getComputedStyle(cur);
+          if (curCs.backgroundImage && curCs.backgroundImage !== 'none') return true;
+          const bdFilter = curCs.backdropFilter || curCs.webkitBackdropFilter;
+          if (bdFilter && bdFilter !== 'none') return true;
+          const bgCol = parseRgba(curCs.backgroundColor);
+          if (bgCol && bgCol.a >= 0.99) {
+            opaqueSurface = cur;
+            break;
+          }
+          if (cur === document.body) break;
+          cur = cur.parentElement;
+        }
+        const surfaceRoot = opaqueSurface || document.body;
+        const rArea = Math.max(1, rect.width * rect.height);
+        const mediaEls = surfaceRoot.querySelectorAll('img, canvas, svg, mp-video');
+        for (const m of mediaEls) {
+          if (m === el || m.contains(el) || el.contains(m)) continue;
+          const mcs = window.getComputedStyle(m);
+          if (mcs.display === 'none' || mcs.visibility === 'hidden' || Number(mcs.opacity) === 0) continue;
+          const mr = m.getBoundingClientRect();
+          if (mr.width <= 0 || mr.height <= 0) continue;
+          const ix = Math.max(0, Math.min(rect.right, mr.right) - Math.max(rect.left, mr.left));
+          const iy = Math.max(0, Math.min(rect.bottom, mr.bottom) - Math.max(rect.top, mr.top));
+          if ((ix * iy) / rArea >= 0.5) return true;
+        }
+        return false;
+      }
 
       const issues = [];
-      const vw = window.innerWidth;
+      const docClientW = document.documentElement?.clientWidth || 0;
+      const vw =
+        configuredVw > 0
+          ? Math.min(window.innerWidth || configuredVw, configuredVw)
+          : docClientW > 0
+          ? Math.min(window.innerWidth || docClientW, docClientW)
+          : window.innerWidth;
       const vh = window.innerHeight;
       const allEls = Array.from(document.querySelectorAll('body *')).filter(
-        (el) => !el.closest('.mp-simulated-tabbar') && !el.closest('.mp-map-stage') && !el.closest('.mp-video-stage')
+        (el) =>
+          !el.closest('.mp-simulated-tabbar') &&
+          !el.closest('.mp-simulated-capsule') &&
+          !el.closest('.mp-simulated-navbar') &&
+          !el.closest('.mp-map-stage') &&
+          !el.closest('.mp-video-stage')
       );
 
       let checkedInteractive = 0;
@@ -152,6 +213,8 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
 
       const tabBarEl = document.querySelector('.mp-simulated-tabbar');
       const tabBarTop = tabBarEl ? tabBarEl.getBoundingClientRect().top : vh;
+      const capsuleEl = document.querySelector('.mp-simulated-capsule');
+      const capsuleRect = capsuleEl ? capsuleEl.getBoundingClientRect() : null;
 
       for (const el of allEls) {
         const cs = window.getComputedStyle(el);
@@ -162,7 +225,7 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
         const txt = (el.textContent || '').trim().slice(0, 32);
 
         // 1. Horizontal overflow
-        if (r.right > vw + 2 && !el.closest('scroll-view[scroll-x]')) {
+        if (r.right > vw + 2 && !el.closest('scroll-view[scroll-x]') && !isClippedByInViewportAncestor(el, vw)) {
           issues.push({
             rule: 'horizontal-overflow',
             category: 'layout',
@@ -185,7 +248,10 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
           tag === 'switch' ||
           el.hasAttribute('data-sim-tap') ||
           el.hasAttribute('bindtap') ||
-          el.hasAttribute('catchtap');
+          el.hasAttribute('bind:tap') ||
+          el.hasAttribute('catchtap') ||
+          el.hasAttribute('catch:tap') ||
+          el.hasAttribute('data-mp-tap-handler');
 
         const clsStr = typeof el.className === 'string' ? el.className : '';
         const isDisabledEl =
@@ -279,7 +345,8 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
 
           const fgRaw = parseRgba(cs.color);
           // WCAG 2.1 SC 1.4.3 exempts incidental text (disabled controls & placeholder hints)
-          if (fgRaw && fgRaw.a > 0 && !isDisabledEl && !isPlaceholderEl) {
+          // and avoids false positives when text sits directly on non-flat images / CSS gradients.
+          if (fgRaw && fgRaw.a > 0 && !isDisabledEl && !isPlaceholderEl && !hasNonFlatBackground(el, r)) {
             const bg = effectiveBg(el);
             const fg = fgRaw.a < 1 ? blendOver(fgRaw, bg) : fgRaw;
             const cr = Math.round(contrastRatio(fg, bg) * 100) / 100;
@@ -297,6 +364,37 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
                 metrics: { contrastRatio: cr, required, color: cs.color, background: `rgb(${Math.round(bg.r)},${Math.round(bg.g)},${Math.round(bg.b)})` }
               });
             }
+          }
+        }
+
+        const cr =
+          capsuleRect &&
+          capsuleRect.width > 0 &&
+          capsuleRect.height > 0 &&
+          (isInteractive || (directText.length > 0 && r.top < capsuleRect.bottom + 4))
+            ? capsuleRect
+            : null;
+        if (cr) {
+          const ix = Math.max(0, Math.min(r.right, cr.right) - Math.max(r.left, cr.left));
+          const iy = Math.max(0, Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top));
+          const overlapRatio =
+            (ix * iy) / Math.max(1, Math.min(r.width * r.height, cr.width * cr.height));
+          if (ix >= 6 && iy >= 6 && overlapRatio >= 0.25) {
+            issues.push({
+              rule: 'capsule-overlap',
+              category: 'layout',
+              severity: 'warning',
+              selector: sel,
+              text: directText.slice(0, 30) || txt,
+              rect: toRect(r),
+              message: `自定义导航栏场景下元素「${directText.slice(0, 20) || txt || sel}」与右上角微信胶囊重叠（${Math.round(ix)}×${Math.round(iy)}px）`,
+              suggestion: '使用 wx.getMenuButtonBoundingClientRect() 对齐右上角胶囊区域并避让。',
+              metrics: {
+                overlapWidth: Math.round(ix),
+                overlapHeight: Math.round(iy),
+                capsuleRect: toRect(cr)
+              }
+            });
           }
         }
 
@@ -353,9 +451,28 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
       minCR: minContrastNormal,
       minCRLarge: minContrastLarge,
       minFont: minFontSizePx,
-      safeBottom: safeAreaBottom
+      safeBottom: safeAreaBottom,
+      configuredVw: configuredViewportWidth
     }
   );
+}
+
+const LEGACY_RULE_ALIASES = {
+  'tap-target-too-small': 'tap-target-size',
+  'tiny-font': 'small-font'
+};
+
+export function normalizeIgnoreRules(ignoreRules) {
+  const out = new Set();
+  for (const raw of Array.isArray(ignoreRules) ? ignoreRules : []) {
+    if (!raw) continue;
+    const key = String(raw).trim();
+    out.add(key);
+    if (LEGACY_RULE_ALIASES[key]) {
+      out.add(LEGACY_RULE_ALIASES[key]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -371,7 +488,7 @@ export function buildUxScorecard({
   routeWxmlBindings = null,
   options = {}
 } = {}) {
-  const ignoreSet = new Set(Array.isArray(options.ignoreRules) ? options.ignoreRules : []);
+  const ignoreSet = normalizeIgnoreRules(options.ignoreRules);
   const maxSetDataBytes = options.maxSetDataBytes ?? 256 * 1024; // WeChat 256KB single setData warning threshold
   const maxBurstCalls = options.maxSetDataBurst ?? 12;
   const slowInteractionMs = options.slowInteractionMs ?? 500;

@@ -79,6 +79,14 @@ export async function formatStickyPrComment(
     : 'Not run';
 
   const perfCount = aiSummary?.perfAudit?.totalWarnings ?? gate.summary?.qualityThresholds?.failOnPerfWarnings?.count ?? 0;
+  const handoffSum = manifest.handoff?.summary || null;
+  const handoffText = handoffSum
+    ? handoffSum.requiredCount > 0
+      ? `🤝 **${handoffSum.requiredCount} required**${handoffSum.advisoryCount > 0 ? ` · ${handoffSum.advisoryCount} advisory` : ''}`
+      : handoffSum.advisoryCount > 0
+      ? `ℹ️ ${handoffSum.advisoryCount} advisory`
+      : '✅ None (100% headless-covered)'
+    : 'N/A';
   const snapText =
     snapshots.total > 0
       ? snapshots.needsReview > 0
@@ -98,6 +106,7 @@ export async function formatStickyPrComment(
     `| **UX Scorecard** | **${uxText}** |`,
     `| **Perf Audits** | ${perfCount > 0 ? `⚠️ **${perfCount}** warning(s)` : '✅ 0 warnings'} |`,
     `| **Visual Snapshots** | ${snapText} |`,
+    ...(handoffSum ? [`| **Handoff Required** | ${handoffText} |`] : []),
     `| **Duration / Device** | **${durationSec}s**${manifest.device?.label ? ` · ${mdCell(manifest.device.label)}` : ''} |`
   ];
 
@@ -170,6 +179,25 @@ export async function formatStickyPrComment(
       '```',
       '</details>'
     );
+  }
+
+  // Collapsible Handoff items (official-ide / real-device boundary)
+  const handoffItems = Array.isArray(manifest.handoff?.handoffRequired) ? manifest.handoff.handoffRequired : [];
+  if (handoffItems.length > 0) {
+    lines.push(
+      '',
+      `<details${handoffSum?.requiredCount > 0 ? ' open' : ''}><summary><strong>🤝 Handoff Required (Official IDE / Real Device) (${handoffItems.length})</strong></summary>`,
+      '',
+      '| Route | Category | Severity | Reasons | Target | Suggested Command |',
+      '|---|---|---|---|---|---|'
+    );
+    for (const h of handoffItems.slice(0, 15)) {
+      const reasonsStr = (h.reasons || []).slice(0, 3).map((x) => mdCell(x)).join(', ');
+      lines.push(
+        `| \`${mdCell(h.route || 'global')}\` | \`${mdCell(h.category)}\` | \`${mdCell(h.severity)}\` | ${reasonsStr} | \`${mdCell(h.target)}\` | \`${mdCell(h.suggestedCommand || '')}\` |`
+      );
+    }
+    lines.push('', '</details>');
   }
 
   // Collapsible AI suggested coverage tests

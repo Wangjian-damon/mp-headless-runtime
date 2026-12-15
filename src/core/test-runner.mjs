@@ -8,7 +8,8 @@ import * as nodeModule from 'node:module';
 import { digestTree, sha256, stableJson, toCsv, serializeDiagnosticValue } from './evidence.mjs';
 import { validateContract, requiredCapabilityForOp, analyzeContractCapabilities } from './contract.mjs';
 import { normalizeTraceMode, parseShardSpec } from './config.mjs';
-import { analyzeArtifactRisk } from './risk-router.mjs';
+import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './risk-router.mjs';
+import { buildHandoffManifest } from './handoff.mjs';
 import { buildMissingMockSuggestions, loadReplayMocks } from './network-mocks.mjs';
 import {
   collectSensitiveValues,
@@ -478,7 +479,7 @@ async function importSpecFile(absPath, stamp) {
 
   const caps = activeProvider.capabilities();
   const artifactBefore = await digestTree(digestRoot);
-  const riskProfile = await analyzeArtifactRisk(root);
+  const [riskProfile, routeRiskProfile] = await Promise.all([analyzeArtifactRisk(root), analyzeArtifactRiskByRoute(root).catch(() => null)]);
   const runId = randomUUID();
   const dir = path.join(output, runId);
   await fs.mkdir(output, { recursive: true });
@@ -1137,6 +1138,10 @@ async function importSpecFile(absPath, stamp) {
               } catch {
                 // ignore
               }
+              try {
+                caseResult.wxApiStubsUsed = (await ctx.session.usedWxStubs?.().catch(() => [])) ?? [];
+                caseResult.builtInStubsUsed = (await ctx.session.usedBuiltInStubs?.().catch(() => [])) ?? [];
+              } catch {}
               if (caseResult.status !== 'PASS') {
                 try {
                   const snippet = await ctx.session.wxmlSnippet();
@@ -1417,8 +1422,10 @@ async function importSpecFile(absPath, stamp) {
     allowHosts,
     replayMocksUsed: Boolean(replayMocksPath),
     recordedMocks: null,
-    wxApiStubsUsed: [],
+    wxApiStubsUsed: [...new Set(results.flatMap((r) => r.wxApiStubsUsed || []))],
+    builtInStubHits: [...new Set(results.flatMap((r) => r.builtInStubsUsed || []))],
     riskProfile,
+    handoff: buildHandoffManifest({ artifactRoot: root, provider: activeProvider.name, evidenceLevel: activeProvider.evidenceLevel, riskProfile, routeRiskProfile, results, hybridSummary: typeof activeProvider.getRoutingSummary === 'function' ? activeProvider.getRoutingSummary() : null }),
     device: activeProvider.deviceProfile || null,
     uxSummary: summarizeRunUx(results),
     routeCoverage: runObs.routeCoverage,

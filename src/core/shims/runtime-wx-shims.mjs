@@ -5,6 +5,11 @@ import {
   syncTaroComponentHostIds,
   normalizeUniAppRenderedTree
 } from './framework-shims.mjs';
+import {
+  patchComponentInstanceFidelity,
+  syncSessionEventFidelity,
+  installSessionEventDispatchFidelity
+} from './event-fidelity-shim.mjs';
 
 const DEFAULT_SYSTEM_INFO_BASELINE = {
   SDKVersion: '3.5.8',
@@ -25,7 +30,30 @@ const DEFAULT_SYSTEM_INFO_BASELINE = {
  */
 export function installRuntimeFidelityShims(session, { systemInfo = null } = {}) {
   ensureNodeHandleTriggerFidelity();
-  installUniAppVmGlobalsShim(session);
+  installUniAppVmGlobalsShim(session, {
+    onComponentLifecycle: (inst) => {
+      if (inst && typeof inst === 'object' && typeof inst.selectOwnerComponent === 'function') {
+        patchComponentInstanceFidelity(session, inst);
+      }
+    }
+  });
+
+  if (!Array.isArray(session.__mpConsoleLogs)) {
+    session.__mpConsoleLogs = [];
+  }
+  if (typeof session.on === 'function' && !session.__mpConsolePatched) {
+    session.on('console', (entry) => {
+      if (session.__mpConsoleLogs.length >= 200) {
+        session.__mpConsoleLogs.shift();
+      }
+      session.__mpConsoleLogs.push({
+        at: new Date().toISOString(),
+        level: entry?.level || 'log',
+        args: Array.isArray(entry?.args) ? entry.args : []
+      });
+    });
+    session.__mpConsolePatched = true;
+  }
 
   // P0-1 + v0.13.1 render memoization:
   // Sync Taro uid/sid onto componentScope.id & hostId on renderCurrentPage() and selectComponentsWithin(),
@@ -42,6 +70,7 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       cachedRender = null;
     };
     session.__bumpRenderEpoch = bumpRenderEpoch;
+    installSessionEventDispatchFidelity(session);
 
     for (const mutator of [
       'requestRender',
@@ -90,6 +119,7 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       const rendered = origRenderCurrentPage(...args);
       syncTaroComponentHostIds(session, rendered);
       normalizeUniAppRenderedTree(session, rendered);
+      syncSessionEventFidelity(session, rendered);
       const nextCompCount = session.componentCache instanceof Map ? session.componentCache.size : -1;
       if (
         args.length === 0 &&
@@ -164,6 +194,26 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
 
   const wx = typeof session.getWx === 'function' ? session.getWx() : session.moduleLoader?.wx;
   if (!wx) return;
+  if (!session.__mpBuiltInStubHits) {
+    session.__mpBuiltInStubHits = new Set();
+  }
+  const HANDOFF_RELEVANT_BUILT_IN_STUBS = new Set([
+    'getUserProfile',
+    'getUserInfo',
+    'authorize',
+    'checkSession',
+    'requirePrivacyAuthorize',
+    'makePhoneCall',
+    'previewMedia',
+    'getExtConfig',
+    'getExtConfigSync',
+    'getNetworkType'
+  ]);
+  const recordBuiltInStubHit = (apiName) => {
+    if (HANDOFF_RELEVANT_BUILT_IN_STUBS.has(apiName)) {
+      session.__mpBuiltInStubHits.add(apiName);
+    }
+  };
 
   // P1-1: WeChat real-device behavior: getStorageSync returns "" for non-existent keys (not undefined)
   if (typeof wx.getStorageSync === 'function' && !wx.__getStorageSyncPatched) {
@@ -241,6 +291,7 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
 
   // v0.13.1: Additional benign WeChat startup / device / telemetry APIs (supports both callback and Promise styles)
   const invokeAsyncWxDefault = (apiName, buildPayload, option) => {
+    recordBuiltInStubHit(apiName);
     const hasCallback =
       option &&
       typeof option === 'object' &&
@@ -317,7 +368,10 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     }
   }
   if (typeof wx.getExtConfigSync !== 'function') {
-    wx.getExtConfigSync = () => ({});
+    wx.getExtConfigSync = () => {
+      recordBuiltInStubHit('getExtConfigSync');
+      return {};
+    };
   }
   if (typeof wx.getExtConfig !== 'function') {
     wx.getExtConfig = (option) => invokeAsyncWxDefault('getExtConfig', () => ({ extConfig: {} }), option);

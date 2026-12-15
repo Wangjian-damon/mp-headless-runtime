@@ -37,6 +37,7 @@ import {
   approveVisualSnapshots
 } from './core/snapshots.mjs';
 import { formatStickyPrComment, upsertGitHubPrComment } from './core/pr-comment.mjs';
+import { exportHandoffPackage, mergeHandoffRun } from './core/handoff-workflow.mjs';
 
 // P1-4: Keep process.stdout strictly reserved for machine-parseable CLI JSON/Markdown output.
 // Any console.log/info/debug/warn emitted by loaded mini-program code goes cleanly to stderr.
@@ -53,7 +54,7 @@ function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   let subcmd = null;
   let startIdx = 0;
-  if (cmd === 'snapshots' && rest[0] && !rest[0].startsWith('-')) {
+  if ((cmd === 'snapshots' || cmd === 'handoff') && rest[0] && !rest[0].startsWith('-')) {
     subcmd = rest[0];
     startIdx = 1;
   }
@@ -1096,7 +1097,54 @@ async function main() {
       return;
     }
 
-    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
+    if (cmd === 'handoff') {
+      const action = subcmd || 'export';
+      if (action === 'merge') {
+        if (!opts.headless || !opts.official) {
+          throw new Error('handoff merge requires --headless RUN_DIR and --official RUN_DIR');
+        }
+        const gateOpts = {
+          requireRuntimeIdentity: Boolean(opts['require-identity']),
+          expectedNonce: opts['expected-nonce'] || null,
+          strictMocks: Boolean(opts['strict-mocks']),
+          enforceRiskRouting: Boolean(opts['enforce-risk-routing']),
+          failOnFlaky: Boolean(opts['fail-on-flaky']),
+          ...extractQualityGateOpts(opts)
+        };
+        const merged = await mergeHandoffRun({
+          headlessRunDir: opts.headless,
+          officialRunDir: opts.official,
+          outDir: opts.out || 'runs',
+          gateOptions: gateOpts
+        });
+        writeCliOutput(
+          stableJson({
+            ok: Boolean(merged.gate.ok && merged.releasePolicy.ok),
+            dir: merged.dir,
+            runId: merged.runId,
+            evidenceLevel: merged.manifest.evidenceLevel,
+            hybridSummary: merged.manifest.hybridSummary,
+            handoff: merged.manifest.handoff,
+            gate: merged.gate,
+            releasePolicy: merged.releasePolicy,
+            htmlReport: merged.htmlReport,
+            aiSummaryPath: merged.aiSummaryPath
+          })
+        );
+        process.exitCode = merged.gate.ok && merged.releasePolicy.ok ? 0 : 1;
+        return;
+      }
+      if (action === 'export') {
+        if (!opts.run) throw new Error('handoff requires --run DIR');
+        const exported = await exportHandoffPackage(opts.run, { outDir: opts.out || null });
+        writeCliOutput(stableJson({ ok: true, ...exported }));
+        process.exitCode = 0;
+        return;
+      }
+      throw new Error(`unknown handoff action: ${action} (expected export | merge)`);
+    }
+
+    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | handoff [export] --run DIR [--out DIR] | handoff merge --headless DIR --official DIR [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
   } catch (err) {
     console.error(`BLOCKED: ${err.message}`);
     process.exitCode = 2;

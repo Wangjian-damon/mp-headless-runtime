@@ -337,8 +337,8 @@ test('v120-2: official-ide full UI/UX parity (runUxAudit, compareScreenshots w/ 
         assert.ok(typeof ux.score === 'number' && ux.score < 100, `expected degraded UX score, got ${ux.score}`);
         const rules = new Set(ux.issues.map((i) => i.rule));
         assert.ok(rules.has('horizontal-overflow'), 'official-ide UX audit should detect horizontal overflow');
-        assert.ok(rules.has('tap-target-too-small'), 'official-ide UX audit should detect small tap target');
-        assert.ok(rules.has('tiny-font'), 'official-ide UX audit should detect tiny font');
+        assert.ok(rules.has('tap-target-size'), 'official-ide UX audit should detect small tap target');
+        assert.ok(rules.has('small-font'), 'official-ide UX audit should detect tiny font');
         assert.ok(rules.has('broken-image'), 'official-ide UX audit should detect 0x0 broken image');
 
         // Element boundingBox, computedStyle, elementState, switchTab, back

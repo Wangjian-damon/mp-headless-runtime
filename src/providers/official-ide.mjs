@@ -514,8 +514,10 @@ export function createOfficialIdeProvider(options = {}) {
         },
         async setDataTelemetry() { return []; },
         async usedWxStubs() { return []; },
+        async usedBuiltInStubs() { return []; },
         async tabBarSnapshot() { return null; },
         async diagnostics() { return []; },
+        async consoleLogs() { return []; },
         async screenshot(filePath) {
           await fs.mkdir(path.dirname(filePath), { recursive: true });
           await miniProgram.screenshot({ path: filePath });
@@ -589,13 +591,50 @@ export function createOfficialIdeProvider(options = {}) {
             throw new Error(`official-ide elementScreenshot: element has zero bounds for ${JSON.stringify(step)}`);
           }
           await this.screenshot(filePath);
+          const sys = await miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812, pixelRatio: 2 }));
+          const dpr = Number(sys?.pixelRatio) || 2;
+          let croppedBytes = null;
+          try {
+            const fullBuf = await fs.readFile(filePath);
+            const fullUri = `data:image/png;base64,${fullBuf.toString('base64')}`;
+            const helperPage = await ensureDiffPage();
+            const croppedDataUrl = await helperPage.evaluate(async ({ uri, rect, scale }) => {
+              const img = await new Promise((resolve, reject) => {
+                const im = new Image();
+                im.onload = () => resolve(im);
+                im.onerror = () => reject(new Error('Failed to decode screenshot for crop'));
+                im.src = uri;
+              });
+              const rawSx = Math.round(rect.x * scale);
+              const rawSy = Math.round(rect.y * scale);
+              if (rawSx >= img.width || rawSy >= img.height) return null;
+              const sx = Math.max(0, rawSx);
+              const sy = Math.max(0, rawSy);
+              const sw = Math.min(img.width - sx, Math.max(1, Math.round(rect.width * scale)));
+              const sh = Math.min(img.height - sy, Math.max(1, Math.round(rect.height * scale)));
+              if (sw <= 0 || sh <= 0) return null;
+              const canvas = document.createElement('canvas');
+              canvas.width = sw;
+              canvas.height = sh;
+              const ctx = canvas.getContext('2d');
+              ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+              return canvas.toDataURL('image/png');
+            }, { uri: fullUri, rect: box, scale: dpr });
+            if (croppedDataUrl && croppedDataUrl.startsWith('data:image/png;base64,')) {
+              const croppedBuf = Buffer.from(croppedDataUrl.slice('data:image/png;base64,'.length), 'base64');
+              await fs.writeFile(filePath, croppedBuf);
+              croppedBytes = croppedBuf.length;
+            }
+          } catch {
+            // fall back safely if bounds exceed image size or helper browser unavailable
+          }
           const stat = await fs.stat(filePath);
           return {
             path: filePath,
-            bytes: stat.size,
+            bytes: croppedBytes ?? stat.size,
             boundingBox: box,
-            viewport: { width: 375, height: 812 },
-            deviceScaleFactor: 2
+            viewport: { width: sys?.windowWidth || 375, height: sys?.windowHeight || 812 },
+            deviceScaleFactor: dpr
           };
         },
         async compareScreenshots(baselinePath, currentPath, diffOutPath, opts = {}) {
@@ -704,7 +743,7 @@ export function createOfficialIdeProvider(options = {}) {
             const minSide = Math.min(rect.width, rect.height);
             if (minSide < minTap) {
               issues.push({
-                rule: 'tap-target-too-small',
+                rule: 'tap-target-size',
                 category: 'touch',
                 severity: minSide < severeTap ? 'error' : 'warning',
                 selector: sel,
@@ -743,7 +782,7 @@ export function createOfficialIdeProvider(options = {}) {
             const fontPx = parseFloat(String(fsStr || ''));
             if (Number.isFinite(fontPx) && fontPx > 0 && fontPx < minFont) {
               issues.push({
-                rule: 'tiny-font',
+                rule: 'small-font',
                 category: 'readability',
                 severity: 'warning',
                 selector: el.tagName || 'text',
@@ -818,7 +857,13 @@ export function createOfficialIdeProvider(options = {}) {
             const overflowPx = Math.max(0, (pageSize.width || 0) - (sys.windowWidth || 375));
             return { pass: overflowPx <= (step.tolerancePx ?? 2), metrics: { pageWidth: pageSize.width, windowWidth: sys.windowWidth, overflowPx } };
           }
-          return { pass: true, metrics: { note: 'official-ide layout check' } };
+          return {
+            pass: false,
+            unsupported: true,
+            metrics: {
+              error: `UNSUPPORTED_LAYOUT_CHECK: official-ide does not support "${step.check}" (supported: noHorizontalOverflow, elementBounds)`
+            }
+          };
         },
         async close() {
           // Keep persistent WeChat DevTools connection open across cases; closed in provider.dispose()

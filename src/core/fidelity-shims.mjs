@@ -15,6 +15,7 @@ import {
 } from './shims/wxml-overlay.mjs';
 import {
   normalizeTriggerEventArg,
+  ensureNodeHandleQueryFidelity,
   ensureNodeHandleTriggerFidelity,
   resolveChangeTargetHandle,
   syncTaroComponentHostIds
@@ -30,6 +31,7 @@ export {
   wrapArtifactSourceForWxmlFidelity,
   createCachedFidelityProject,
   normalizeTriggerEventArg,
+  ensureNodeHandleQueryFidelity,
   ensureNodeHandleTriggerFidelity,
   resolveChangeTargetHandle,
   syncTaroComponentHostIds,

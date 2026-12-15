@@ -864,6 +864,29 @@ export async function generateHtmlReport(runDir, options = {}) {
           </ul>
         </div>
       </div>
+      ${Array.isArray(manifest.handoff?.handoffRequired) && manifest.handoff.handoffRequired.length > 0 ? `<div style="margin-top:14px">
+        <h3 style="margin:0 0 8px;font-size:14px">🤝 自动交接清单（Handoff Required · ${manifest.handoff.summary?.requiredCount ?? 0} 必验 / ${manifest.handoff.summary?.advisoryCount ?? 0} 建议抽检）</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead>
+            <tr style="background:var(--surface-2);text-align:left">
+              <th style="padding:6px 8px;border:1px solid var(--border)">路由</th>
+              <th style="padding:6px 8px;border:1px solid var(--border)">类别</th>
+              <th style="padding:6px 8px;border:1px solid var(--border)">原因</th>
+              <th style="padding:6px 8px;border:1px solid var(--border)">交接目标</th>
+              <th style="padding:6px 8px;border:1px solid var(--border)">建议复验命令 / 清单</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${manifest.handoff.handoffRequired.map((h) => `<tr>
+              <td style="padding:6px 8px;border:1px solid var(--border)"><code>${esc(h.route || '全局')}</code></td>
+              <td style="padding:6px 8px;border:1px solid var(--border)"><code>${esc(h.category)}</code> (${esc(h.severity)})</td>
+              <td style="padding:6px 8px;border:1px solid var(--border)">${(h.reasons || []).map((x) => `<code>${esc(x)}</code>`).join(' ')}</td>
+              <td style="padding:6px 8px;border:1px solid var(--border)"><code>${esc(h.target)}</code></td>
+              <td style="padding:6px 8px;border:1px solid var(--border)"><code>${esc(h.suggestedCommand || '')}</code>${Array.isArray(h.manualChecklist) && h.manualChecklist.length ? `<div style="color:var(--muted);margin-top:4px">${h.manualChecklist.map(esc).join('；')}</div>` : ''}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
     </div>
   </div>
 

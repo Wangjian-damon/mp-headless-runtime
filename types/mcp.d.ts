@@ -25,6 +25,7 @@ export interface McpSessionManagerStats {
   warmPoolTtlMs: number;
   totalEvictedLru: number;
   totalEvictedTtl: number;
+  artifactInvalidations?: number;
 }
 
 export interface McpToolset {

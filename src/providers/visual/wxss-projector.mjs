@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createBrowserVirtualFiles } from '../../core/simulator-adapter.mjs';
 import { resolveMiniprogramRootReadOnly } from '../../core/artifact-resolver.mjs';
 import { createVirtualNpmResolver } from '../../core/shims/module-overlay.mjs';
+import { parseJsonLenient } from '../../core/json-lenient.mjs';
 
 const IMAGE_MIME = {
   '.png': 'image/png',
@@ -30,40 +31,111 @@ async function resolveMiniprogramRoot(projectRoot) {
   }
 }
 
-export async function loadVirtualFilesAndAssets(root) {
+const MAX_VISITED_DIRS = 2000;
+
+export async function loadVirtualFilesAndAssets(root, prevCache = null) {
   const mpRoot = await resolveMiniprogramRoot(root);
   const textEntries = [];
-  const existingRels = new Set();
+  const seenRels = new Set();
   const assetDataUris = new Map();
+  const nextCache = new Map();
+  const changedFiles = [];
+  const visitedRealDirs = new Set();
+  let reusedFiles = 0;
+  let reloadedFiles = 0;
 
   async function walk(dir, baseDir = mpRoot, relPrefix = '') {
-    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+    if (visitedRealDirs.size >= MAX_VISITED_DIRS) return;
+    let realDir = dir;
+    try {
+      realDir = await fs.realpath(dir);
+    } catch {
+      return;
+    }
+    if (visitedRealDirs.has(realDir)) return;
+    visitedRealDirs.add(realDir);
+
+    let entries = [];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
       if (e.name === '.DS_Store' || e.name === 'node_modules' || e.name === '.git') continue;
       const abs = path.join(dir, e.name);
+      let isFile = e.isFile();
       if (e.isDirectory()) {
         await walk(abs, baseDir, relPrefix);
-      } else if (e.isFile()) {
-        const subRel = path.relative(baseDir, abs).split(path.sep).join('/');
-        const rel = relPrefix ? `${relPrefix}/${subRel}` : subRel;
-        if (existingRels.has(rel)) continue;
-        const ext = path.extname(e.name).toLowerCase();
-        if (['.wxss', '.wxml', '.json', '.js', '.wxs', '.css'].includes(ext)) {
-          existingRels.add(rel);
-          textEntries.push([rel, await fs.readFile(abs, 'utf8')]);
-        } else if (IMAGE_MIME[ext]) {
-          const buf = await fs.readFile(abs);
-          // Inline assets up to 1MB so local mini-program images render offline in Chromium
-          if (buf.length <= 1024 * 1024) {
-            existingRels.add(rel);
-            assetDataUris.set(rel, `data:${IMAGE_MIME[ext]};base64,${buf.toString('base64')}`);
+        continue;
+      } else if (e.isSymbolicLink()) {
+        try {
+          const linkSt = await fs.stat(abs);
+          if (linkSt.isDirectory()) {
+            await walk(abs, baseDir, relPrefix);
+            continue;
           }
-        } else if (FONT_MIME[ext]) {
+          isFile = linkSt.isFile();
+        } catch {
+          continue;
+        }
+      }
+      if (!isFile) continue;
+
+      const subRel = path.relative(baseDir, abs).split(path.sep).join('/');
+      const rel = relPrefix ? `${relPrefix}/${subRel}` : subRel;
+      if (seenRels.has(rel)) continue;
+      const ext = path.extname(e.name).toLowerCase();
+      const isText = ['.wxss', '.wxml', '.json', '.js', '.wxs', '.css'].includes(ext);
+      const isImg = Boolean(IMAGE_MIME[ext]);
+      const isFont = Boolean(FONT_MIME[ext]);
+      if (!isText && !isImg && !isFont) continue;
+
+      let st;
+      try {
+        st = await fs.stat(abs, { bigint: true });
+      } catch {
+        continue;
+      }
+      const size = Number(st.size);
+      const mtimeNs = st.mtimeNs.toString();
+      const expectedKind = isText ? 'text' : 'asset';
+      const prev = prevCache?.get(rel);
+      if (prev && prev.kind === expectedKind && prev.size === size && prev.mtimeNs === mtimeNs) {
+        seenRels.add(rel);
+        reusedFiles += 1;
+        nextCache.set(rel, prev);
+        if (isText) textEntries.push([rel, prev.value]);
+        else assetDataUris.set(rel, prev.value);
+        continue;
+      }
+
+      if (isText) {
+        const txt = await fs.readFile(abs, 'utf8');
+        seenRels.add(rel);
+        reloadedFiles += 1;
+        if (prevCache) changedFiles.push(rel);
+        textEntries.push([rel, txt]);
+        nextCache.set(rel, { kind: 'text', size, mtimeNs, value: txt });
+      } else if (isImg) {
+        if (size <= 1024 * 1024) {
           const buf = await fs.readFile(abs);
-          // Inline local iconfonts / custom brand fonts up to 2MB so offline Chromium renders crisp glyphs
-          if (buf.length <= 2 * 1024 * 1024) {
-            existingRels.add(rel);
-            assetDataUris.set(rel, `data:${FONT_MIME[ext]};base64,${buf.toString('base64')}`);
-          }
+          const uri = `data:${IMAGE_MIME[ext]};base64,${buf.toString('base64')}`;
+          seenRels.add(rel);
+          reloadedFiles += 1;
+          if (prevCache) changedFiles.push(rel);
+          assetDataUris.set(rel, uri);
+          nextCache.set(rel, { kind: 'asset', size, mtimeNs, value: uri });
+        }
+      } else if (isFont) {
+        if (size <= 2 * 1024 * 1024) {
+          const buf = await fs.readFile(abs);
+          const uri = `data:${FONT_MIME[ext]};base64,${buf.toString('base64')}`;
+          seenRels.add(rel);
+          reloadedFiles += 1;
+          if (prevCache) changedFiles.push(rel);
+          assetDataUris.set(rel, uri);
+          nextCache.set(rel, { kind: 'asset', size, mtimeNs, value: uri });
         }
       }
     }
@@ -77,10 +149,28 @@ export async function loadVirtualFilesAndAssets(root) {
     await walk(pkg.mpDir, pkg.mpDir, `miniprogram_npm/${pkg.name}`);
   }
 
+  let removedFiles = 0;
+  if (prevCache) {
+    for (const oldRel of prevCache.keys()) {
+      if (!seenRels.has(oldRel)) {
+        removedFiles += 1;
+        changedFiles.push(oldRel);
+      }
+    }
+  }
+
   return {
     mpRoot,
     virtualFiles: createBrowserVirtualFiles(textEntries),
-    assetDataUris
+    assetDataUris,
+    fileCache: nextCache,
+    stats: {
+      totalFiles: nextCache.size,
+      reusedFiles,
+      reloadedFiles,
+      removedFiles,
+      changedFiles
+    }
   };
 }
 
@@ -372,6 +462,14 @@ export function convertRpxToPx(css, viewportWidth = 375) {
   return css.replace(/(-?\d*\.?\d+)rpx\b/gi, (_, num) => `${Math.round(Number(num) * scale * 1000) / 1000}px`);
 }
 
+export function scaleCssFontSizes(css, fontScale = 1) {
+  if (typeof css !== 'string' || !Number.isFinite(fontScale) || fontScale === 1) return css;
+  return css.replace(/(\bfont-size\s*:\s*)(\d*\.?\d+)px\b/gi, (_, prefix, num) => {
+    const scaled = Math.round(Number(num) * fontScale * 100) / 100;
+    return `${prefix}${scaled}px`;
+  });
+}
+
 const EXTERNAL_CLASS_ATTR_RE = /^(?:[a-z][a-z0-9_-]*-class|t-class(?:-[a-z0-9_-]+)?|ext-class)$/i;
 
 /**
@@ -593,7 +691,7 @@ export function sanitizeWxmlToHtml(
   assetDataUris,
   viewportWidth = 375,
   externalClassesByScope = null,
-  { externalClassValuesByScope = null, virtualHostScopes = null, mapSnapshots = null, videoSnapshots = null } = {}
+  { externalClassValuesByScope = null, virtualHostScopes = null, mapSnapshots = null, videoSnapshots = null, fontScale = 1 } = {}
 ) {
   let html = wxml
     .replace(/<(?:image|cover-image)(\s[^>]*?)\/>/g, '<img$1 />')
@@ -691,6 +789,9 @@ export function sanitizeWxmlToHtml(
     let next = styleVal;
     if (/rpx\b/i.test(next)) {
       next = convertRpxToPx(next, viewportWidth);
+    }
+    if (fontScale !== 1 && Number.isFinite(fontScale)) {
+      next = scaleCssFontSizes(next, fontScale);
     }
     if (/url\(/i.test(next) && assetDataUris) {
       next = inlineCssUrls(next, routeDir, assetDataUris);
@@ -822,7 +923,7 @@ function resolveComponentStyleIsolation(virtualFiles, resolvedStem) {
   const compJsonRaw = virtualFiles.get(`${resolvedStem}.json`);
   if (typeof compJsonRaw === 'string') {
     try {
-      const compCfg = JSON.parse(compJsonRaw);
+      const compCfg = parseJsonLenient(compJsonRaw);
       if (typeof compCfg?.styleIsolation === 'string') {
         return compCfg.styleIsolation.trim();
       }
@@ -851,7 +952,7 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
     if (!jsonRaw || typeof jsonRaw !== 'string') return;
     let cfg = null;
     try {
-      cfg = JSON.parse(jsonRaw);
+      cfg = parseJsonLenient(jsonRaw);
     } catch {
       return;
     }
@@ -896,7 +997,7 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
   try {
     const appJsonRaw = virtualFiles.get('app.json');
     if (typeof appJsonRaw === 'string') {
-      const appCfg = JSON.parse(appJsonRaw);
+      const appCfg = parseJsonLenient(appJsonRaw);
       if (appCfg?.tabBar?.custom) {
         const ctbWxssPath = 'custom-tab-bar/index.wxss';
         const ctbWxss = virtualFiles.get(ctbWxssPath);

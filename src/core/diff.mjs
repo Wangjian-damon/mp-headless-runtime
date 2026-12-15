@@ -14,6 +14,7 @@ export async function computeStructuredDiff(leftDir, rightDir) {
   const rightByCase = new Map(rightResults.map((r) => [`${r.caseId}#${r.iteration}`, r]));
   const comparisons = [];
   let matchCount = 0;
+  let bothFailedCount = 0;
   let blockedCount = 0;
   let logicDiffCount = 0;
   let visualDiffCount = 0;
@@ -54,6 +55,11 @@ export async function computeStructuredDiff(leftDir, rightDir) {
         logicDiffCount += 1;
       }
       note = `left=${lr.status} (${lr.errorMessage || 'assertion'}), right=${rr.status} (${rr.errorMessage || 'assertion'})`;
+    } else if (lr.status === 'ERROR' || lr.status === 'FAIL') {
+      category = 'BOTH_FAILED';
+      riskRouting = 'INVESTIGATE_APP_OR_TEST';
+      bothFailedCount += 1;
+      note = `both providers returned ${lr.status}`;
     } else {
       matchCount += 1;
     }
@@ -78,6 +84,8 @@ export async function computeStructuredDiff(leftDir, rightDir) {
       ? 'DIVERGED'
       : capabilityDiffCount > 0
       ? 'PARTIAL_CAPABILITY_DIFF'
+      : bothFailedCount > 0 && matchCount === 0
+      ? 'BOTH_FAILED'
       : 'MATCH';
 
   return {
@@ -97,6 +105,7 @@ export async function computeStructuredDiff(leftDir, rightDir) {
     summary: {
       total: comparisons.length,
       match: matchCount,
+      bothFailed: bothFailedCount,
       blocked: blockedCount,
       logicDiff: logicDiffCount,
       visualDiff: visualDiffCount,

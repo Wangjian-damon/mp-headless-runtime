@@ -391,6 +391,106 @@ export function assessHeadlessRenderHealth(session: unknown): Promise<{
   diagnosticsCount?: number;
   fatalMessage?: string;
 }>;
+export interface ArtifactFingerprintResult {
+  fingerprint: string;
+  fileCount: number;
+  mpRoot: string;
+  computedMs: number;
+}
+
+export interface HandoffRouteBucket {
+  route: string;
+  cases: string[];
+  screenshotsCount: number;
+  status: string;
+  evidenceLevel?: string;
+  reason?: string;
+  escalated?: boolean;
+  fallback?: boolean;
+}
+
+export interface HandoffItem {
+  id: string;
+  route: string | null;
+  category: 'skyline' | 'strict-native-component' | 'native-api' | 'plugin' | 'headless-fallback' | 'bridged-visual-parity' | 'runtime-stub' | string;
+  severity: 'required' | 'advisory';
+  target: 'official-ide' | 'real-device' | string;
+  reasons: string[];
+  suggestedCommand: string;
+  manualChecklist: string[];
+}
+
+export interface HandoffManifest {
+  schemaVersion: 1;
+  provider: string | null;
+  evidenceLevel: string | null;
+  verifiedInHeadless: HandoffRouteBucket[];
+  verifiedInOfficialIde: HandoffRouteBucket[];
+  handoffRequired: HandoffItem[];
+  summary: {
+    headlessCoveredRoutes: number;
+    officialVerifiedRoutes: number;
+    handoffRequiredCount: number;
+    requiredCount: number;
+    advisoryCount: number;
+    requiresManualOrOfficialHandoff: boolean;
+  };
+  globalNotes: string[];
+}
+
+export function computeArtifactFingerprint(artifactRoot: string): Promise<ArtifactFingerprintResult>;
+export function buildHandoffManifest(opts?: {
+  artifactRoot?: string | null;
+  provider?: string | null;
+  evidenceLevel?: string | null;
+  riskProfile?: Record<string, unknown> | null;
+  routeRiskProfile?: Record<string, unknown> | null;
+  results?: Array<Record<string, unknown>>;
+  visitedRoutes?: string[];
+  wxApiStubsUsed?: string[];
+  builtInStubHits?: string[];
+  hybridSummary?: Record<string, unknown> | null;
+}): HandoffManifest;
+export interface HandoffExportResult {
+  outDir: string;
+  sourceRunId: string;
+  artifactSha256: string | null;
+  requiredCount: number;
+  advisoryCount: number;
+  requiredRoutes: string[];
+  slicedCaseCount: number;
+  synthesizedCaseCount: number;
+  files: {
+    manifestPath: string;
+    contractPath: string;
+    ticketPath: string;
+  };
+  commands: {
+    runOfficial: string;
+    mergeBack: string;
+  };
+  handoff: HandoffManifest;
+}
+
+export interface HandoffMergeResult {
+  dir: string;
+  runId: string;
+  manifest: Record<string, unknown>;
+  results: unknown[];
+  gate: GateResult;
+  releasePolicy: Record<string, unknown>;
+  htmlReport: string;
+  aiSummaryPath: string;
+}
+
+export function exportHandoffPackage(runDir: string, opts?: { outDir?: string | null }): Promise<HandoffExportResult>;
+export function mergeHandoffRun(opts: {
+  headlessRunDir: string;
+  officialRunDir: string;
+  outDir?: string;
+  gateOptions?: GateOptions;
+}): Promise<HandoffMergeResult>;
+
 export function analyzeArtifactRisk(artifactRoot: string): Promise<Record<string, unknown>>;
 export function analyzeArtifactRiskByRoute(artifactRoot: string): Promise<Record<string, unknown>>;
 export const WECHAT_DEVICE_PRESETS: Record<string, Record<string, unknown>>;

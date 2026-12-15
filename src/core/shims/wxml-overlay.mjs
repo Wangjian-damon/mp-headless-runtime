@@ -3,6 +3,7 @@ import path from 'node:path';
 import { loadProject } from '../simulator-adapter.mjs';
 import { transformWxsSemantics } from './wxs-shim.mjs';
 import { createVirtualNpmResolver, rewriteWechatLocalJsSpecifiers } from './module-overlay.mjs';
+import { parseJsonLenient } from '../json-lenient.mjs';
 
 /**
  * Normalizes a single WXML opening tag's attribute list to match real WeChat `wcc` semantics:
@@ -13,7 +14,18 @@ import { createVirtualNpmResolver, rewriteWechatLocalJsSpecifiers } from './modu
  *  3) For Taro `base.wxml` elements carrying `data-sid="{{i.sid}}"` with a lone `id="{{i.id}}"`,
  *     upgrades to `id="{{i.id||i.uid||i.sid}}"` because Taro's `hydrate` strips `props.id` into `uid`.
  */
-const TAP_EVENT_ATTRS = new Set(['bindtap', 'bind:tap', 'catchtap', 'catch:tap']);
+const TAP_EVENT_ATTRS = new Set([
+  'bindtap',
+  'bind:tap',
+  'catchtap',
+  'catch:tap',
+  'mut-bind:tap',
+  'mut-bindtap',
+  'capture-bind:tap',
+  'capture-catch:tap',
+  'capture-bindtap',
+  'capture-catchtap'
+]);
 
 function splitTopLevelArrayItems(inner) {
   const items = [];
@@ -774,7 +786,7 @@ export function wrapArtifactSourceForWxmlFidelity(
   if (normRoot) {
     try {
       const appJsonRaw = baseSource.readText(path.join(normRoot, 'app.json'));
-      const appCfg = typeof appJsonRaw === 'string' ? JSON.parse(appJsonRaw) : null;
+      const appCfg = typeof appJsonRaw === 'string' ? parseJsonLenient(appJsonRaw) : null;
       if (appCfg?.tabBar?.custom === true) {
         const ctbJs = path.join(normRoot, 'custom-tab-bar', 'index.js');
         if (!baseSource.has(ctbJs) && !virtualNpm.resolve(ctbJs)) {
@@ -818,6 +830,20 @@ export function wrapArtifactSourceForWxmlFidelity(
     }
   }
 
+  function maybeNormalizeJsonText(raw) {
+    if (typeof raw !== 'string') return raw;
+    try {
+      JSON.parse(raw);
+      return raw;
+    } catch {
+      try {
+        return JSON.stringify(parseJsonLenient(raw));
+      } catch {
+        return raw;
+      }
+    }
+  }
+
   function maybeMergeGlobalUsingComponents(filePath, raw) {
     if (!globalUsingComponents || typeof filePath !== 'string' || !filePath.toLowerCase().endsWith('.json')) {
       return raw;
@@ -830,7 +856,7 @@ export function wrapArtifactSourceForWxmlFidelity(
     }
     if (typeof raw === 'string') {
       try {
-        const parsed = JSON.parse(raw);
+        const parsed = parseJsonLenient(raw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const merged = {
             ...parsed,
@@ -865,8 +891,9 @@ export function wrapArtifactSourceForWxmlFidelity(
       const isWxml = lower.endsWith('.wxml');
       const isWxs = lower.endsWith('.wxs');
       const isJs = lower.endsWith('.js');
-      const isJson = Boolean(globalUsingComponents && lower.endsWith('.json'));
-      if (isWxml || isWxs || isJs || isJson || cacheAllReads) {
+      const isJsonFile = lower.endsWith('.json');
+      const isJsonWithGlobals = Boolean(globalUsingComponents && isJsonFile);
+      if (isWxml || isWxs || isJs || isJsonFile || cacheAllReads) {
         if (textCache.has(filePath)) return textCache.get(filePath);
         const raw = readRawTextEffective(filePath);
         let out = raw;
@@ -880,8 +907,10 @@ export function wrapArtifactSourceForWxmlFidelity(
           out = transformWxsSemantics(raw);
         } else if (isJs && typeof raw === 'string') {
           out = rewriteWechatLocalJsSpecifiers(raw, filePath, normRoot, hasFileEffective);
-        } else if (isJson) {
-          out = maybeMergeGlobalUsingComponents(filePath, raw);
+        } else if (isJsonWithGlobals) {
+          out = maybeMergeGlobalUsingComponents(filePath, maybeNormalizeJsonText(raw));
+        } else if (isJsonFile && typeof raw === 'string') {
+          out = maybeNormalizeJsonText(raw);
         }
         textCache.set(filePath, out);
         return out;

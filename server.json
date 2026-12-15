@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Wangjian-damon/mp-headless-runtime",
   "title": "mp-headless-runtime — WeChat Mini Program Playwright & MCP Server",
-  "description": "Playwright-grade headless E2E runtime, UX matrix & 13-tool MCP server for WeChat Mini Programs.",
-  "version": "1.2.0",
+  "description": "Fast headless WeChat Mini Program renderer, 14-tool AI MCP server (mp_reload) & handoff runtime.",
+  "version": "1.4.0",
   "repository": {
     "url": "https://github.com/Wangjian-damon/mp-headless-runtime",
     "source": "github"
@@ -12,13 +12,13 @@
     {
       "registryType": "npm",
       "identifier": "mp-headless-runtime",
-      "version": "1.2.0",
+      "version": "1.4.0",
       "runtimeHint": "npx",
       "packageArguments": [
         {
           "type": "positional",
           "value": "mcp",
-          "description": "Start the zero-dependency stdio JSON-RPC 2.0 MCP server (13 tools)"
+          "description": "Start the zero-dependency stdio JSON-RPC 2.0 MCP server (14 tools, incl. mp_reload)"
         }
       ],
       "transport": {

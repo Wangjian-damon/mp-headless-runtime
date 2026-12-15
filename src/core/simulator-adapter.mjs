@@ -17,6 +17,7 @@ import {
   HeadlessTestingSessionHandle,
   HeadlessTestingNodeHandle,
   resolveMiniProgramEventBinding,
+  querySelectorAll,
   createBrowserVirtualFiles,
   resolveBrowserPageStyles
 } from '@mpcore/simulator';
@@ -45,6 +46,7 @@ export {
   HeadlessTestingSessionHandle,
   HeadlessTestingNodeHandle,
   resolveMiniProgramEventBinding,
+  querySelectorAll,
   createBrowserVirtualFiles,
   resolveBrowserPageStyles,
   MiniProgramScreen,

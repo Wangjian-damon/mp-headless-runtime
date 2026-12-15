@@ -157,6 +157,15 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
   if (gateReasons.some((r) => r.startsWith('PERF_WARNINGS_DETECTED'))) {
     nextActions.push('Resolve performance warnings (redundant-setdata / duplicate-network-request / serial-request-waterfall / setdata-payload-large) to pass failOnPerfWarnings gate.');
   }
+  const handoffRequiredCount = manifest.handoff?.summary?.requiredCount ?? 0;
+  if (handoffRequiredCount > 0) {
+    const sampleHandoffs = (manifest.handoff.handoffRequired || [])
+      .filter((h) => h.severity === 'required')
+      .slice(0, 3)
+      .map((h) => `${h.route || 'global'}(${h.category})`)
+      .join(', ');
+    nextActions.push(`Hand off ${handoffRequiredCount} out-of-scope requirement(s) to official-ide / real device: ${sampleHandoffs}.`);
+  }
   if (nextActions.length === 0) {
     nextActions.push('All executed cases passed with no error-level UX regressions.');
   }
@@ -209,6 +218,7 @@ export function buildAiRunSummary({ manifest = {}, results = [], gate = null, ex
       skipped
     },
     uxSummary: manifest.uxSummary || null,
+    handoff: manifest.handoff || null,
     routeCoverage: compactRouteCoverage,
     flowGraph: compactFlowGraph,
     cpuProfileSummary: compactCpuProfile,

@@ -56,5 +56,8 @@ jobs:
       - name: Quick 3-stack benchmark smoke (Native + Taro + UniApp Vue 3)
         run: node scripts/run-benchmarks.mjs --quick --no-write
 
+      - name: AI-loop benchmark smoke (reload, handoff, UX recall, onReady geometry)
+        run: node scripts/bench-ai-loop.mjs --quick --no-write
+
       - name: Verify npm package tarball cleanliness
         run: npm pack --dry-run

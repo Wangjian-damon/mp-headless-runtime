@@ -1,12 +1,12 @@
 /**
- * JSON Schema definitions for all 13 built-in mp-headless MCP tools.
+ * JSON Schema definitions for all 14 built-in mp-headless MCP tools.
  */
 
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'mp_launch',
     description:
-      'Launch a compiled WeChat Mini Program artifact (native, Taro dist/weapp, or UniApp dist/build/mp-weixin) in a fast headless session without WeChat DevTools. Returns sessionId, riskProfile, and an immediate semantic WXML snapshot with ref IDs (e1, e2, ...) ready for mp_act.',
+      'Launch a compiled WeChat Mini Program artifact (native, Taro dist/weapp, or UniApp dist/build/mp-weixin) in a fast headless session without WeChat DevTools. Returns sessionId, riskProfile, handoff, and an immediate semantic WXML snapshot with ref IDs (e1, e2, ...) ready for mp_act.',
     inputSchema: {
       type: 'object',
       required: ['artifact'],
@@ -15,8 +15,43 @@ export const MCP_TOOL_DEFINITIONS = [
         route: { type: 'string', description: 'Optional initial route starting with "/" (defaults to app.json entry page).' },
         provider: {
           type: 'string',
-          enum: ['headless-logic', 'browser-visual'],
-          description: 'Execution backend. Use headless-logic for fastest logic/state loops, or browser-visual for real Chromium layout, hit-testing, and PNG screenshots.'
+          enum: ['headless-logic', 'browser-visual', 'hybrid'],
+          description: 'Execution backend. Use headless-logic for fastest logic/state loops, browser-visual for real Chromium layout and PNG screenshots, or hybrid for fast headless + official-ide routing.'
+        },
+        device: {
+          type: 'string',
+          description: 'Optional device preset (e.g. "iphone-15-pro", "iphone-se", "wechat-dark", "wechat-large-font", or any Playwright device name).'
+        },
+        viewport: {
+          type: 'object',
+          description: 'Optional custom viewport { width, height }.'
+        },
+        colorScheme: {
+          type: 'string',
+          enum: ['light', 'dark'],
+          description: 'Optional color scheme override ("light" or "dark").'
+        },
+        officialRoutes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Route glob patterns pinned to official-ide when provider="hybrid".'
+        },
+        hybridFallback: {
+          type: 'boolean',
+          description: 'When provider="hybrid", fall back to headless if official WeChat DevTools is unavailable (default: false).'
+        },
+        autoEscalate: {
+          type: 'boolean',
+          description: 'When provider="hybrid", auto-escalate blank complex pages to official-ide (default: true).'
+        },
+        bootMode: {
+          type: 'string',
+          enum: ['entry-navigate', 'direct'],
+          description: 'Cold-boot strategy (default: direct when route is passed, otherwise entry-navigate).'
+        },
+        wechatChrome: {
+          type: 'boolean',
+          description: 'Render WeChat status bar + native navigation bar chrome in browser-visual screenshots (default: false; custom-navbar floating capsule is projected automatically).'
         },
         storage: { type: 'object', description: 'Initial wx.storage key-value seed.' },
         mocks: {
@@ -30,7 +65,71 @@ export const MCP_TOOL_DEFINITIONS = [
         allowHosts: { type: 'array', items: { type: 'string' }, description: 'Mandatory host allowlist when networkMode=passthrough.' },
         initialSettleMs: { type: 'integer', description: 'Optional fixed settle wait in ms after launch (recommended >= 10000 for heavy dynamic parser pages).' },
         skipInitialSnapshot: { type: 'boolean', description: 'Skip building the initial semantic snapshot on launch for faster cold start on very large pages; call mp_snapshot when ready (default: false).' },
-        skipRiskScan: { type: 'boolean', description: 'Skip static artifact risk file scan during launch for faster cold start (default: false).' }
+        skipRiskScan: { type: 'boolean', description: 'Skip static artifact risk file scan during launch for faster cold start (default: false).' },
+        buildCommand: {
+          type: 'string',
+          description: 'Optional direct build command (e.g. "npm run build:weapp") remembered for mp_reload(runBuild=true). Shell metacharacters are rejected.'
+        },
+        buildCwd: {
+          type: 'string',
+          description: 'Optional working directory for buildCommand (defaults to artifact path).'
+        },
+        buildTimeoutMs: {
+          type: 'integer',
+          description: 'Optional timeout in ms for buildCommand (default: 120000).'
+        }
+      }
+    }
+  },
+  {
+    name: 'mp_reload',
+    description:
+      'Hot-reload an existing live MCP session after editing or rebuilding mini-program files. Detects artifact edits via metadata fingerprint, refreshes cached files while keeping Chromium warm, preserves mocks and storage, and returns an incremental semantic snapshot diff + reloadMs.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        route: { type: 'string', description: 'Optional route starting with "/" to reopen (defaults to active route).' },
+        preserveMocks: { type: 'boolean', description: 'Preserve request & wxApi mocks from this session (default: true).' },
+        preserveStorage: { type: 'boolean', description: 'Preserve live wx.storage keys across reload (default: true).' },
+        forceRefresh: {
+          type: 'boolean',
+          description: 'Force full disk cache refresh even if filesystem metadata appears unchanged (default: false; automatically true after runBuild/buildCommand).'
+        },
+        runBuild: {
+          type: 'boolean',
+          description: 'Run the session buildCommand (or explicit buildCommand) before reloading (default: false unless buildCommand is provided).'
+        },
+        buildCommand: {
+          type: 'string',
+          description: 'Optional direct build command to execute before reloading (shell metacharacters are rejected; failed builds keep the active session open).'
+        },
+        buildCwd: {
+          type: 'string',
+          description: 'Optional working directory override for buildCommand.'
+        },
+        buildTimeoutMs: {
+          type: 'integer',
+          description: 'Optional timeout in ms for buildCommand (default: 120000).'
+        },
+        snapshotMode: {
+          type: 'string',
+          enum: ['full', 'diff', 'none'],
+          description: 'Snapshot format after reload: "diff" (default, incremental added/removed lines), "full", or "none".'
+        },
+        includeScreenshot: {
+          type: 'boolean',
+          description: 'Capture and return an inline PNG screenshot when visual provider is active (default: false).'
+        },
+        includeUxAudit: {
+          type: 'boolean',
+          description: 'Run live UX audit right after reload and return compact scorecard + topIssues in the same round-trip (default: false).'
+        },
+        includeHandoff: {
+          type: 'boolean',
+          description: 'Include structured route handoff manifest in response (default: false).'
+        }
       }
     }
   },
@@ -78,8 +177,16 @@ export const MCP_TOOL_DEFINITIONS = [
             'wait'
           ]
         },
-        ref: { type: 'string', description: 'Element ref from the latest mp_snapshot (e.g. "e2").' },
-        selector: { type: 'string' },
+        ref: {
+          type: 'string',
+          description:
+            'Preferred element ref from the latest mp_snapshot (e.g. "e2"). Resolves directly by live data-sim-node identity across arbitrarily nested custom components.'
+        },
+        selector: {
+          type: 'string',
+          description:
+            'WXML/CSS selector evaluated across the page and nested custom component scopes (supports WXML tag names like "picker" or "button", custom component aliases like "custom-select" or "[data-sim-component=\\"parser\\"]", #id, .class, and attribute selectors). Prefer ref from mp_snapshot for dynamic/duplicate-key subtrees.'
+        },
         id: { type: 'string' },
         text: { type: 'string' },
         className: { type: 'string' },
@@ -154,6 +261,10 @@ export const MCP_TOOL_DEFINITIONS = [
           type: 'string',
           enum: ['noHorizontalOverflow', 'noOverlap', 'noTextTruncation'],
           description: 'Optional layout check to run alongside screenshot.'
+        },
+        includeWeChatChrome: {
+          type: 'boolean',
+          description: 'Temporarily include WeChat status bar + native navigation bar chrome in this screenshot capture.'
         }
       }
     }
@@ -212,7 +323,12 @@ export const MCP_TOOL_DEFINITIONS = [
         artifact: { type: 'string' },
         contractPath: { type: 'string', description: 'Path to schemaVersion=2 contract JSON file.' },
         contract: { type: 'object', description: 'Inline contract object (alternative to contractPath).' },
-        provider: { type: 'string', enum: ['headless-logic', 'browser-visual'] },
+        specPath: { type: 'string', description: 'Path to a Playwright-style .spec.ts / .spec.mjs test file (alternative to contract).' },
+        testDir: { type: 'string', description: 'Directory containing *.spec.{ts,mjs} test files (alternative to contract).' },
+        provider: { type: 'string', enum: ['headless-logic', 'browser-visual', 'hybrid'] },
+        device: { type: 'string', description: 'Optional device preset (e.g. "iphone-15-pro", "wechat-dark").' },
+        officialRoutes: { type: 'array', items: { type: 'string' }, description: 'Route globs pinned to official-ide when provider="hybrid".' },
+        hybridFallback: { type: 'boolean', description: 'Fall back to headless if official-ide is unavailable in hybrid mode.' },
         outDir: { type: 'string', description: 'Run output directory (defaults to temporary directory).' },
         concurrency: { type: 'integer' },
         retries: { type: 'integer' },

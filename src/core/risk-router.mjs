@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveMiniprogramRootReadOnly } from './artifact-resolver.mjs';
+import { parseJsonLenient } from './json-lenient.mjs';
 
-const NATIVE_COMPONENT_TAGS = [
+export const NATIVE_COMPONENT_TAGS = [
   'map',
   'video',
   'camera',
@@ -27,7 +28,7 @@ export const STRICT_NATIVE_COMPONENTS = new Set([
 
 const COMPLEX_PARSER_COMPONENT_RE = /(?:^|\/|-)(?:mp-html|towxml|wxparse|wx-parse|rich-parser|html-parser|parser)(?:$|\/|-)/i;
 
-const NATIVE_WX_APIS = [
+export const NATIVE_WX_APIS = [
   'requestPayment',
   'scanCode',
   'openBluetoothAdapter',
@@ -39,6 +40,36 @@ const NATIVE_WX_APIS = [
   'chooseMedia',
   'requestSubscribeMessage'
 ];
+
+const SKIP_BUNDLE_JS_FILES = new Set([
+  'taro.js',
+  'vendors.js',
+  'common.js',
+  'comp.js',
+  'runtime.js',
+  'common/vendor.js',
+  'app-service.js'
+]);
+
+const MAX_JS_GRAPH_DEPTH = 6;
+
+export function extractLocalJsImports(jsSource) {
+  if (typeof jsSource !== 'string' || !jsSource) return [];
+  const specs = new Set();
+  const patterns = [
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\brequire\.async\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /(?:^|[;\n])\s*import\s+(?:[^'"\n;]*?\s+from\s+)?['"]([^'"]+)['"]/g,
+    /(?:^|[;\n])\s*export\s+(?:[^'"\n;]*?\s+from\s+)['"]([^'"]+)['"]/g
+  ];
+  for (const re of patterns) {
+    for (const m of jsSource.matchAll(re)) {
+      const s = String(m[1] || '').trim();
+      if (s) specs.add(s);
+    }
+  }
+  return [...specs];
+}
 
 async function resolveMpRoot(artifactRoot) {
   try {
@@ -103,7 +134,7 @@ export async function analyzeArtifactRisk(artifactRoot) {
         } else if (ext === '.json') {
           scannedFiles += 1;
           try {
-            const cfg = JSON.parse(await fs.readFile(abs, 'utf8'));
+            const cfg = parseJsonLenient(await fs.readFile(abs, 'utf8'));
             if (cfg && typeof cfg === 'object') {
               if (String(cfg.renderer || '').toLowerCase() === 'skyline') {
                 skylineFiles.push(rel);
@@ -250,7 +281,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
     const raw = await readTextSafe(relPath);
     if (!raw) return null;
     try {
-      return JSON.parse(raw);
+      return parseJsonLenient(raw);
     } catch {
       return null;
     }
@@ -273,16 +304,81 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
     }
   }
 
-  async function scanUnit(baseRelPath, visited = new Set()) {
+  async function scanJsModuleGraph(relJsPath, visitedJs = new Set(), depth = 0) {
+    const cleanRel = String(relJsPath || '').replace(/^\/+/, '');
+    if (!cleanRel || depth > MAX_JS_GRAPH_DEPTH) return [];
+    if (SKIP_BUNDLE_JS_FILES.has(cleanRel) || cleanRel.startsWith('miniprogram_npm/')) return [];
+    if (visitedJs.has(cleanRel)) return [];
+    visitedJs.add(cleanRel);
+
+    const js = await readTextSafe(cleanRel);
+    if (!js) return [];
+
+    const hits = [];
+    for (const api of NATIVE_WX_APIS) {
+      if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b|\\buni\\.${api}\\b`).test(js)) {
+        hits.push({ api, file: cleanRel });
+      }
+    }
+
+    const baseDir = path.posix.dirname(cleanRel);
+    const specs = extractLocalJsImports(js);
+    for (const spec of specs) {
+      if (spec.startsWith('plugin://')) continue;
+      const candidateBases = [];
+      if (spec.startsWith('/')) {
+        candidateBases.push(spec.slice(1));
+      } else if (spec.startsWith('./') || spec.startsWith('../')) {
+        candidateBases.push(path.posix.normalize(path.posix.join(baseDir, spec)));
+      } else {
+        // WeChat bare local path (e.g. require('utils/pay'))
+        candidateBases.push(path.posix.normalize(path.posix.join(baseDir, spec)));
+        candidateBases.push(path.posix.normalize(spec));
+      }
+
+      for (const baseCand of candidateBases) {
+        if (!baseCand || baseCand.startsWith('..') || baseCand.startsWith('miniprogram_npm/')) continue;
+        const candidates = baseCand.endsWith('.js')
+          ? [baseCand]
+          : [`${baseCand}.js`, `${baseCand}/index.js`];
+        let matchedChild = null;
+        for (const c of candidates) {
+          if (SKIP_BUNDLE_JS_FILES.has(c)) continue;
+          const childContent = await readTextSafe(c);
+          if (childContent !== null) {
+            matchedChild = c;
+            break;
+          }
+        }
+        if (matchedChild) {
+          const subHits = await scanJsModuleGraph(matchedChild, visitedJs, depth + 1);
+          hits.push(...subHits);
+          break;
+        }
+      }
+    }
+    return hits;
+  }
+
+  async function scanUnit(baseRelPath, visited = new Set(), visitedJs = new Set()) {
     const cleanBase = String(baseRelPath || '').replace(/^\/+/, '').replace(/\.(wxml|js|json|wxss)$/i, '');
     if (!cleanBase || visited.has(cleanBase)) {
-      return { skyline: false, strictComponents: [], bridgedComponents: [], nativeApis: [], plugins: [], complexParsers: [] };
+      return {
+        skyline: false,
+        strictComponents: [],
+        bridgedComponents: [],
+        nativeApis: [],
+        nativeApiDetails: [],
+        plugins: [],
+        complexParsers: []
+      };
     }
     visited.add(cleanBase);
 
     const strictComponents = new Set();
     const bridgedComponents = new Set();
     const nativeApis = new Set();
+    const nativeApiDetailMap = new Map();
     const plugins = new Set();
     const complexParsers = new Set();
     let skyline = false;
@@ -297,13 +393,10 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       }
     }
 
-    const js = await readTextSafe(`${cleanBase}.js`);
-    if (js) {
-      for (const api of NATIVE_WX_APIS) {
-        if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b`).test(js)) {
-          nativeApis.add(api);
-        }
-      }
+    const jsHits = await scanJsModuleGraph(`${cleanBase}.js`, visitedJs, 0);
+    for (const h of jsHits) {
+      nativeApis.add(h.api);
+      nativeApiDetailMap.set(`${h.api}|${h.file}`, h);
     }
 
     const cfg = await readJsonSafe(`${cleanBase}.json`);
@@ -323,11 +416,14 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
         const compRel = target.startsWith('/')
           ? target.slice(1)
           : path.posix.normalize(path.posix.join(baseDir, target));
-        const sub = await scanUnit(compRel, visited);
+        const sub = await scanUnit(compRel, visited, visitedJs);
         if (sub.skyline) skyline = true;
         for (const c of sub.strictComponents) strictComponents.add(c);
         for (const c of sub.bridgedComponents) bridgedComponents.add(c);
         for (const a of sub.nativeApis) nativeApis.add(a);
+        for (const det of sub.nativeApiDetails || []) {
+          nativeApiDetailMap.set(`${det.api}|${det.file}`, det);
+        }
         for (const pl of sub.plugins) plugins.add(pl);
         for (const cp of sub.complexParsers || []) complexParsers.add(cp);
       }
@@ -338,6 +434,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       strictComponents: [...strictComponents],
       bridgedComponents: [...bridgedComponents],
       nativeApis: [...nativeApis],
+      nativeApiDetails: [...nativeApiDetailMap.values()],
       plugins: [...plugins],
       complexParsers: [...complexParsers]
     };
@@ -349,7 +446,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
   let cleanRoutes = 0;
 
   for (const r of routePaths) {
-    const info = await scanUnit(r, new Set());
+    const info = await scanUnit(r, new Set(), new Set());
     const strictReasons = [
       ...(globalSkyline || info.skyline ? ['renderer:skyline'] : []),
       ...info.strictComponents.map((c) => `component:<${c}>`),
@@ -370,6 +467,7 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       route: routeKey,
       skyline: globalSkyline || info.skyline,
       strictNativeReasons: strictReasons,
+      nativeApiSources: info.nativeApiDetails || [],
       bridgedComponents: info.bridgedComponents,
       bridgedReasons,
       complexParsers: info.complexParsers || [],

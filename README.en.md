@@ -13,7 +13,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.0-0ea5e9.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.0-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
@@ -28,15 +28,15 @@
 # 1) 30-second zero-config onboarding (zero pre-install; Node 22 LTS or Node 24 LTS recommended)
 npx mp-headless-runtime init
 
-# 2) Give Cursor / Claude Code / Codex a 13-tool WeChat Mini Program MCP Server:
+# 2) Give Cursor / Claude Code / Codex a 14-tool WeChat Mini Program MCP Server (with hot mp_reload & stale-proof fingerprinting):
 # { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
 ```
 
 ---
 
-> **Why this exists:** Web engineers and coding agents have Playwright + Playwright MCP to close the *"code → build → verify → self-heal"* loop in seconds during local development and CI. WeChat Mini Program teams have lacked a lightweight, CI-friendly headless verification layer to complement official WeChat DevTools and real-device QA.
+> **Why this exists:** Web engineers and coding agents have Playwright + Playwright MCP to close the *"code → build → verify → self-heal"* loop in seconds during local development and CI. WeChat Mini Program teams and AI coding agents have lacked a fast, stale-proof headless verification inner loop with explicit handoff boundaries.
 >
-> `mp-headless-runtime` runs **your own compiled WeChat Mini Program artifacts** (**Native WeChat**, **Taro 3/4**, and **UniApp Vue 2/3**) read-only on macOS, Windows, and Linux CI—handling ~90% of logic & layout routes locally in seconds, while automatically routing strict native/Skyline routes to official WeChat DevTools via `--provider hybrid` (`miniprogram-automator`), with Playwright-style `test()` / `expect()` specs, 4-device responsive/dark/large-font matrix testing, automated UX & performance auditing, interactive HTML Report 3.0, and a 13-tool MCP Server.
+> `mp-headless-runtime` runs **your own compiled WeChat Mini Program artifacts** (**Native WeChat**, **Taro 3/4**, and **UniApp Vue 2/3**) read-only on macOS, Windows, and Linux CI—handling everyday logic & DOM/WXSS layout routes in seconds (`mp_reload` hot-reloads after edits with zero stale cache), while explicitly disclosing any out-of-scope **Skyline, strict native components, plugins, or real payment/hardware flows** in a structured **`handoff`** manifest (or routing them via `--provider hybrid` to `official-ide`) alongside Playwright-style `test()` / `expect()` specs, a 4-device matrix, Report 3.0, and a 14-tool MCP Server.
 
 ### At a Glance: Why `mp-headless-runtime`?
 
@@ -47,7 +47,7 @@ npx mp-headless-runtime init
 | **First-Time Setup** | Manual DevTools CLI & project config | **`npx mp-headless init`** — 30s auto-detect, UX preview & `.spec.ts` scaffold |
 | **UI Ecosystem** | Official simulator | Verified on **Native, Taro 3/4, UniApp Vue 2/3** + **`@vant/weapp`**, **`tdesign-miniprogram`**, **`weui-miniprogram`** (`0` `wx.*` gaps) |
 | **Visual & UX Matrix** | Single simulator viewport | 4-device side-by-side matrix (**iPhone SE / 15 Pro / Dark / 22px Care Large Font**) + UX Scorecard |
-| **AI Coding Agents** | Manual GUI check | Built-in **13-tool MCP Server** (`npx -y mp-headless-mcp`, live `mp_ux_audit` & compact `ai-summary.json`, 95%+ token compression) |
+| **AI Coding Agents** | Manual GUI check | Built-in **14-tool MCP Server** (`npx -y mp-headless-mcp`, stale-proof `mtime+size` pool, **`mp_reload`**, live `mp_ux_audit`, `.spec` gating & explicit **`handoff`** manifest) |
 | **Security & Air-Gap** | Manual log scrubbing | **Zero-plaintext PII redaction** + SHA-256 `seal.json` gate + offline `.zip` bundle |
 | **Strict Native / Skyline** | Native DevTools / real device | **`--provider hybrid`** auto-routes strict native/payment/Skyline back to official DevTools |
 
@@ -102,8 +102,9 @@ Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-lar
   - **Visual Snapshot Approval Workbench (`--update-snapshots [all|changed|missing|none]` / `-u` + `snapshots` / `snapshots approve`)**: Playwright-compatible update modes (`-u` updates only changed baselines with zero churn on matching PNGs), offline interactive `snapshots-review.html` (3-Up Trio, Curtain Slider, Blink Toggle, Diff Heatmap), and safe SHA-256-audited baseline promotion (`snapshots approve --dry-run | --id | --all`) that never alters `seal.json`.
   - **First-Party GitHub Action (`uses: Wangjian-damon/mp-headless-runtime@v1`) & Sticky PR Comment Card (`pr-comment`)**: 5-line CI integration that runs headless E2E + UX/Route-Coverage gates, uploads Report 3.0 + `snapshots-review.html`, and upserts a single zero-plaintext sticky PR quality gate summary card in place.
   - `--concurrency N` (`--parallel-mode auto|workers|async`), `--retries N` (`FLAKY` classification + `--fail-on-flaky`), `expectedFail` (known-gap tracking with expiry), `--shard K/N` + cryptographically verified `merge-reports`, JUnit XML, and `pr-summary.md`.
-- **AI-Native MCP Server (13 Tools, 95%+ Token Compression & `ai-summary.json`)**:
-  - Zero-dependency stdio JSON-RPC 2.0 MCP server (`mp-headless-mcp` / `node src/cli.mjs mcp`): `mp_launch` (warm pool + LRU/TTL reaping), `mp_snapshot` (semantic WXML tree with stable `[ref=e1]` IDs), `mp_act`, `mp_inspect_state`, `mp_network`, `mp_screenshot`, **`mp_ux_audit` (live DOM overflow / tap-target / WCAG contrast / `setData` UX audit with fix suggestions)**, `mp_mock`, `mp_diagnose`, `mp_export_contract`, `mp_verify_gate` (includes compact `ai-summary.json` for agent self-healing), `mp_inspect_artifact`, and `mp_close`.
+- **AI-Native MCP Server (14 Tools, 95%+ Token Compression, Incremental `mp_reload`, Console Telemetry & Actionable `handoff` Closure)**:
+  - Zero-dependency stdio JSON-RPC 2.0 MCP server (`mp-headless-mcp` / `node src/cli.mjs mcp`): `mp_launch` (`device` / `viewport` / `colorScheme` / `wechatChrome` / `buildCommand` / `hybrid` + `mtime+size` stale-proof pool + zero-plaintext **`consoleLogs`**), **`mp_reload` (optional safe `runBuild` / `buildCommand` pre-reload execution that preserves the live session on build failure, incremental asset/file reuse via `refreshStats`, selective route CSS invalidation, live Chromium keepalive, optional `includeUxAudit` single-roundtrip check)**, `mp_snapshot`, `mp_act` (`newConsoleLogs`), `mp_inspect_state`, `mp_network`, `mp_screenshot` (`includeWeChatChrome` + automatic custom-navbar floating capsule & **`capsule-overlap`** UX check), **`mp_ux_audit`**, `mp_mock`, `mp_diagnose` (includes `CONSOLE_ERRORS` & route `handoff`), `mp_export_contract`, `mp_verify_gate`, `mp_inspect_artifact`, and `mp_close`.
+  - **Actionable Handoff Export & Merge CLI**: `mp-headless handoff --run <dir>` slices out-of-scope required routes into `handoff-contract.json` + `handoff-ticket.md`; after `official-ide` verification, `mp-headless handoff merge --headless <dir> --official <dir> --out runs` cryptographically merges both runs into a sealed `RELEASE_GATE_PASS_HYBRID` run.
 - **Tamper-Evident Quality Gate & Automatic PII Redaction**:
   - SHA-256 `seal.json` binding artifact, contract, results, screenshots, and trace bundles; read-only `gate` verification and two-tier `policy --mode pr|release`.
   - Unified zero-plaintext redaction across `results.json`, trace JSON (`stateDiff`, `pageData`, `networkDelta`, `diagnostics`, `wxml`), `events.jsonl`, `assertions.csv`, `report.html`, `inspect`, and MCP responses for tokens, cookies, `openid`/`union_id`/`sessionId`, phone/card/ID numbers, and enterprise customer/operator IDs (`custNo`, `customerNo`, `custId`, `cifNo`, `acctNo`, `certNo`, `operNo`, `staffNo`, `empNo`, including nested/truncated JSON strings and console logs).
@@ -238,12 +239,13 @@ Add to **Claude Code**, **Cursor**, **Codex**, **Windsurf**, or **Antigravity** 
 > In air-gapped / offline environments, point directly to the local install instead: `"command": "node", "args": ["/path/to/mp-headless-runtime/src/mcp/index.mjs"]`.
 
 Example autonomous AI verification loop:
-1. `mp_launch({ artifact: "./dist/weapp", provider: "browser-visual", mocks: [...] })` → returns `sessionId` + semantic snapshot with `[ref=e1]`, `[ref=e2]`, ...
-2. `mp_act({ sessionId, action: "tap", ref: "e4" })` → returns snapshot diff & new `wx.request` calls.
-3. `mp_diagnose({ sessionId })` → one-call blank-screen / missing-mock / error root-cause summary.
-4. `mp_screenshot({ sessionId, layoutCheck: "noHorizontalOverflow" })` → returns inline PNG + layout verdict.
-5. `mp_export_contract({ sessionId, outPath: "./tests/flow.json" })` → freezes the explored trajectory into a reusable regression contract.
-6. `mp_verify_gate({ artifact: "./dist/weapp", contractPath: "./tests/flow.json", strictMocks: true })` → emits SHA-256 `seal.json` + `report.html`.
+1. `mp_launch({ artifact: "./dist/weapp", provider: "browser-visual", device: "iphone-15-pro", buildCommand: "npm run build:weapp", mocks: [...] })` → returns `sessionId`, structured `handoff` checklist, and semantic snapshot with `[ref=e1]`, `[ref=e2]`, ...
+2. After editing source code: call **`mp_reload({ sessionId, runBuild: true, snapshotMode: "diff", includeUxAudit: true })`** (or rebuild first and omit `runBuild`) → runs direct build safely without shell chaining (preserving the live session on `BUILD_FAILED`), refreshes changed files while keeping Chromium warm & preserving mocks/storage, and returns minimal semantic diff + `consoleLogs` + optional `uxAudit`.
+3. `mp_act({ sessionId, action: "tap", ref: "e4" })` → returns snapshot diff & new `wx.request` calls.
+4. `mp_diagnose({ sessionId })` → one-call blank-screen / missing-mock / error root-cause & `handoff` summary.
+5. `mp_screenshot({ sessionId, layoutCheck: "noHorizontalOverflow" })` → returns inline PNG + layout verdict.
+6. `mp_export_contract({ sessionId, outPath: "./tests/flow.json" })` → freezes the explored trajectory into a reusable regression contract.
+7. `mp_verify_gate({ artifact: "./dist/weapp", contractPath: "./tests/flow.json", strictMocks: true })` (or pass `specPath` for `.spec.ts`) → emits SHA-256 `seal.json`, `ai-summary.json` (with full `handoff` manifest), and `report.html`.
 
 ### 7. Official First-Party GitHub Action (5-Line CI + Sticky PR Summary)
 
@@ -298,12 +300,14 @@ npx mp-headless merge-reports --runs runs/<shard-1-id>,runs/<shard-2-id> --out r
 # Interactive Chromium Recorder (click UI -> contract.json + JS spec)
 npx mp-headless record --artifact dist/weapp --out recorded.json --spec recorded.mjs
 
-# Read-only SHA-256 gate verification & two-tier release policy
+# Read-only SHA-256 gate verification, actionable handoff export/merge & two-tier release policy
 npx mp-headless gate --run runs/<run-uuid> --strict-mocks
+npx mp-headless handoff --run runs/<headless-run-uuid>
+npx mp-headless handoff merge --headless runs/<headless-run-uuid> --official runs/<official-run-uuid> --out runs
 npx mp-headless policy --run runs/<run-uuid> --mode pr
 
-# Full automated test suite & engineering guardrails from repo checkout (98 tests across 30 suites)
-npm run check && npm test
+# Full automated test suite, engineering guardrails, and zero-network AI-loop/handoff benchmark
+npm run check && npm test && npm run bench:ai
 ```
 
 ---
@@ -330,6 +334,9 @@ npm run check && npm test
 | **`@vant/weapp`** | `1.11.7` | Verified (`0` `wx.*` gaps) | `van-nav-bar`, `van-tabs`, `van-cell`, `van-field`, `van-switch`, `van-button` (`bind:click`), `van-popup` |
 | **`tdesign-miniprogram`** | `1.18.0` | Verified (`0` `wx.*` gaps) | `t-navbar`, `t-tabs`, `t-cell`, `t-switch`, `t-tag`, `t-button` (`virtualHost: true`, `boundingBox`, `screenshot`) |
 | **`weui-miniprogram`** | `1.5.6` | Verified (`0` `wx.*` gaps) | `mp-navigation-bar`, `mp-cells`, `mp-badge`, `mp-dialog` (`<template>` shorthand), `mp-toptips` |
+| **`wot-design-uni`** | `UniApp Vue 3` component conventions | Verified (`0` `wx.*` gaps) | `wd-tabs`, `wd-cell`, `wd-button`, `wd-popup` (`virtualHost`, `custom-class`, `SelectorQuery.in(this)`, MCP gate) |
+| **`uview-plus`** | `UniApp` custom-navbar conventions | Verified (`0` `wx.*` gaps) | `u-navbar` (`getMenuButtonBoundingClientRect()` clearance, 0 `capsule-overlap`), `u-input`, `u-button` |
+| **`nutui-taro`** | `Taro 4` React CSS-var conventions | Verified (`0` `wx.*` gaps) | `nut-tabs`, `nut-cell`, `nut-popup`, `nut-button` (`--nutui-brand-color` CSS vars, MCP gate) |
 
 > Clone and run 3 ready-to-execute starter templates in [`examples/README.md`](./examples/README.md) (Native / Taro `.spec.ts` / UniApp Vue 3 `.spec.ts`).
 
@@ -358,7 +365,7 @@ npm run check && npm test
 npm run pack:offline
 ```
 
-Builds `dist-offline/mp-headless-runtime-offline-v1.2.0.zip` (and `.tar.gz`) containing:
+Builds `dist-offline/mp-headless-runtime-offline-v1.4.0.zip` (and `.tar.gz`) containing:
 - Zero-network `npm-cache/` (verified offline install)
 - `LICENSES.json` & `SHA256SUMS.txt`
 - `ci-templates/` (GitHub Actions, GitLab CI, Jenkins)
@@ -380,12 +387,12 @@ Starting with **`v1.0.0`**, `mp-headless-runtime` adheres strictly to [SemVer 2.
 
 - [x] Native / Taro 3 & 4 / UniApp Vue 2 & 3 read-only fidelity (zero `node_modules` patching)
 - [x] End-to-end verification across 5 landmark open-source Mini Programs (Native / Taro 4.2 / UniApp Vue 3) and `@vant/weapp`, `tdesign-miniprogram`, `weui-miniprogram`
-- [x] 30-second `npx mp-headless init`, native `.spec.ts`, 4-device UX matrix, Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), 13-tool MCP Server & Official MCP Registry `server.json`
+- [x] 30-second `npx mp-headless init`, native `.spec.ts`, 4-device UX matrix, Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), 14-tool MCP Server (`mp_reload` + structured `handoff`) & Official MCP Registry `server.json`
 - [x] Full-chain zero-plaintext PII redaction, SHA-256 tamper-evident gate, npm OIDC SLSA Provenance, and air-gapped offline bundles
 - [x] Live GitHub Pages interactive Report 3.0 demo & runnable 3-stack `examples/`
 - [x] Interactive visual snapshot approval CLI (`--update-snapshots [all|changed|missing|none]` / `-u` + `snapshots` diff workbench + `snapshots approve`)
 - [x] First-party Composite GitHub Action (`uses: Wangjian-damon/mp-headless-runtime@v1`) with zero-plaintext sticky PR comment summary (`pr-comment`)
-- [ ] Expanded public UI library matrix (`wot-design-uni`, `uview-plus`, `nutui-taro`) — [request a library](https://github.com/Wangjian-damon/mp-headless-runtime/issues/new?template=compat_request.yml)
+- [x] Expanded public UI library matrix (`wot-design-uni`, `uview-plus`, `nutui-taro`) — [request a library](https://github.com/Wangjian-damon/mp-headless-runtime/issues/new?template=compat_request.yml)
 
 Have a question, compatibility request, or CI story to share?
 - **Questions & showcase**: [GitHub Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)

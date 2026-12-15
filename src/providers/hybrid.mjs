@@ -241,6 +241,17 @@ export function createHybridProvider(options = {}) {
         await primaryProvider.beginRun(artifactRoot);
       }
     },
+    async refreshArtifact(artifactRoot, opts = {}) {
+      routeRiskCacheRoot = null;
+      routeRiskProfile = null;
+      await ensureRouteRisk(artifactRoot);
+      if (typeof primaryProvider.refreshArtifact === 'function') {
+        await primaryProvider.refreshArtifact(artifactRoot, opts);
+      }
+    },
+    getLastRefreshStats() {
+      return typeof primaryProvider.getLastRefreshStats === 'function' ? primaryProvider.getLastRefreshStats() : null;
+    },
     async dispose() {
       const errs = [];
       if (typeof primaryProvider.dispose === 'function') {
