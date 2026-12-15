@@ -4,42 +4,51 @@
 
 # `mp-headless-runtime`
 
-**微信小程序界的 Playwright + AI MCP 闭环验证引擎：免微信开发者工具、免扫码养肉鸡，Linux / macOS / Windows CI 直跑原生 / Taro / UniApp 真实编译产物，自带多端暗黑/大字 UX 矩阵、交互式 Report 3.0（流转图 / 三泳道瀑布图 / 路由覆盖率 / CPU 热点剖析）与全链路零明文脱敏。**
+**在 Linux CI 里无头跑微信小程序 E2E：不用微信开发者工具、不用扫码，以只读方式直接运行你编译出来的真实产物（原生 / Taro / UniApp），同时给 AI 编程助手一个能自己验证的闭环。**
 
-**简体中文** | [English](./README.en.md) · [在线交互 Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [示例工程 (`examples/`)](./examples/README.md) · [更新日志](./CHANGELOG.md) · [交流讨论区](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+**简体中文** | [English](./README.en.md) · [在线交互 Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [支持矩阵与边界](./docs/SUPPORT_MATRIX.md) · [完整能力说明](./docs/CAPABILITIES.md) · [示例工程 (`examples/`)](./examples/README.md) · [更新日志](./CHANGELOG.md) · [交流讨论区](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
 
 [![npm version](https://img.shields.io/npm/v/mp-headless-runtime.svg)](https://www.npmjs.com/package/mp-headless-runtime)
 [![CI (三端矩阵)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.4.0-0ea5e9.svg)](./CHANGELOG.md)
 [![零魔改 node_modules](https://img.shields.io/badge/node__modules_%E9%9B%B6%E9%AD%94%E6%94%B9-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
 
-### 10 秒体验：在线 Demo · 30 秒上手 · Cursor / Claude Code MCP
-
-> **立即点开真实 CI 跑出的在线交互报告（免安装）**：
-> - **[交互式 Report 3.0（路由覆盖率 / SVG 页面流转图 / 三泳道瀑布图 / Trace 红点 / V8 CPU 热点）](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)**
-> - **[4 端响应式 / 暗黑模式 / 22px 微信关怀大字版矩阵报告](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
+## 30 秒看到结果
 
 ```bash
-# 1) 30 秒零配置上手（免预装，推荐 Node 22 LTS 或 Node 24 LTS）
-npx mp-headless-runtime init
-
-# 2) 一键给 Cursor / Claude Code / Codex 装上 14 工具微信小程序 MCP（含代码修改热重载 mp_reload 与防陈旧指纹）
-# 在 MCP 配置中添加:
-# { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+# 在你的小程序工程里（需要 Node.js >= 22）
+npm install -D mp-headless-runtime
+npx mp-headless init     # 自动识别编译产物 → 跑首页 → 出报告 + 生成起步用例
+npx mp-headless test --config mp-test.config.mjs
 ```
+
+仓库自带 Taro 示例的真实运行结果（macOS / Node 22，`--provider browser-visual --ux-audit --trace on`）：
+
+| 用例 | 断言 | 耗时 | 结论 | 产物 |
+|---|---|---|---|---|
+| **9 / 9 通过** | **40 / 40 通过** | **约 8 秒** | `PASS_BROWSER_VISUAL` | 单文件离线 `report.html` + 11 张截图 + Trace |
+
+> 手头没有小程序工程？直接打开 **[在线 Report 3.0 Demo](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)**，不用装任何东西就能看到真实 CI 跑出的交互报告；也可以看 **[4 端矩阵报告](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**。
+
+### 给 AI 编程助手接上验证闭环（Cursor / Claude Code / Codex）
+
+```json
+{ "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+```
+
+14 个 MCP 工具覆盖「编译 → 无头渲染 → `mp_reload` 热重载 → 点击 → 截图 / UX 体检 → 自愈」；超出无头能力范围的页面（Skyline、严格原生组件、真机支付/硬件）会输出结构化 `handoff` 清单交给官方开发者工具或真机复验，**不虚假报绿**。
 
 ---
 
-> **为什么需要它？**
-> - **核心定位（AI Coding 极速无头内环 + 诚实可控 Handoff）**：让 AI Agent（Cursor / Claude Code / Codex）写完小程序后无需人工切去微信开发者工具点点点，即可在秒级内完成「编译 → 无头渲染 → `mp_reload` 热更新 → 点击交互 → 看截图 & UX 体检 → 自愈修复」闭环；并将 Skyline、严格原生组件与真机支付/硬件能力通过结构化 **`handoff` 清单**（含精确路由、源码定位、复验命令与人工清单）诚实交接至 `official-ide` 或真机，绝不虚假报绿。
-> - **对前端与测试团队**：微信开发者工具没有 Linux 版、CI 自动化得养肉鸡且扫码登录态动辄掉线、官方 `miniprogram-automator` 跑近百条用例要近半小时；`mp-headless-runtime` 让你在 Linux CI 里 **5 分钟跑完 98 条用例（提速 5.4 倍）**，并输出带点击落点、状态 Diff 和大字模式溢出标注的交互式审批报告。
->
-> `mp-headless-runtime` 直接以**只读方式**运行你**自有工程的真实编译产物**（**原生微信小程序**、**Taro 3/4 `dist/weapp`**、**UniApp Vue 2/3 `dist/build/mp-weixin`**），数秒覆盖常规逻辑与布局路由，并通过 `--provider hybrid` 将严格原生 / Skyline 路由自动分流至微信官方开发者工具（`miniprogram-automator`）或输出结构化 `handoff` 交接单，与真机发版复验形成互补。
+## 为什么需要它
+
+- **给 AI Coding**：Agent 写完小程序后不用人工切去微信开发者工具点点点，秒级完成「编译 → 渲染 → 热更新 → 交互 → 看截图 → 修复」闭环。
+- **给前端与测试团队**：微信开发者工具没有 Linux 版，CI 自动化得养 Windows 机器且扫码登录态动辄掉线；官方 `miniprogram-automator` 跑近百条用例要近半小时。`mp-headless-runtime` 在 Linux CI 里纯命令行直跑，实测 98 条用例 5 分 12 秒。
+- **边界说清楚**：只读运行你自有工程的真实编译产物；常规逻辑与布局路由走无头引擎，严格原生 / Skyline / 支付类路由交给 `--provider hybrid` 分流至官方工具，或输出 `handoff` 交接单，与真机发版复验形成互补。
 
 ### 一眼看懂：对比传统微信开发者工具自动化
 
@@ -82,35 +91,19 @@ npx mp-headless-runtime init
 
 ---
 
-## 核心能力亮点
+## 核心能力速览
 
-- **三栈真实产物与主流组件库只读保真（零 `node_modules` 魔改，`artifactBefore.sha256 === artifactAfter.sha256`）**：
-  - 全面覆盖 **原生小程序**、**Taro 3/4（`dist/weapp`）**、**UniApp Vue 2/3（`dist/build/mp-weixin`）**，已完成 **`@vant/weapp@1.11.7`**、**`tdesign-miniprogram@1.18.0`**、**`weui-miniprogram@1.5.6`** 全量实测（`0` `wx.*` 缺口），并端到端跑通三大标杆开源小程序：**`EastWorld/wechat-app-mall`**（21.9k★ / 97 路由）、**`wechat-miniprogram/miniprogram-demo`**（7.2k★ / 356 路由）、**`Tencent/tdesign-miniprogram-starter-retail`**（29 路由 / `custom-tab-bar` / 免构建 npm）以及 15MB / 381 路由企业级生产包。
-  - **免微信开发者工具虚拟 `miniprogram_npm` 映射与真实微信模块解析**：Linux CI 执行 `npm ci` 后无需打开开发者工具点击「构建 npm」，内存只读直连 `node_modules/<pkg>/<pkg.miniprogram || main>`；同时支持微信裸本地/根路径 `require('config.js')`、`require('/utils/auth')` 与 `custom-tab-bar` 样式投影 + 灵动岛/胶囊几何精准对齐。
-  - 内置 WXML 注释清理（防止 `<include>` 内打断 `wx:if`/`wx:elif`/`wx:else` 链）、`<template data="{{a, b}}"/>` ES6 简写展开、WXS 分词级 `.constructor` 与 `getRegExp(pattern[, flags])` 语义对齐、Taro 动态/重复 `id` 与 `selectComponent('#id')` 同步、自定义组件宿主点击委派（Vant `bind:click` / TDesign `catch:tap`）、`virtualHost: true`（`display: contents`）与 `<block>` 文本几何投影、`<picker>` 原生 `change`/`detail`、`[hidden]` 显隐与命中穿透投影、UniApp Vue 3 作用域插槽 / `:class` 数组表达式 / `externalClasses`（`data-v-*`），以及 45+ 常用冷启动 `wx.*` API。
-- **Playwright 风格编程式测试框架（`mp-headless-runtime/test`、原生 `.spec.ts` / `.spec.mjs` & `npx mp-headless init`）**：
-  - **30 秒零配置上手（`npx mp-headless init`）**：自动识别编译产物与框架栈、自动兜底冷启动接口、立刻产出首页实拍 Report 3.0 + UX 体验体检报告，并生成可直接跑绿的 `mp-test.config.mjs` 与 `mp-tests/smoke.spec.{ts,mjs}`。
-  - 支持标准 JS/TS `.spec.ts` / `.spec.mjs`：`test`、`test.describe`、`beforeEach`/`afterEach`、`test.use`、`test.step`、`test.extend(...)` 自定义 Fixture、链式 `Locator`（`locator`、`getByText`、`getByPlaceholder`、`getByRole`、`.within`、`.first`、`.nth`、`.waitFor`、`.boundingBox`、`.screenshot`）、`page.waitForSelector`，以及自动重试断言 `expect(page)` / `expect(locator)`（`toHaveText`、`toHaveNoOverflow`、`toMatchScreenshot`、`toHaveCSS`、`toBeInViewport`、`toBeDisabled`、`toBeChecked`、`toHaveValue`、`toHaveAttribute`、`toPassUxAudit`）与 `expect.soft`。
-  - 支持 **`bootMode: 'entry-navigate' | 'direct'`**：默认 `entry-navigate` 先走 `app.json` 入口页生命周期（保留登录守卫与全局上下文初始化）再跳转业务路由；无需入口页初始化时可通过 `--boot-mode direct` 获得极致冷启动提速。
-- **双向 Chromium WebView 渲染引擎 v2 & `--provider hybrid` 双引擎自动升舱至内置微信 IDE**：
-  - **双向布局与事件闭环**：真实将 Chromium 排出的 `getBoundingClientRect()` / `scrollOffset` / `computedStyle` 回传给 `wx.createSelectorQuery()`，真实回流 `<image bindload>` 宽高，支持同路由增量 DOM Patch（保留滚动位置与字体）、本地 `.ttf/.woff/.woff2` 字体图标离线内联，以及 `<swiper>` / `<progress>` / `<radio>` / `<checkbox>` / `<button type="primary|warn">` 微信原生控件保真。
-  - **洁净室原生组件桥接**：MIT 洁净室桥接 `<canvas type="2d">` / 旧版 `<canvas>`（Chromium Skia `<canvas>` 逐条重放真实像素 + `wx.canvasToTempFilePath`）、`<map>`（`wx.createMapContext` + 实时 SVG 点线圆投影）、`<video>`（状态机 + 弹幕 + 离线播放器 UI），以及 Skyline `wx.worklet` / `applyAnimatedStyle` 防崩溃垫片。
-  - **`--provider hybrid` 双轨 UI/UX 门禁（无头极速 + 超范围自动转交微信 IDE）**：90% 常规与桥接页走本地无头引擎；支持 **`--official-routes /pages/parser/*,/pages/pay/*`** 按路径精准分流，且默认开启 **`autoEscalate`**（一旦检测到复杂组件空屏或无头渲染报错，自动无缝升舱至本地/WS 微信开发者工具 `official-ide`）；`official-ide` 现已完整支持同等 **UX 评分审计（`runUxAudit`）** 与 **像素级视觉基线审批（`compareScreenshots` / `snapshots`）**，统一合出 **`PASS_HYBRID`** 封签报告与 Sticky PR 卡片。
-- **多端矩阵、小程序专项 UX/性能体检与 Report 3.0**：
-  - 复用 `playwright-core` 内置 `devices`、`colorScheme`、`locator.screenshot()`、`locator.boundingBox()` 与原生 `context.tracing`（`--playwright-trace`）。
-  - 内置 8 款微信/移动端预设（`mp-headless devices`：`iphone-15-pro`、`iphone-se`、`iphone-se-compact`、`android-360`、`pixel-7`、`ipad-mini`、`wechat-dark`、`wechat-large-font`）。
-  - **Report 3.0 专业可视化（零额外依赖单文件离线 HTML）**：自动产出 **页面路由覆盖率**（对比 `app.json` 主包与分包声明路由）、**SVG 页面交互流转图（Page Flow Graph）**、**Steps + `wx.request` + `setData` 三泳道联合毫秒瀑布图**、**一站式失败根因诊断卡**，以及按需开启的 **V8 CPU 热点剖析**（`--cpu-profile` 导出标准 `.cpuprofile` 火焰图 + 热点条形图）。
-  - **自动化小程序 UX & MiniTest 级性能审计 + 可卡点 CI 门禁阈值（`--ux-audit` / `--min-route-coverage` / `--min-ux-score` / `--max-ux-errors` / `--fail-on-perf-warnings`）**：热区尺寸、WCAG 对比度（自动豁免 placeholder / disabled 控件）、极小字号、安全区/吸底遮挡、裂图/拉伸、无障碍名称、`setData` 单次体积（>256KB）/高频突发/**冗余未绑定字段（`redundant-setdata`）**、**重复网络请求（`duplicate-network-request`）**、**串行请求瀑布阻塞（`serial-request-waterfall`）**、`tap` 响应延迟与死点击检测，采用 Lighthouse 风格按规则封顶计分，并可在 `mp-test.config.mjs` / CLI / MCP 直接配置硬门禁阈值。
-- **真多核并行池、视觉基线审批 CLI 与官方 GitHub Action**：
-  - **视觉基线审批工作台（`--update-snapshots [all|changed|missing|none]` / `-u` + `snapshots` / `snapshots approve`）**：支持 Playwright 风格按需更新基线（`-u` 仅更新发生像素差异的基线，不产生无谓 Git 变更），生成单文件离线交互式 Diff 审批页 `snapshots-review.html`（3-Up / 卷帘滑块 / 闪烁切换 / 差异热图），并支持按 ID 或全量 `snapshots approve --dry-run` 安全晋升基线（绝不破坏 `seal.json` 封签）。
-  - **官方 GitHub Action（`uses: Wangjian-damon/mp-headless-runtime@v1`）与零明文 Sticky PR 评论卡片（`pr-comment`）**：5 行 YAML 即可在 PR 中跑完无头测试 + UX/路由覆盖率门禁 + 自动上传 Report 3.0 产物，并原位更新（绝不刷屏）带 KPI 表格、失败根因、视觉 Diff 与待补路由建议的 PR 质量验收卡片。
-  - `--concurrency N`（多进程 Worker 池 + Chromium 复用）、`--retries N`（`FLAKY` 归类 + `--fail-on-flaky`）、`expectedFail`（已知缺口标记与过期治理）、`--shard K/N` + SHA-256 验签合并 `merge-reports`、JUnit XML 与 `pr-summary.md`。
-- **AI 原生 MCP Server（14 工具，95%+ Token 压缩 + 增量 `mp_reload` + 运行日志 + 结构化 `handoff`）**：
-  - 零额外依赖 stdio JSON-RPC 2.0 MCP 服务（`mp-headless-mcp` / `node src/cli.mjs mcp`）：`mp_launch`（支持 `device` / `viewport` / `colorScheme` / `wechatChrome` / `buildCommand` / `hybrid` + `mtime+size` 指纹防陈旧温热池 + 零明文脱敏 **`consoleLogs`**）、**`mp_reload`（支持安全 `shell: false` 的 `runBuild` / `buildCommand` 构建后热重载，构建失败或超时保留活跃会话；增量复用未变资源、选择性清样式缓存、保活 Chromium 并支持 `includeUxAudit` 单轮审计与 `refreshStats`）**、`mp_snapshot`（语义 WXML 树与稳定 `[ref=e1]`）、`mp_act`（返回 `newConsoleLogs` 与增量请求）、`mp_inspect_state`、`mp_network`、`mp_screenshot`（支持 `includeWeChatChrome` 原生顶栏与胶囊渲染，自定义导航栏自动校验 **`capsule-overlap`**）、**`mp_ux_audit`**、`mp_mock`、`mp_diagnose`（一键白屏、缺 Mock、`CONSOLE_ERRORS` 与 `handoff` 诊断）、`mp_export_contract`、`mp_verify_gate`、`mp_inspect_artifact`、`mp_close`。
-  - **可执行 Handoff 闭环 CLI**：`mp-headless handoff --run <dir>` 一键导出仅含超范围路由的 `handoff-contract.json` 与 GFM 检查单 `handoff-ticket.md`；`official-ide` 补跑后通过 `mp-headless handoff merge --headless <dir> --official <dir> --out runs` 验签归并产出 `RELEASE_GATE_PASS_HYBRID` 封签报告。
-- **防篡改质量门禁 & 全链路敏感信息脱敏**：
-  - `seal.json` 对被测产物、契约、结果、截图、Trace 全量 SHA-256 封签；支持只读 `gate` 复核与 `policy --mode pr|release` 两级放行策略。
-  - 全链路 0 明文自动脱敏覆盖 `results.json`、Trace（含 `stateDiff` / `pageData` / `networkDelta` / `diagnostics` / `wxml`）、`events.jsonl`、`assertions.csv`、`report.html`、`inspect` 与 MCP 输出，覆盖 Token、Cookie、`openid`/`union_id`/`sessionId`、手机号/卡号/证件号以及企业客户号与操作员号（`custNo`、`customerNo`、`custId`、`cifNo`、`acctNo`、`certNo`、`operNo`、`staffNo`、`empNo`，含嵌套/截断 JSON 字符串与控制台日志）。
+> 完整的能力明细、实现细节与实测数据已移至 **[docs/CAPABILITIES.md](./docs/CAPABILITIES.md)**，下面只保留一屏速览。
+
+| 能力 | 一句话 | 详见 |
+|---|---|---|
+| 三栈只读保真 | 原生 / Taro 3&4 / UniApp Vue 2&3，零 `node_modules` 魔改，产物 SHA-256 前后一致 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| 编程式测试框架 | `mp-headless-runtime/test`：`.spec.ts` / `test()` / `expect()` / 链式 `Locator`，`init` 零配置起步 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| 双向 Chromium 渲染 + hybrid 升舱 | Chromium 真实排版回流给 `createSelectorQuery`；超范围路由自动转交官方 IDE | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| 多端矩阵与 UX 审计 | 8 款机型预设、4 端同屏矩阵、Lighthouse 风格评分与 CI 硬阈值 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| Report 3.0 与视觉基线审批 | 路由覆盖率 / 流转图 / 三泳道瀑布 / CPU 热点；`snapshots` Diff 审批台 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| MCP Server（14 工具） | `mp_reload` 热重载、语义快照、`mp_ux_audit`、结构化 `handoff` 闭环 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
+| 防篡改门禁与全链路脱敏 | `seal.json` SHA-256 封签、`policy --mode pr\|release`、零明文 PII 脱敏 | [CAPABILITIES.md](./docs/CAPABILITIES.md) |
 
 ---
 
@@ -345,6 +338,8 @@ npm run check && npm test && npm run bench:ai
 ---
 
 ## 诚实能力与保真边界矩阵
+
+> 完整版（含必须 handoff 的清单、近似实现说明、已验证版本、未承诺事项、复现命令）见 **[docs/SUPPORT_MATRIX.md](./docs/SUPPORT_MATRIX.md)**。
 
 | 能力项 | `headless-logic` | `browser-visual` | `hybrid` | `official-ide` |
 |---|---|---|---|---|

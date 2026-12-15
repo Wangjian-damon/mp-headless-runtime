@@ -4,39 +4,51 @@
 
 # `mp-headless-runtime`
 
-**Playwright-grade headless runtime, multi-device UX audit, hybrid router, tamper-evident quality gate, interactive Report 3.0 (flow graph, 3-lane waterfall, route coverage, CPU profiler), and AI-native MCP Server for compiled WeChat Mini Programs.**
+**Headless E2E for WeChat Mini Programs on Linux CI: no WeChat DevTools, no QR login — run your own compiled artifacts (Native / Taro / UniApp) read-only, and give AI coding agents a verification loop they can close themselves.**
 
-[简体中文](./README.md) | **English** · [Live Interactive Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [Runnable Examples (`examples/`)](./examples/README.md) · [Changelog](./CHANGELOG.md) · [Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
+[简体中文](./README.md) | **English** · [Live Interactive Demo](https://wangjian-damon.github.io/mp-headless-runtime/) · [Support Matrix & Boundaries](./docs/SUPPORT_MATRIX.md) · [Full Capabilities](./docs/CAPABILITIES.en.md) · [Runnable Examples (`examples/`)](./examples/README.md) · [Changelog](./CHANGELOG.md) · [Discussions](https://github.com/Wangjian-damon/mp-headless-runtime/discussions)
 
 [![npm version](https://img.shields.io/npm/v/mp-headless-runtime.svg)](https://www.npmjs.com/package/mp-headless-runtime)
 [![CI (3-OS Matrix)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/mp-headless-runtime/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/demo-Report%203.0%20Live-10b981.svg)](https://wangjian-damon.github.io/mp-headless-runtime/)
 [![Node.js >= 22](https://img.shields.io/badge/node-22%20%7C%2024%20LTS-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.4.0-0ea5e9.svg)](./CHANGELOG.md)
 [![Zero node_modules Patching](https://img.shields.io/badge/node__modules_patching-zero-success.svg)](./CONTRIBUTING.md)
 
 ---
 
-### Try in 10 Seconds: Live Demo · 30s Init · Cursor / Claude Code MCP
-
-> **Explore live CI-generated interactive reports directly in your browser (zero install)**:
-> - **[Interactive Report 3.0 (Route Coverage, SVG Page Flow Graph, 3-Lane Waterfall, Trace Tap Dot, V8 CPU Hotspots)](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)**
-> - **[4-Device Responsive, Dark Mode & 22px WeChat Care Large-Font Matrix](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**
+## 30-Second Result
 
 ```bash
-# 1) 30-second zero-config onboarding (zero pre-install; Node 22 LTS or Node 24 LTS recommended)
-npx mp-headless-runtime init
-
-# 2) Give Cursor / Claude Code / Codex a 14-tool WeChat Mini Program MCP Server (with hot mp_reload & stale-proof fingerprinting):
-# { "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+# In your Mini Program project (Node.js >= 22)
+npm install -D mp-headless-runtime
+npx mp-headless init     # auto-detect compiled artifact -> render home -> report + starter spec
+npx mp-headless test --config mp-test.config.mjs
 ```
+
+Actual run on the bundled Taro fixture (macOS / Node 22, `--provider browser-visual --ux-audit --trace on`):
+
+| Cases | Assertions | Duration | Verdict | Artifacts |
+|---|---|---|---|---|
+| **9 / 9 passed** | **40 / 40 passed** | **~8s** | `PASS_BROWSER_VISUAL` | offline single-file `report.html` + 11 screenshots + traces |
+
+> No Mini Program at hand? Open the **[live Report 3.0 demo](https://wangjian-damon.github.io/mp-headless-runtime/report-3.0.html)** (zero install) to see a real CI-generated interactive report, or the **[4-device matrix report](https://wangjian-damon.github.io/mp-headless-runtime/matrix-report.html)**.
+
+### Give AI Coding Agents a Verification Loop (Cursor / Claude Code / Codex)
+
+```json
+{ "mcpServers": { "mp-headless": { "command": "npx", "args": ["-y", "mp-headless-runtime", "mcp"] } } }
+```
+
+14 MCP tools cover compile -> headless render -> `mp_reload` hot reload -> act -> screenshot / UX audit -> self-heal. Out-of-scope pages (Skyline, strict native components, real payment/hardware) are emitted as a structured `handoff` manifest for the official DevTools or a real device — **no fake green**.
 
 ---
 
-> **Why this exists:** Web engineers and coding agents have Playwright + Playwright MCP to close the *"code → build → verify → self-heal"* loop in seconds during local development and CI. WeChat Mini Program teams and AI coding agents have lacked a fast, stale-proof headless verification inner loop with explicit handoff boundaries.
->
-> `mp-headless-runtime` runs **your own compiled WeChat Mini Program artifacts** (**Native WeChat**, **Taro 3/4**, and **UniApp Vue 2/3**) read-only on macOS, Windows, and Linux CI—handling everyday logic & DOM/WXSS layout routes in seconds (`mp_reload` hot-reloads after edits with zero stale cache), while explicitly disclosing any out-of-scope **Skyline, strict native components, plugins, or real payment/hardware flows** in a structured **`handoff`** manifest (or routing them via `--provider hybrid` to `official-ide`) alongside Playwright-style `test()` / `expect()` specs, a 4-device matrix, Report 3.0, and a 14-tool MCP Server.
+## Why It Exists
+
+- **For AI coding**: agents no longer need a human to click around WeChat DevTools after every edit — compile -> render -> hot reload -> interact -> screenshot -> fix, in seconds.
+- **For front-end & QA teams**: WeChat DevTools has no Linux build, CI automation means maintaining Windows boxes with QR-login sessions that drop, and official `miniprogram-automator` takes ~half an hour for ~100 cases. `mp-headless-runtime` runs straight from the CLI on Linux CI — 98 cases in 5m 12s in our measurement.
+- **Honest boundaries**: it runs your own compiled artifacts read-only; everyday logic & layout routes go through the headless engine, while strict native / Skyline / payment routes are routed to the official tool via `--provider hybrid` or emitted as a `handoff` manifest — complementary to real-device release verification.
 
 ### At a Glance: Why `mp-headless-runtime`?
 
@@ -79,35 +91,19 @@ Run one spec across `iphone-se`, `iphone-15-pro`, `wechat-dark`, and `wechat-lar
 
 ---
 
-## Key Capabilities
+## Key Capabilities at a Glance
 
-- **3-Stack Read-Only Compilation Fidelity** (zero `node_modules` patching; `artifactBefore.sha256 === artifactAfter.sha256`):
-  - **Native WeChat**, **Taro 3/4 (`dist/weapp`)**, and **UniApp Vue 2/3 (`dist/build/mp-weixin`)** — verified against **`@vant/weapp@1.11.7`**, **`tdesign-miniprogram@1.18.0`**, and **`weui-miniprogram@1.5.6`** (`0` `wx.*` API gaps), and end-to-end field-tested on 3 landmark open-source Mini Programs: **`EastWorld/wechat-app-mall`** (21.9k★, 97 routes), **`wechat-miniprogram/miniprogram-demo`** (7.2k★, 356 routes), and **`Tencent/tdesign-miniprogram-starter-retail`** (29 routes, `custom-tab-bar`, zero-DevTools npm).
-  - **Zero-DevTools Virtual `miniprogram_npm` & Real WeChat Module Resolution**: resolves `miniprogram_npm/<pkg>` directly from `node_modules/<pkg>/<pkg.miniprogram || main>` in memory on Linux CI after `npm ci` (never requiring WeChat DevTools "Build npm"), normalizes WeChat bare local / root-relative JS requires (`require('config.js')`, `require('/utils/auth')`), projects `custom-tab-bar` styles without double-chrome, and aligns `statusBarHeight` + `wx.getMenuButtonBoundingClientRect()` across notch & tablet presets.
-  - WXML comment stripping (prevents `wx:if`/`wx:elif`/`wx:else` chain breaks inside `<include>`), `<template data="{{a, b}}"/>` ES6 shorthand expansion, WXS tokenizer-based `.constructor` & `getRegExp(pattern[, flags])` alignment, Taro dynamic/duplicate `id` & `selectComponent('#id')` sync, custom component host tap delegation (`van-button bind:click`, `t-button catch:tap`), `virtualHost: true` (`display: contents`) & `<block>` text geometry, native `<picker>` `change`/`detail`, `[hidden]` visual & hit-test projection, UniApp Vue 3 scoped slots / `:class` array literals / `externalClasses` (`data-v-*`), and 45+ built-in startup `wx.*` APIs.
-- **Playwright-Style Programmatic Runner (`mp-headless-runtime/test`, `.spec.ts` / `.spec.mjs` & `npx mp-headless init`)**:
-  - **30-Second Zero-Config Init (`npx mp-headless init`)**: auto-detects your compiled Mini Program, auto-stubs cold-boot APIs, captures a live Report 3.0 + UX scorecard preview, and scaffolds a passing starter `mp-test.config.mjs` + `mp-tests/smoke.spec.{ts,mjs}`.
-  - Full JS/TS `.spec.ts` / `.spec.mjs` authoring with `test`, `test.describe`, `beforeEach`/`afterEach`, `test.use`, `test.step`, `test.extend(...)` custom fixtures, chainable `Locator` (`locator`, `getByText`, `getByPlaceholder`, `getByRole`, `.within`, `.first`, `.nth`, `.waitFor`, `.boundingBox`, `.screenshot`), `page.waitForSelector`, and auto-retrying `expect(page)` / `expect(locator)` (`toHaveText`, `toHaveNoOverflow`, `toMatchScreenshot`, `toHaveCSS`, `toBeInViewport`, `toBeDisabled`, `toBeChecked`, `toHaveValue`, `toHaveAttribute`, `toPassUxAudit`) / `expect.soft`.
-  - Configurable **`bootMode: 'entry-navigate' | 'direct'`** (defaults to `entry-navigate` so entry-page login guards & `app.globalData` initialize naturally before route navigation; opt into `--boot-mode direct` for maximum speed).
-- **Bidirectional Chromium WebView Engine v2 & `--provider hybrid` Auto-Escalation to Built-In WeChat IDE**:
-  - **Bidirectional Layout & Event Feedback**: Bridges Chromium's real CSS `getBoundingClientRect()` / `scrollOffset` / `computedStyle` back into `wx.createSelectorQuery()`, dispatches real `<image bindload>` natural dimensions, performs zero-`innerHTML` incremental DOM patching (preserving scroll positions), inlines local `.ttf/.woff/.woff2` webfonts offline, and projects `<swiper>`, `<progress>`, `<radio>`, `<checkbox>`, and WeChat `<button type="primary|warn">` widgets faithfully.
-  - **Clean-Room Native Component Bridges**: MIT bridges for `<canvas type="2d">` & legacy `<canvas>` (replayed on Chromium's native Skia `<canvas>` + `wx.canvasToTempFilePath`), `<map>` (`wx.createMapContext` + live SVG projection), `<video>` (state machine + danmu + offline `<mp-video>` UI), and Skyline `wx.worklet` / `applyAnimatedStyle` anti-crash shims.
-  - **Production Dual-Track UI/UX Gate (`--provider hybrid`)**: Runs ~90% of routes on fast local headless while routing strict native/Skyline/payment pages and explicit **`--official-routes`** globs directly to WeChat DevTools (`official-ide`); with **`autoEscalate: true` (default)**, any out-of-scope complex-component blank screen or headless render failure automatically escalates to built-in/WS WeChat DevTools—and `official-ide` now runs the exact same **UX Scorecard (`runUxAudit`)** and **pixel-diff snapshot approval (`compareScreenshots`)**, emitting a unified **`PASS_HYBRID`** sealed run & sticky PR card.
-- **Multi-Device Matrix, MiniTest-Grade Performance Audits & Report 3.0**:
-  - Reuses `playwright-core` `devices`, `colorScheme`, `locator.screenshot()`, `locator.boundingBox()`, and native `context.tracing` (`--playwright-trace` → `.zip`).
-  - Built-in WeChat presets (`mp-headless devices`): `iphone-15-pro`, `iphone-se`, `iphone-se-compact`, `android-360`, `pixel-7`, `ipad-mini`, `wechat-dark`, `wechat-large-font` + `--devices a,b,c` side-by-side matrix runner.
-  - **Report 3.0 Observability (zero-dependency offline HTML)**: automatic **Page Route Coverage** (`app.json` main + subPackages vs executed routes), inline SVG **Page Interaction Flow Graph**, **3-Lane Millisecond Timeline Waterfall** (Steps + timed `wx.request` + `setData` pulses), one-stop **Failure Root-Cause Diagnosis Card**, and opt-in **V8 CPU Flamegraph Profiler** (`--cpu-profile` → Chrome DevTools `.cpuprofile` + inline hot-function flame bars).
-  - **Automated UX & Mini-Program Performance Audits + Enforceable CI Gate Thresholds (`--ux-audit` / `--min-route-coverage` / `--min-ux-score` / `--max-ux-errors` / `--fail-on-perf-warnings`)**: touch target size, WCAG color contrast (placeholder/disabled exempt), tiny font readability, safe-area/fixed-bar overlap, broken/distorted images, accessible names, `setData` payload (>256KB) / burst / **redundant unbound keys (`redundant-setdata`)**, **duplicate endpoint requests (`duplicate-network-request`)**, **serial request waterfall (`serial-request-waterfall`)**, tap latency, and dead-tap detection—with Lighthouse-style per-rule capped scoring and configurable CI/MCP gate thresholds + `suggestedCoverageTests` for AI self-healing.
-- **Multi-Core Worker Pool, Visual Snapshot Approval CLI & First-Party GitHub Action**:
-  - **Visual Snapshot Approval Workbench (`--update-snapshots [all|changed|missing|none]` / `-u` + `snapshots` / `snapshots approve`)**: Playwright-compatible update modes (`-u` updates only changed baselines with zero churn on matching PNGs), offline interactive `snapshots-review.html` (3-Up Trio, Curtain Slider, Blink Toggle, Diff Heatmap), and safe SHA-256-audited baseline promotion (`snapshots approve --dry-run | --id | --all`) that never alters `seal.json`.
-  - **First-Party GitHub Action (`uses: Wangjian-damon/mp-headless-runtime@v1`) & Sticky PR Comment Card (`pr-comment`)**: 5-line CI integration that runs headless E2E + UX/Route-Coverage gates, uploads Report 3.0 + `snapshots-review.html`, and upserts a single zero-plaintext sticky PR quality gate summary card in place.
-  - `--concurrency N` (`--parallel-mode auto|workers|async`), `--retries N` (`FLAKY` classification + `--fail-on-flaky`), `expectedFail` (known-gap tracking with expiry), `--shard K/N` + cryptographically verified `merge-reports`, JUnit XML, and `pr-summary.md`.
-- **AI-Native MCP Server (14 Tools, 95%+ Token Compression, Incremental `mp_reload`, Console Telemetry & Actionable `handoff` Closure)**:
-  - Zero-dependency stdio JSON-RPC 2.0 MCP server (`mp-headless-mcp` / `node src/cli.mjs mcp`): `mp_launch` (`device` / `viewport` / `colorScheme` / `wechatChrome` / `buildCommand` / `hybrid` + `mtime+size` stale-proof pool + zero-plaintext **`consoleLogs`**), **`mp_reload` (optional safe `runBuild` / `buildCommand` pre-reload execution that preserves the live session on build failure, incremental asset/file reuse via `refreshStats`, selective route CSS invalidation, live Chromium keepalive, optional `includeUxAudit` single-roundtrip check)**, `mp_snapshot`, `mp_act` (`newConsoleLogs`), `mp_inspect_state`, `mp_network`, `mp_screenshot` (`includeWeChatChrome` + automatic custom-navbar floating capsule & **`capsule-overlap`** UX check), **`mp_ux_audit`**, `mp_mock`, `mp_diagnose` (includes `CONSOLE_ERRORS` & route `handoff`), `mp_export_contract`, `mp_verify_gate`, `mp_inspect_artifact`, and `mp_close`.
-  - **Actionable Handoff Export & Merge CLI**: `mp-headless handoff --run <dir>` slices out-of-scope required routes into `handoff-contract.json` + `handoff-ticket.md`; after `official-ide` verification, `mp-headless handoff merge --headless <dir> --official <dir> --out runs` cryptographically merges both runs into a sealed `RELEASE_GATE_PASS_HYBRID` run.
-- **Tamper-Evident Quality Gate & Automatic PII Redaction**:
-  - SHA-256 `seal.json` binding artifact, contract, results, screenshots, and trace bundles; read-only `gate` verification and two-tier `policy --mode pr|release`.
-  - Unified zero-plaintext redaction across `results.json`, trace JSON (`stateDiff`, `pageData`, `networkDelta`, `diagnostics`, `wxml`), `events.jsonl`, `assertions.csv`, `report.html`, `inspect`, and MCP responses for tokens, cookies, `openid`/`union_id`/`sessionId`, phone/card/ID numbers, and enterprise customer/operator IDs (`custNo`, `customerNo`, `custId`, `cifNo`, `acctNo`, `certNo`, `operNo`, `staffNo`, `empNo`, including nested/truncated JSON strings and console logs).
+> The full capability details, implementation notes and measured numbers now live in **[docs/CAPABILITIES.en.md](./docs/CAPABILITIES.en.md)**; below is a one-screen summary.
+
+| Capability | In One Line | Details |
+|---|---|---|
+| 3-Stack Read-Only Fidelity | Native / Taro 3&4 / UniApp Vue 2&3, zero `node_modules` patching, artifact SHA-256 unchanged before/after | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| Programmatic Test Runner | `mp-headless-runtime/test`: `.spec.ts` / `test()` / `expect()` / chainable `Locator`, zero-config `init` | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| Bidirectional Chromium Engine + hybrid Escalation | Real Chromium layout feeds `createSelectorQuery`; out-of-scope routes escalate to the official IDE | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| Device Matrix & UX Audit | 8 built-in presets, 4-device side-by-side matrix, Lighthouse-style scoring with hard CI thresholds | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| Report 3.0 & Visual Baseline Approval | Route coverage / page flow graph / 3-lane waterfall / CPU hotspots; `snapshots` diff review workbench | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| MCP Server (14 tools) | `mp_reload` hot reload, semantic snapshots, `mp_ux_audit`, structured `handoff` closure | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
+| Tamper-Evident Gate & Full-Chain Redaction | `seal.json` SHA-256 sealing, `policy --mode pr\|release`, zero-plaintext PII redaction | [CAPABILITIES.en.md](./docs/CAPABILITIES.en.md) |
 
 ---
 
@@ -343,6 +339,8 @@ npm run check && npm test && npm run bench:ai
 ---
 
 ## Honest Capability & Fidelity Matrix
+
+> Full version (handoff checklist, approximation notes, verified versions, non-promises, reproduction commands) lives in **[docs/SUPPORT_MATRIX.md](./docs/SUPPORT_MATRIX.md)**.
 
 | Capability | `headless-logic` | `browser-visual` | `hybrid` | `official-ide` |
 |---|---|---|---|---|
