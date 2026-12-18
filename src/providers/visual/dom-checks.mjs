@@ -217,10 +217,43 @@ export async function checkBrowserLayout({ browserPage, viewport, syncToBrowser,
               const body = document.body;
               const viewportW = Math.min(window.innerWidth || configuredW, configuredW);
               const maxScrollW = Math.max(docEl.scrollWidth, body.scrollWidth);
+              function isClippedByInViewportAncestor(el) {
+                let cur = el.parentElement;
+                while (cur && cur !== document.documentElement) {
+                  const pCs = window.getComputedStyle(cur);
+                  const ox = pCs.overflowX;
+                  const ov = pCs.overflow;
+                  if (
+                    ox === 'hidden' || ox === 'clip' || ox === 'auto' || ox === 'scroll' ||
+                    ov === 'hidden' || ov === 'clip' || ov === 'auto' || ov === 'scroll'
+                  ) {
+                    const pr = cur.getBoundingClientRect();
+                    if (pr.right <= viewportW + 2) return true;
+                  }
+                  cur = cur.parentElement;
+                }
+                return false;
+              }
               const overflowing = [];
-              for (const el of document.querySelectorAll('*')) {
+              for (const el of document.querySelectorAll('body *')) {
+                if (
+                  el.closest('.mp-simulated-tabbar') ||
+                  el.closest('.mp-simulated-capsule') ||
+                  el.closest('.mp-simulated-navbar') ||
+                  el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')
+                ) {
+                  continue;
+                }
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
                 const r = el.getBoundingClientRect();
                 if (r.width > 0 && r.right > viewportW + 1) {
+                  const scrollXAncestor = el.closest('scroll-view[scroll-x]');
+                  if (scrollXAncestor && scrollXAncestor !== el) {
+                    const sr = scrollXAncestor.getBoundingClientRect();
+                    if (sr.right <= viewportW + 2) continue;
+                  }
+                  if (isClippedByInViewportAncestor(el)) continue;
                   overflowing.push({
                     tag: el.tagName.toLowerCase(),
                     className: el.className || '',

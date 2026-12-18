@@ -143,6 +143,36 @@ function findNodeBySimId(node, targetNodeId) {
   return null;
 }
 
+function estimateRawWxmlChars(node) {
+  if (!node || typeof node !== 'object') return 0;
+  let total = 0;
+  const stack = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    if (cur.type === 'text') {
+      total += String(cur.data ?? cur.text ?? '').length;
+      continue;
+    }
+    const tag = cur.name || cur.tag || '';
+    if (tag) {
+      total += tag.length * 2 + 5;
+      const attrs = cur.attribs || cur.attrs || cur.attributes;
+      if (attrs) {
+        const keys = Object.keys(attrs);
+        for (let i = 0; i < keys.length; i += 1) {
+          const k = keys[i];
+          total += k.length + String(attrs[k] ?? '').length + 4;
+        }
+      }
+    }
+    if (Array.isArray(cur.children)) {
+      for (let i = cur.children.length - 1; i >= 0; i -= 1) stack.push(cur.children[i]);
+    }
+  }
+  return total;
+}
+
 /**
  * Builds an LLM-optimized, low-token semantic tree snapshot of the current mini-program page
  * (analogous to Playwright MCP's Accessibility/Aria Snapshot) with stable `e1, e2, ...` refs
@@ -218,7 +248,15 @@ export function buildSemanticSnapshot(
     const roleAttr = node.role || attrs.role || attrs['aria-role'] || null;
     const events = extractMeaningfulEvents(attrs);
     const isInteractive = INTERACTIVE_TAGS.has(rawTag) || events.length > 0;
-    const isHidden = attrs.hidden === 'true' || attrs.hidden === true;
+    const isHiddenAttr =
+      attrs.hidden === '' ||
+      attrs.hidden === true ||
+      (typeof attrs.hidden === 'string' &&
+        attrs.hidden.trim().toLowerCase() !== 'false' &&
+        attrs.hidden.trim() !== '0');
+    const styleStr = typeof attrs.style === 'string' ? attrs.style : '';
+    const isDisplayNone = /(?:^|;)\s*display\s*:\s*none\b/i.test(styleStr);
+    const isHidden = isHiddenAttr || isDisplayNone;
     if (isHidden) return;
 
     const children = Array.isArray(node.children) ? node.children : [];
@@ -329,7 +367,14 @@ export function buildSemanticSnapshot(
     lines.push(`  # ... truncated at maxNodes=${maxNodes} (use narrower scope or higher maxNodes)`);
   }
 
-  const rawWxmlLen = typeof treeSource?.wxml === 'string' ? treeSource.wxml.length : 0;
+  const rawWxmlLen =
+    typeof treeSource?.__isWxmlMaterialized === 'function'
+      ? treeSource.__isWxmlMaterialized()
+        ? String(treeSource.wxml ?? '').length
+        : estimateRawWxmlChars(rootNode)
+      : typeof treeSource?.wxml === 'string'
+      ? treeSource.wxml.length
+      : estimateRawWxmlChars(rootNode);
   const text = `${lines.join('\n')}\n`;
 
   return {
@@ -362,42 +407,85 @@ function normalizeSnapshotLineForDiff(line) {
 export function diffSemanticSnapshots(prevTree = '', nextTree = '') {
   const prevLines = String(prevTree || '').split('\n').filter(Boolean);
   const nextLines = String(nextTree || '').split('\n').filter(Boolean);
+  const prevKeys = prevLines.map(normalizeSnapshotLineForDiff);
+  const nextKeys = nextLines.map(normalizeSnapshotLineForDiff);
 
-  const prevCounts = new Map();
-  for (const line of prevLines) {
-    const key = normalizeSnapshotLineForDiff(line);
-    prevCounts.set(key, (prevCounts.get(key) ?? 0) + 1);
+  let prefix = 0;
+  const minLen = Math.min(prevKeys.length, nextKeys.length);
+  while (prefix < minLen && prevKeys[prefix] === nextKeys[prefix]) {
+    prefix += 1;
   }
 
-  const nextCounts = new Map();
-  for (const line of nextLines) {
-    const key = normalizeSnapshotLineForDiff(line);
-    nextCounts.set(key, (nextCounts.get(key) ?? 0) + 1);
+  let suffix = 0;
+  while (
+    suffix < prevKeys.length - prefix &&
+    suffix < nextKeys.length - prefix &&
+    prevKeys[prevKeys.length - 1 - suffix] === nextKeys[nextKeys.length - 1 - suffix]
+  ) {
+    suffix += 1;
   }
+
+  const midPrevStart = prefix;
+  const midPrevEnd = prevKeys.length - suffix;
+  const midNextStart = prefix;
+  const midNextEnd = nextKeys.length - suffix;
+  const m = midPrevEnd - midPrevStart;
+  const n = midNextEnd - midNextStart;
 
   const added = [];
-  const consumedPrev = new Map(prevCounts);
-  let unchangedCount = 0;
-  for (const line of nextLines) {
-    const key = normalizeSnapshotLineForDiff(line);
-    const remain = consumedPrev.get(key) ?? 0;
-    if (remain > 0) {
-      consumedPrev.set(key, remain - 1);
-      unchangedCount += 1;
-    } else {
-      added.push(line);
-    }
-  }
-
   const removed = [];
-  const consumedNext = new Map(nextCounts);
-  for (const line of prevLines) {
-    const key = normalizeSnapshotLineForDiff(line);
-    const remain = consumedNext.get(key) ?? 0;
-    if (remain > 0) {
-      consumedNext.set(key, remain - 1);
+  let unchangedCount = prefix + suffix;
+
+  if (m === 0 && n > 0) {
+    for (let j = midNextStart; j < midNextEnd; j += 1) added.push(nextLines[j]);
+  } else if (n === 0 && m > 0) {
+    for (let i = midPrevStart; i < midPrevEnd; i += 1) removed.push(prevLines[i]);
+  } else if (m > 0 && n > 0) {
+    if (m * n <= 250_000) {
+      // Exact order-sensitive LCS diff on trimmed middle slice
+      const cols = n + 1;
+      const dp = new Int32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i -= 1) {
+        const pk = prevKeys[midPrevStart + i];
+        const rowOff = i * cols;
+        const nextRowOff = (i + 1) * cols;
+        for (let j = n - 1; j >= 0; j -= 1) {
+          if (pk === nextKeys[midNextStart + j]) {
+            dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+          } else {
+            const down = dp[nextRowOff + j];
+            const right = dp[rowOff + j + 1];
+            dp[rowOff + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (prevKeys[midPrevStart + i] === nextKeys[midNextStart + j]) {
+          unchangedCount += 1;
+          i += 1;
+          j += 1;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+          removed.push(prevLines[midPrevStart + i]);
+          i += 1;
+        } else {
+          added.push(nextLines[midNextStart + j]);
+          j += 1;
+        }
+      }
+      while (i < m) {
+        removed.push(prevLines[midPrevStart + i]);
+        i += 1;
+      }
+      while (j < n) {
+        added.push(nextLines[midNextStart + j]);
+        j += 1;
+      }
     } else {
-      removed.push(line);
+      // Linear fallback for huge diffs: emit changed middle slices while preserving order sensitivity
+      for (let i = midPrevStart; i < midPrevEnd; i += 1) removed.push(prevLines[i]);
+      for (let j = midNextStart; j < midNextEnd; j += 1) added.push(nextLines[j]);
     }
   }
 

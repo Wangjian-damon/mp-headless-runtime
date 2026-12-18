@@ -191,12 +191,47 @@ export function resolveDeviceProfile(deviceOrOptions = null) {
       );
     }
   } else if (typeof deviceOrOptions === 'object') {
-    const parent = deviceOrOptions.preset || deviceOrOptions.base ? resolveDeviceProfile(deviceOrOptions.preset || deviceOrOptions.base) : null;
+    const parent =
+      deviceOrOptions.preset || deviceOrOptions.base
+        ? resolveDeviceProfile(deviceOrOptions.preset || deviceOrOptions.base)
+        : null;
+    const normalizeResolvedSource = (src) => {
+      if (!src || typeof src !== 'object') return {};
+      const out = { ...src };
+      if (!out.safeArea && src.safeAreaInsets && typeof src.safeAreaInsets === 'object') {
+        out.safeArea = {
+          top: Number(src.safeAreaInsets.top ?? 0),
+          bottom: Number(src.safeAreaInsets.bottom ?? 0),
+          left: Number(src.safeAreaInsets.left ?? 0),
+          right: Number(src.viewport?.width ?? 375)
+        };
+      }
+      if (src.systemInfo && typeof src.systemInfo === 'object') {
+        if (out.statusBarHeight === undefined && src.systemInfo.statusBarHeight !== undefined) {
+          out.statusBarHeight = src.systemInfo.statusBarHeight;
+        }
+        if (!out.brand && src.systemInfo.brand) out.brand = src.systemInfo.brand;
+        if (!out.model && src.systemInfo.model) out.model = src.systemInfo.model;
+        if (!out.system && src.systemInfo.system) out.system = src.systemInfo.system;
+        if (!out.platform && src.systemInfo.platform) out.platform = src.systemInfo.platform;
+      }
+      return out;
+    };
+    const isResolvedProfile = Boolean(
+      !parent &&
+        deviceOrOptions.safeAreaInsets &&
+        typeof deviceOrOptions.safeAreaInsets === 'object' &&
+        deviceOrOptions.viewport &&
+        typeof deviceOrOptions.viewport === 'object'
+    );
+    const parentNorm = parent ? normalizeResolvedSource(parent) : null;
+    const inputNorm = normalizeResolvedSource(deviceOrOptions);
+    const fallbackPreset = isResolvedProfile ? {} : (parentNorm || WECHAT_DEVICE_PRESETS['iphone-se']);
     base = {
-      ...(parent || WECHAT_DEVICE_PRESETS['iphone-se']),
-      ...deviceOrOptions,
+      ...fallbackPreset,
+      ...inputNorm,
       viewport: {
-        ...(parent?.viewport || { width: 375, height: 812 }),
+        ...(parentNorm?.viewport || (isResolvedProfile ? {} : { width: 375, height: 812 })),
         ...(deviceOrOptions.viewport || {})
       }
     };

@@ -104,6 +104,15 @@ export function ensureNodeHandleQueryFidelity() {
  * runtime contract steps and direct `handle.trigger(...)` / `page.$$(...)` calls deliver
  * WeChat-compatible `event.detail` payloads and pierce nested custom component scopes.
  */
+const BUBBLING_NON_TAP_EVENTS = new Set([
+  'longpress',
+  'longtap',
+  'touchstart',
+  'touchmove',
+  'touchend',
+  'touchcancel'
+]);
+
 export function ensureNodeHandleTriggerFidelity() {
   ensureNodeHandleQueryFidelity();
   const proto = HeadlessTestingNodeHandle?.prototype;
@@ -113,6 +122,16 @@ export function ensureNodeHandleTriggerFidelity() {
 
   proto.trigger = async function patchedTrigger(eventName, event = {}) {
     const normalized = normalizeTriggerEventArg(event);
+    const trimmed = typeof eventName === 'string' ? eventName.trim() : '';
+    if (trimmed && BUBBLING_NON_TAP_EVENTS.has(trimmed) && typeof this.interactions?.dispatchNativeEvent === 'function') {
+      const handlerResults = [];
+      this.interactions.dispatchNativeEvent(this.node, trimmed, normalized, (res) => {
+        handlerResults.push(res);
+      });
+      if (normalized.__mpEnhancedHandled) {
+        return handlerResults.length > 0 ? (await Promise.all(handlerResults))[0] : undefined;
+      }
+    }
     return await origTrigger.call(this, eventName, normalized);
   };
   Object.defineProperty(proto, TRIGGER_PATCHED, { value: true });
@@ -349,7 +368,9 @@ export function syncTaroComponentHostIds(session, rendered = null) {
     };
     syncDomNode(rendered.root);
 
-    if (typeof rendered.wxml === 'string') {
+    if (typeof rendered.__invalidateWxml === 'function') {
+      rendered.__invalidateWxml();
+    } else if (typeof rendered.wxml === 'string') {
       rendered.wxml = patchRenderedWxmlIds(rendered.wxml, repairedScopes);
     }
   }
@@ -404,42 +425,76 @@ export function normalizeUniAppRenderedTree(session, rendered) {
   const walk = (node) => {
     if (!node || typeof node !== 'object') return;
     if (node.type === 'tag' && node.attribs) {
-      if (Object.prototype.hasOwnProperty.call(node.attribs, 'data-mp-tap-handler')) {
-        const resolved = String(node.attribs['data-mp-tap-handler'] ?? '').trim();
-        delete node.attribs['data-mp-tap-handler'];
-        if (node.dataset && Object.prototype.hasOwnProperty.call(node.dataset, 'mpTapHandler')) {
-          delete node.dataset.mpTapHandler;
-        }
-        const curTap = String(node.attribs['data-sim-tap'] ?? '');
-        if (resolved && (!curTap || curTap.includes('{{'))) {
-          node.attribs['data-sim-tap'] = resolved;
-        } else if (!resolved && (curTap.includes('{{') || curTap === '')) {
-          delete node.attribs['data-sim-tap'];
-        }
+      const dynEventHelperKeys = Object.keys(node.attribs).filter(
+        (k) => k.startsWith('data-mp-ev-') || k === 'data-mp-tap-handler'
+      );
+      if (dynEventHelperKeys.length > 0) {
         const sc = node.attribs['data-sim-scope'];
         const hostScopeObj =
           sc && node.attribs['data-sim-component'] && session?.componentScopes instanceof Map
             ? session.componentScopes.get(sc)
             : null;
-        for (const attr of tapAttrNames) {
-          if (typeof node.attribs[attr] === 'string' && node.attribs[attr].includes('{{')) {
+        for (const helperKey of dynEventHelperKeys) {
+          const resolved = String(node.attribs[helperKey] ?? '').trim();
+          delete node.attribs[helperKey];
+          if (node.dataset) {
+            const camelDatasetKey = helperKey
+              .slice(5)
+              .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+            if (Object.prototype.hasOwnProperty.call(node.dataset, camelDatasetKey)) {
+              delete node.dataset[camelDatasetKey];
+            }
+          }
+          if (hostScopeObj?.hostNode?.attribs && helperKey in hostScopeObj.hostNode.attribs) {
+            delete hostScopeObj.hostNode.attribs[helperKey];
+          }
+          if (helperKey === 'data-mp-tap-handler') {
+            for (const attr of tapAttrNames) {
+              if (typeof node.attribs[attr] === 'string' && node.attribs[attr].includes('{{')) {
+                if (resolved) {
+                  node.attribs[attr] = resolved;
+                  if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
+                    hostScopeObj.hostNode.attribs[attr] = resolved;
+                  }
+                } else {
+                  delete node.attribs[attr];
+                  if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
+                    delete hostScopeObj.hostNode.attribs[attr];
+                  }
+                }
+              }
+            }
+          } else {
+            const targetAttr = helperKey.slice('data-mp-ev-'.length).replace(/__/g, ':');
             if (resolved) {
-              node.attribs[attr] = resolved;
-              if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
-                hostScopeObj.hostNode.attribs[attr] = resolved;
+              node.attribs[targetAttr] = resolved;
+              if (hostScopeObj?.hostNode?.attribs && targetAttr in hostScopeObj.hostNode.attribs) {
+                hostScopeObj.hostNode.attribs[targetAttr] = resolved;
               }
             } else {
-              // Empty dynamic event binding (e.g. `catchtap="{{disabled ? 'noop' : ''}}"`) is a no-op
-              // in WeChat and must be deleted so `@mpcore/simulator` does not stop event propagation.
-              delete node.attribs[attr];
-              if (hostScopeObj?.hostNode?.attribs && attr in hostScopeObj.hostNode.attribs) {
-                delete hostScopeObj.hostNode.attribs[attr];
+              // Empty dynamic event binding (e.g. `catchtap="{{locked ? 'noop' : ''}}"`) is a no-op
+              // in WeChat and must be deleted without clobbering sibling event attrs on the same tag.
+              delete node.attribs[targetAttr];
+              if (hostScopeObj?.hostNode?.attribs && targetAttr in hostScopeObj.hostNode.attribs) {
+                delete hostScopeObj.hostNode.attribs[targetAttr];
               }
             }
           }
         }
-        if (hostScopeObj?.hostNode?.attribs && 'data-mp-tap-handler' in hostScopeObj.hostNode.attribs) {
-          delete hostScopeObj.hostNode.attribs['data-mp-tap-handler'];
+        // Reconcile `data-sim-tap` from any remaining resolved tap binding on this tag
+        let resolvedTap = '';
+        for (const attr of tapAttrNames) {
+          const v = typeof node.attribs[attr] === 'string' ? node.attribs[attr].trim() : '';
+          if (v && !v.includes('{{')) {
+            resolvedTap = v;
+            break;
+          }
+        }
+        const curTap = String(node.attribs['data-sim-tap'] ?? '');
+        if (resolvedTap && (!curTap || curTap.includes('{{'))) {
+          node.attribs['data-sim-tap'] = resolvedTap;
+        } else if (!resolvedTap && (curTap.includes('{{') || curTap === '')) {
+          delete node.attribs['data-sim-tap'];
         }
         mutated = true;
       }
@@ -469,8 +524,12 @@ export function normalizeUniAppRenderedTree(session, rendered) {
   };
 
   walk(rendered.root);
-  if (mutated && typeof rendered.wxml === 'string') {
-    rendered.wxml = serializeRenderedDomNode(rendered.root);
+  if (mutated) {
+    if (typeof rendered.__invalidateWxml === 'function') {
+      rendered.__invalidateWxml();
+    } else if (typeof rendered.wxml === 'string') {
+      rendered.wxml = serializeRenderedDomNode(rendered.root);
+    }
   }
   return mutated;
 }
@@ -594,6 +653,9 @@ export function installUniAppVmGlobalsShim(session, { onComponentLifecycle = nul
                   def.attached = wrapHook(def.attached);
                 }
               }
+              const pageCreated = (def.lifetimes && typeof def.lifetimes.created === 'function') ? def.lifetimes.created : def.created;
+              const pageAttached = (def.lifetimes && typeof def.lifetimes.attached === 'function') ? def.lifetimes.attached : def.attached;
+              def.__mpComponentPageMeta = { created: pageCreated, attached: pageAttached };
             }
             return origComponent(def);
           };

@@ -435,7 +435,7 @@ export const WECHAT_BASE_STYLESHEET = `
   }
 `;
 
-function resolveLocalAsset(src, routeDir, assetDataUris) {
+function resolveLocalAsset(src, routeDir, assetDataUris, depsOut = null) {
   if (!src || /^(https?:|data:|blob:)/i.test(src)) return src;
   const clean = src.split('?')[0].split('#')[0];
   const candidates = [];
@@ -446,12 +446,18 @@ function resolveLocalAsset(src, routeDir, assetDataUris) {
     candidates.push(clean.replace(/^\.\//, ''));
   }
   for (const key of candidates) {
-    if (assetDataUris.has(key)) return assetDataUris.get(key);
+    if (assetDataUris.has(key)) {
+      depsOut?.add(key);
+      return assetDataUris.get(key);
+    }
   }
   // Fallback: match by unique basename suffix when component lives in nested directory
   const suffix = clean.replace(/^(\.\.\/)+/, '').replace(/^\/+/, '');
   for (const [k, uri] of assetDataUris.entries()) {
-    if (k.endsWith(`/${suffix}`) || k === suffix) return uri;
+    if (k.endsWith(`/${suffix}`) || k === suffix) {
+      depsOut?.add(k);
+      return uri;
+    }
   }
   return src;
 }
@@ -702,8 +708,8 @@ export function sanitizeWxmlToHtml(
     .replace(/<canvas(\s[^>]*?)\/>/gi, '<canvas$1></canvas>')
     .replace(/<canvas\s*\/>/gi, '<canvas></canvas>')
     .replace(/<input(\s[^>]*?)><\/input>/g, '<input$1 />')
-    // WXML/Taro serializes falsy disabled/hidden as "false" or "0"; strip falsy attrs so HTML matches WeChat semantics
-    .replace(/\sdisabled="(?:false)?"/gi, '')
+    // WXML/Taro serializes falsy disabled/hidden as "false" or "0"; strip falsy attrs while preserving truthy bare `disabled=""`
+    .replace(/\sdisabled="(?:false|0)"/gi, '')
     .replace(/\shidden="(?:false|0)"/gi, '');
 
   // Project <map> to include live clean-room SVG projection overlay (preserving attributes & cover-view children)
@@ -794,7 +800,7 @@ export function sanitizeWxmlToHtml(
       next = scaleCssFontSizes(next, fontScale);
     }
     if (/url\(/i.test(next) && assetDataUris) {
-      next = inlineCssUrls(next, routeDir, assetDataUris);
+      next = inlineCssUrls(next, routeDir, assetDataUris, { urlQuote: quote === '"' ? "'" : '"' });
     }
     return next === styleVal ? full : `style=${quote}${next}${quote}`;
   });
@@ -824,10 +830,11 @@ function rewriteHostSelectors(css, alias) {
     .replace(/:host\b/g, hostSel);
 }
 
-function expandWxssImports(virtualFiles, cssText, filePath, seen = new Set()) {
+function expandWxssImports(virtualFiles, cssText, filePath, seen = new Set(), depsOut = null) {
   const normFile = filePath.replace(/^\//, '');
   if (seen.has(normFile)) return '';
   seen.add(normFile);
+  depsOut?.add(normFile);
   const baseDir = path.posix.dirname(normFile);
   return cssText.replace(/@import\s+(['"])([^'"]+)\1\s*;?/g, (_, _q, importTarget) => {
     let target = importTarget.trim();
@@ -835,10 +842,76 @@ function expandWxssImports(virtualFiles, cssText, filePath, seen = new Set()) {
     const resolved = target.startsWith('/')
       ? target.slice(1)
       : path.posix.normalize(path.posix.join(baseDir, target));
+    depsOut?.add(resolved);
     const imported = virtualFiles.get(resolved);
     if (typeof imported !== 'string') return '';
-    return expandWxssImports(virtualFiles, imported, resolved, new Set(seen));
+    return expandWxssImports(virtualFiles, imported, resolved, new Set(seen), depsOut);
   });
+}
+
+export function collectWxssImportDeps(virtualFiles, filePath, depsOut = new Set()) {
+  const normFile = String(filePath || '').replace(/^\//, '');
+  const cssText = virtualFiles.get(normFile);
+  if (typeof cssText === 'string') {
+    expandWxssImports(virtualFiles, cssText, normFile, new Set(), depsOut);
+  }
+  return depsOut;
+}
+
+function splitTopLevelSelectors(prelude) {
+  const parts = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote = null;
+  for (let idx = 0; idx < prelude.length; idx += 1) {
+    const ch = prelude[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(prelude.slice(start, idx));
+      start = idx + 1;
+    }
+  }
+  parts.push(prelude.slice(start));
+  return parts;
+}
+
+function findNextTopLevelChar(str, startIdx, endIdx, targetChar) {
+  let quote = null;
+  for (let idx = startIdx; idx < endIdx; idx += 1) {
+    const ch = str[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === targetChar) {
+      return idx;
+    }
+  }
+  return -1;
 }
 
 function scopeComponentCss(css, alias) {
@@ -858,8 +931,8 @@ function scopeComponentCss(css, alias) {
         res += clean[pos++];
       }
       if (pos >= endIdx) break;
-      const braceIdx = clean.indexOf('{', pos);
-      const semiIdx = clean.indexOf(';', pos);
+      const braceIdx = findNextTopLevelChar(clean, pos, endIdx, '{');
+      const semiIdx = findNextTopLevelChar(clean, pos, endIdx, ';');
       if (braceIdx === -1 || braceIdx >= endIdx) {
         res += clean.slice(pos, endIdx);
         break;
@@ -870,12 +943,25 @@ function scopeComponentCss(css, alias) {
         continue;
       }
       const prelude = clean.slice(pos, braceIdx).trim();
-      // Find matching closing brace
+      // Find matching closing brace while skipping quoted CSS string literals (e.g. content: "}")
       let depth = 1;
       let cursor = braceIdx + 1;
+      let quote = null;
       while (cursor < endIdx && depth > 0) {
-        if (clean[cursor] === '{') depth += 1;
-        else if (clean[cursor] === '}') depth -= 1;
+        const ch = clean[cursor];
+        if (quote) {
+          if (ch === '\\') {
+            cursor += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+        }
         cursor += 1;
       }
       const bodyStart = braceIdx + 1;
@@ -888,14 +974,13 @@ function scopeComponentCss(css, alias) {
       } else if (prelude.startsWith('@')) {
         res += `${prelude} {${clean.slice(bodyStart, bodyEnd)}}`;
       } else {
-        const scopedPrelude = prelude
-          .split(',')
+        const scopedPrelude = splitTopLevelSelectors(prelude)
           .map((sel) => {
             const s = sel.trim();
             if (!s) return s;
             if (s.includes(hostSel) || s.startsWith('page:not(')) return s;
-            // For class / id / attribute selectors, match both the component host itself and descendants
-            if (/^[.#\[]/.test(s)) {
+            // For class / id / attribute / functional pseudo selectors, match both component host and descendants
+            if (/^(?:[.#\[]|:(?:is|where|not)\()/.test(s)) {
               return `${hostSel}${s}, ${hostSel} ${s}`;
             }
             return `${hostSel} ${s}`;
@@ -912,10 +997,10 @@ function scopeComponentCss(css, alias) {
   return out;
 }
 
-export function inlineCssUrls(css, baseDir, assetDataUris) {
-  return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, quote, rawUrl) => {
-    const resolved = resolveLocalAsset(rawUrl.trim(), baseDir, assetDataUris);
-    return `url("${resolved}")`;
+export function inlineCssUrls(css, baseDir, assetDataUris, { urlQuote = '"', depsOut = null } = {}) {
+  return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, _quote, rawUrl) => {
+    const resolved = resolveLocalAsset(rawUrl.trim(), baseDir, assetDataUris, depsOut);
+    return `url(${urlQuote}${resolved}${urlQuote})`;
   });
 }
 
@@ -939,7 +1024,7 @@ function resolveComponentStyleIsolation(virtualFiles, resolvedStem) {
   return 'isolated';
 }
 
-export function collectComponentStyles(virtualFiles, route, viewportWidth, assetDataUris) {
+export function collectComponentStyles(virtualFiles, route, viewportWidth, assetDataUris, depsOut = null) {
   const visited = new Set();
   const chunks = [];
   const convertRpx = (css) => convertRpxToPx(css, viewportWidth);
@@ -948,6 +1033,7 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
     const norm = baseRoute.replace(/^\//, '').replace(/\.(json|wxss|wxml|js)$/, '');
     if (visited.has(norm)) return;
     visited.add(norm);
+    depsOut?.add(`${norm}.json`);
     const jsonRaw = virtualFiles.get(`${norm}.json`);
     if (!jsonRaw || typeof jsonRaw !== 'string') return;
     let cfg = null;
@@ -977,11 +1063,12 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
       const dedupKey = `wxss:${alias}:${resolved}`;
       if (typeof wxss === 'string' && !visited.has(dedupKey)) {
         visited.add(dedupKey);
-        const expanded = expandWxssImports(virtualFiles, wxss, wxssPath);
+        const expanded = expandWxssImports(virtualFiles, wxss, wxssPath, new Set(), depsOut);
         const baseCss = inlineCssUrls(
           rewriteWechatCssTags(rewriteHostSelectors(convertRpx(expanded), alias)),
           path.posix.dirname(resolved),
-          assetDataUris
+          assetDataUris,
+          { depsOut }
         );
         const isolation = resolveComponentStyleIsolation(virtualFiles, resolved);
         const isShared = isolation === 'shared' || isolation === 'page-shared';
@@ -1003,11 +1090,12 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
         const ctbWxss = virtualFiles.get(ctbWxssPath);
         if (typeof ctbWxss === 'string' && !visited.has('wxss:custom-tab-bar')) {
           visited.add('wxss:custom-tab-bar');
-          const expanded = expandWxssImports(virtualFiles, ctbWxss, ctbWxssPath);
+          const expanded = expandWxssImports(virtualFiles, ctbWxss, ctbWxssPath, new Set(), depsOut);
           const baseCss = inlineCssUrls(
             rewriteWechatCssTags(rewriteHostSelectors(convertRpx(expanded), 'custom-tab-bar')),
             'custom-tab-bar',
-            assetDataUris
+            assetDataUris,
+            { depsOut }
           );
           chunks.push(`/* custom-tab-bar: ${ctbWxssPath} */\n${baseCss}`);
         }

@@ -57,10 +57,26 @@ export function createMcpSessionManager({
 } = {}) {
   const sessions = new Map();
   const warmProviders = new Map();
+  const inFlightAcquires = new Map();
+  const retiredProviders = new Set();
   let totalEvictedLru = 0;
   let totalEvictedTtl = 0;
   let totalArtifactInvalidations = 0;
   let disposed = false;
+
+  async function flushRetiredProviders() {
+    for (const provider of [...retiredProviders]) {
+      if (isProviderInUse(provider)) continue;
+      retiredProviders.delete(provider);
+      if (typeof provider?.dispose === 'function') {
+        try {
+          await provider.dispose();
+        } catch {
+          // ignore dispose errors
+        }
+      }
+    }
+  }
 
   async function closeEntrySafely(entry) {
     if (!entry || entry._closed) return;
@@ -79,6 +95,7 @@ export function createMcpSessionManager({
       entry.tempFiles.clear();
       await Promise.allSettled(files.map((p) => fs.rm(p, { force: true }).catch(() => {})));
     }
+    await flushRetiredProviders();
   }
 
   function isProviderInUse(provider) {
@@ -155,13 +172,13 @@ export function createMcpSessionManager({
     return evictedSessions;
   }
 
-  async function acquireWarmProvider(
+  async function acquireWarmProviderLocked(
+    key,
     providerName,
     artifactRoot,
     { skipRiskScan = false, providerOptions = null, forceRefresh = false } = {}
   ) {
     const now = Date.now();
-    const key = buildWarmPoolKey(providerName, artifactRoot, providerOptions);
     const fp = await computeArtifactFingerprint(artifactRoot);
     const existing = warmProviders.get(key);
     if (existing) {
@@ -195,7 +212,12 @@ export function createMcpSessionManager({
             warmKey: key
           };
         }
-        await disposeWarmEntry(key, existing);
+        if (isProviderInUse(existing.provider)) {
+          warmProviders.delete(key);
+          retiredProviders.add(existing.provider);
+        } else {
+          await disposeWarmEntry(key, existing);
+        }
       } else {
         if (!skipRiskScan) {
           if (!existing.riskProfile) {
@@ -234,13 +256,31 @@ export function createMcpSessionManager({
     }
 
     const provider = getProviderInstance(providerName, providerOptions);
-    const [, riskProfile, routeRiskProfile] = await Promise.all([
-      typeof provider.beginRun === 'function' ? provider.beginRun(artifactRoot) : Promise.resolve(),
-      skipRiskScan ? Promise.resolve(null) : analyzeArtifactRisk(artifactRoot),
-      !skipRiskScan && typeof analyzeArtifactRiskByRoute === 'function'
-        ? analyzeArtifactRiskByRoute(artifactRoot)
-        : Promise.resolve(null)
-    ]);
+    let riskProfile = null;
+    let routeRiskProfile = null;
+    try {
+      [, riskProfile, routeRiskProfile] = await Promise.all([
+        typeof provider.beginRun === 'function' ? provider.beginRun(artifactRoot) : Promise.resolve(),
+        skipRiskScan ? Promise.resolve(null) : analyzeArtifactRisk(artifactRoot),
+        !skipRiskScan && typeof analyzeArtifactRiskByRoute === 'function'
+          ? analyzeArtifactRiskByRoute(artifactRoot)
+          : Promise.resolve(null)
+      ]);
+    } catch (err) {
+      if (typeof provider?.dispose === 'function') {
+        await provider.dispose().catch(() => {});
+      }
+      throw err;
+    }
+
+    const replaced = warmProviders.get(key);
+    if (replaced && replaced.provider !== provider) {
+      if (isProviderInUse(replaced.provider)) {
+        retiredProviders.add(replaced.provider);
+      } else {
+        await disposeWarmEntry(key, replaced);
+      }
+    }
     warmProviders.set(key, {
       provider,
       riskProfile,
@@ -263,9 +303,39 @@ export function createMcpSessionManager({
     };
   }
 
+  async function acquireWarmProvider(
+    providerName,
+    artifactRoot,
+    options = {}
+  ) {
+    const key = buildWarmPoolKey(providerName, artifactRoot, options?.providerOptions || null);
+    while (inFlightAcquires.has(key)) {
+      await inFlightAcquires.get(key).catch(() => {});
+    }
+    const task = acquireWarmProviderLocked(key, providerName, artifactRoot, options);
+    inFlightAcquires.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (inFlightAcquires.get(key) === task) {
+        inFlightAcquires.delete(key);
+      }
+    }
+  }
+
   async function releaseAllWarmProviders() {
     for (const [key, entry] of [...warmProviders.entries()]) {
       await disposeWarmEntry(key, entry);
+    }
+    for (const provider of [...retiredProviders]) {
+      retiredProviders.delete(provider);
+      if (typeof provider?.dispose === 'function') {
+        try {
+          await provider.dispose();
+        } catch {
+          // ignore dispose errors
+        }
+      }
     }
   }
 

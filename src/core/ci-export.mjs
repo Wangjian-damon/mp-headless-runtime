@@ -223,12 +223,18 @@ export async function generatePrSummary(runDir, gateOptions = {}) {
  * - High/Medium-risk artifacts (native components/APIs): requires official-ide MATCH to achieve RELEASE_GATE_PASS;
  *   without official-ide MATCH, caps verdict at HEADLESS_ONLY_NEEDS_OFFICIAL_DIFF (exit 1 in release mode).
  */
-export async function evaluatePolicyGate({ runDir, diffReportPath = null, mode = 'pr', gateOptions = {} }) {
+export async function evaluatePolicyGate({
+  runDir,
+  diffReportPath = null,
+  diffReport: inlineDiffReport = null,
+  mode = 'pr',
+  gateOptions = {}
+}) {
   const gate = await evaluateGate(runDir, gateOptions);
   const manifest = JSON.parse(await fs.readFile(path.join(path.resolve(runDir), 'manifest.json'), 'utf8'));
   const risk = manifest.riskProfile || { riskLevel: 'UNKNOWN', requiresOfficialVerify: false };
 
-  let diffReport = null;
+  let diffReport = inlineDiffReport || null;
   if (diffReportPath) {
     diffReport = JSON.parse(await fs.readFile(path.resolve(diffReportPath), 'utf8'));
   }
@@ -237,13 +243,38 @@ export async function evaluatePolicyGate({ runDir, diffReportPath = null, mode =
   let policyVerdict = 'REJECTED';
   let ok = false;
 
+  const hasRemainingHandoffRequired = Number(manifest.handoff?.summary?.requiredCount || 0) > 0;
   const hybridSatisfiedOfficial =
     manifest.evidenceLevel === 'HYBRID' &&
     manifest.hybridSummary &&
     manifest.hybridSummary.fallbackCount === 0 &&
     manifest.hybridSummary.blockedCount === 0 &&
+    !hasRemainingHandoffRequired &&
     (manifest.hybridSummary.officialCount > 0 ||
       manifest.hybridSummary.routeRiskSummary?.strictOfficialRoutes === 0);
+
+  let diffBindingMismatch = null;
+  if (diffReport) {
+    const runArtifactSha = manifest.artifactBefore?.sha256 || null;
+    const leftSha = diffReport.left?.artifactSha256 || null;
+    const rightSha = diffReport.right?.artifactSha256 || null;
+    if (runArtifactSha && ((leftSha && leftSha !== runArtifactSha) || (rightSha && rightSha !== runArtifactSha))) {
+      diffBindingMismatch = 'POLICY_DIFF_REPORT_ARTIFACT_MISMATCH';
+    } else if (
+      manifest.runId &&
+      diffReport.left?.runId &&
+      diffReport.left.runId !== manifest.runId &&
+      diffReport.right?.runId !== manifest.runId
+    ) {
+      diffBindingMismatch = 'POLICY_DIFF_REPORT_RUN_MISMATCH';
+    }
+  }
+
+  const diffReportValidOfficialMatch =
+    Boolean(diffReport) &&
+    !diffBindingMismatch &&
+    diffReport.status === 'MATCH' &&
+    diffReport.right?.evidenceLevel === 'OFFICIAL_SIMULATOR';
 
   if (!gate.ok) {
     policyVerdict = gate.layerVerdict === 'BLOCKED' ? 'BLOCKED' : 'REJECTED';
@@ -257,16 +288,23 @@ export async function evaluatePolicyGate({ runDir, diffReportPath = null, mode =
   } else if (hybridSatisfiedOfficial) {
     policyVerdict = 'RELEASE_GATE_PASS_HYBRID';
     ok = true;
-  } else if (diffReport && diffReport.status === 'MATCH' && diffReport.right?.evidenceLevel === 'OFFICIAL_SIMULATOR') {
+  } else if (diffReportValidOfficialMatch) {
     policyVerdict = 'RELEASE_GATE_PASS_WITH_OFFICIAL_DIFF';
     ok = true;
   } else {
+    if (diffBindingMismatch) {
+      reasons.push(diffBindingMismatch);
+    }
     if (mode === 'pr') {
       policyVerdict = 'PR_GATE_PASS_NEEDS_OFFICIAL_BEFORE_RELEASE';
       ok = true;
     } else {
-      policyVerdict = 'RELEASE_GATE_BLOCKED_MISSING_OFFICIAL_DIFF';
-      reasons.push('POLICY_REQUIRES_OFFICIAL_DIFF_FOR_HIGH_RISK_ARTIFACT');
+      policyVerdict = diffBindingMismatch
+        ? 'RELEASE_GATE_BLOCKED_UNBOUND_OFFICIAL_DIFF'
+        : 'RELEASE_GATE_BLOCKED_MISSING_OFFICIAL_DIFF';
+      if (!diffBindingMismatch) {
+        reasons.push('POLICY_REQUIRES_OFFICIAL_DIFF_FOR_HIGH_RISK_ARTIFACT');
+      }
       ok = false;
     }
   }

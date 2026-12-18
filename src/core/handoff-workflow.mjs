@@ -76,6 +76,34 @@ function parseCsvRows(csvText) {
   });
 }
 
+async function resolveContainedReadPath(absDir, relPath, errorPrefix) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    throw new Error(`${errorPrefix}: ${relPath} escapes ${absDir}`);
+  }
+  const root = path.resolve(absDir);
+  const resolved = path.resolve(root, relPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error(`${errorPrefix}: ${relPath} escapes ${absDir}`);
+  }
+  const [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(resolved)]);
+  if (realTarget === realRoot || !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`${errorPrefix}: ${relPath} escapes ${absDir}`);
+  }
+  return realTarget;
+}
+
+function resolveContainedWritePath(absDir, relPath, errorPrefix) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    throw new Error(`${errorPrefix}: ${relPath} escapes ${absDir}`);
+  }
+  const root = path.resolve(absDir);
+  const resolved = path.resolve(root, relPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error(`${errorPrefix}: ${relPath} escapes ${absDir}`);
+  }
+  return resolved;
+}
+
 async function readVerifiedRun(runDir, label) {
   const absDir = path.resolve(runDir);
   const seal = JSON.parse(await fs.readFile(path.join(absDir, 'seal.json'), 'utf8'));
@@ -95,7 +123,8 @@ async function readVerifiedRun(runDir, label) {
 
   for (const item of evidenceIndex) {
     if (item.type === 'screenshot' || item.type === 'trace') {
-      const bytes = await fs.readFile(path.join(absDir, item.path));
+      const safePath = await resolveContainedReadPath(absDir, item.path, `HANDOFF_ASSET_PATH_TRAVERSAL (${label})`);
+      const bytes = await fs.readFile(safePath);
       if (sha256(bytes) !== item.sha256) {
         throw new Error(`HANDOFF_ASSET_HASH_MISMATCH (${label}): ${item.path} in ${absDir}`);
       }
@@ -134,15 +163,23 @@ function mergeRouteCoveragesFromRuns(runs) {
 }
 
 function summarizeMergedUx(results) {
-  const withUx = results.filter((r) => r.ux && typeof r.ux.score === 'number');
+  const withUx = results
+    .map((r) => r.uxAudit || r.ux)
+    .filter((u) => u && typeof u.score === 'number');
   if (withUx.length === 0) return { auditedCases: 0, avgScore: null, minScore: null, totalErrors: 0, totalWarnings: 0 };
-  const scores = withUx.map((r) => r.ux.score);
+  const scores = withUx.map((u) => u.score);
+  const avgScore = Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 10) / 10;
   return {
     auditedCases: withUx.length,
-    avgScore: Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 10) / 10,
+    avgScore,
+    grade: avgScore >= 90 ? 'A' : avgScore >= 75 ? 'B' : avgScore >= 60 ? 'C' : 'D',
     minScore: Math.min(...scores),
-    totalErrors: withUx.reduce((acc, r) => acc + (r.ux.errorCount || 0), 0),
-    totalWarnings: withUx.reduce((acc, r) => acc + (r.ux.warningCount || 0), 0)
+    totalErrors: withUx.reduce((acc, u) => acc + (u.errorCount || 0), 0),
+    totalWarnings: withUx.reduce((acc, u) => acc + (u.warningCount || 0), 0),
+    totalSetDataCalls: withUx.reduce((acc, u) => acc + (u.telemetry?.setDataCalls || 0), 0),
+    maxSetDataBytes: withUx.reduce((acc, u) => Math.max(acc, u.telemetry?.setDataMaxBytes || 0), 0),
+    maxTapLatencyMs: withUx.reduce((acc, u) => Math.max(acc, u.telemetry?.maxTapLatencyMs || 0), 0),
+    deadTapCount: withUx.reduce((acc, u) => acc + (u.telemetry?.deadTapCount || 0), 0)
   };
 }
 
@@ -387,6 +424,15 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
     readVerifiedRun(officialRunDir, 'official')
   ]);
 
+  if (official.manifest.evidenceLevel !== 'OFFICIAL_SIMULATOR' || official.manifest.provider !== 'official-ide') {
+    throw new Error(
+      `HANDOFF_INVALID_OFFICIAL_RUN: expected provider=official-ide and evidenceLevel=OFFICIAL_SIMULATOR, got provider=${official.manifest.provider} evidenceLevel=${official.manifest.evidenceLevel}`
+    );
+  }
+  if (headless.manifest.runId && official.manifest.runId && headless.manifest.runId === official.manifest.runId) {
+    throw new Error(`HANDOFF_SELF_MERGE_REJECTED: runId=${headless.manifest.runId}`);
+  }
+
   const headBefore = headless.manifest.artifactBefore?.sha256;
   const offBefore = official.manifest.artifactBefore?.sha256;
   const headAfter = headless.manifest.artifactAfter?.sha256;
@@ -396,7 +442,7 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
   }
 
   const expectedRepeat = headless.manifest.repeat ?? 1;
-  if ((official.manifest.repeat ?? 1) !== expectedRepeat) {
+  if (!Number.isInteger(expectedRepeat) || expectedRepeat < 1 || (official.manifest.repeat ?? 1) !== expectedRepeat) {
     throw new Error(`HANDOFF_REPEAT_MISMATCH: headless=${expectedRepeat} official=${official.manifest.repeat}`);
   }
 
@@ -449,8 +495,8 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
         if (destRel !== item.path) {
           offPathRemap.set(item.path, destRel);
         }
-        const srcAbs = path.join(run.absDir, item.path);
-        const dstAbs = path.join(mergedDir, destRel);
+        const srcAbs = await resolveContainedReadPath(run.absDir, item.path, 'HANDOFF_ASSET_PATH_TRAVERSAL');
+        const dstAbs = resolveContainedWritePath(mergedDir, destRel, 'HANDOFF_ASSET_PATH_TRAVERSAL');
         await fs.mkdir(path.dirname(dstAbs), { recursive: true });
         await fs.copyFile(srcAbs, dstAbs);
         copyItem.path = destRel;
@@ -473,6 +519,7 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
   const mergedResults = [];
   const mergedEvents = [];
   const seenEventIds = new Set();
+  const seenCsvEvidenceIds = new Set();
   const assertionRows = [];
 
   const pushEvent = (ev, remapOfficial) => {
@@ -490,6 +537,14 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
       const rawRes = fromOfficial ? officialResultMap.get(key) : headlessResultMap.get(key);
       if (!rawRes) continue;
       const cloned = JSON.parse(JSON.stringify(rawRes));
+      if (fromOfficial && !cloned.uxAudit && !cloned.ux) {
+        const headlessPeer = headlessResultMap.get(key);
+        if (headlessPeer?.uxAudit) {
+          cloned.uxAudit = JSON.parse(JSON.stringify(headlessPeer.uxAudit));
+        } else if (headlessPeer?.ux) {
+          cloned.ux = JSON.parse(JSON.stringify(headlessPeer.ux));
+        }
+      }
       const srcManifest = fromOfficial ? official.manifest : headless.manifest;
       cloned.providerUsed = cloned.providerUsed || srcManifest.provider;
       cloned.evidenceLevel = cloned.evidenceLevel || srcManifest.evidenceLevel;
@@ -529,14 +584,22 @@ export async function mergeHandoffRun({ headlessRunDir, officialRunDir, outDir =
       }
 
       const srcRows = fromOfficial ? official.assertionRows : headless.assertionRows;
+      const caseEvidenceIds = new Set((cloned.assertions || []).map((a) => a.evidenceId).filter(Boolean));
       for (const row of srcRows) {
-        if (row.case_id === tc.id) {
-          assertionRows.push({
-            ...row,
-            run_id: runId,
-            evidence_path: fromOfficial ? remapPath(row.evidence_path) : row.evidence_path
-          });
+        if (row.case_id !== tc.id) continue;
+        if (caseEvidenceIds.size > 0 && row.evidence_id && !caseEvidenceIds.has(row.evidence_id)) {
+          continue;
         }
+        const dedupKey = row.evidence_id ? `${fromOfficial ? 'O' : 'H'}:${row.evidence_id}` : null;
+        if (dedupKey && seenCsvEvidenceIds.has(dedupKey)) {
+          continue;
+        }
+        if (dedupKey) seenCsvEvidenceIds.add(dedupKey);
+        assertionRows.push({
+          ...row,
+          run_id: runId,
+          evidence_path: fromOfficial ? remapPath(row.evidence_path) : row.evidence_path
+        });
       }
     }
   }

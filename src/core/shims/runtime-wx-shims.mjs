@@ -1,4 +1,6 @@
 import { installNativeComponentShims } from '../native-component-shims.mjs';
+import { collectSensitiveValues, redactForEvidence } from '../redaction.mjs';
+import { serializeDiagnosticValue } from '../evidence.mjs';
 import {
   ensureNodeHandleTriggerFidelity,
   installUniAppVmGlobalsShim,
@@ -10,6 +12,9 @@ import {
   syncSessionEventFidelity,
   installSessionEventDispatchFidelity
 } from './event-fidelity-shim.mjs';
+import { renderFastRuntimePageTree } from './fast-renderer.mjs';
+import { clearFastWxsCache } from './fast-wxml-engine.mjs';
+import { ensureSimIdRegistry, attachLazyCompactWxml } from './sim-id-registry.mjs';
 
 const DEFAULT_SYSTEM_INFO_BASELINE = {
   SDKVersion: '3.5.8',
@@ -55,25 +60,209 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     session.__mpConsolePatched = true;
   }
 
-  // P0-1 + v0.13.1 render memoization:
-  // Sync Taro uid/sid onto componentScope.id & hostId on renderCurrentPage() and selectComponentsWithin(),
-  // and memoize back-to-back renderCurrentPage() calls when no setData / navigation / event mutation
-  // has occurred (eliminating 5-6x redundant 1.8MB WXML rebuilds across waitForStable -> snapshot -> syncToBrowser).
+  // Intercept mini-program console.* so every argument is redacted (both pattern-based and
+  // session storage/network/query taint-based) before reaching host console, while preserving
+  // full diagnostics recording and consoleLogs() capture.
+  if (typeof session.moduleLoader?.evaluate === 'function' && !session.__mpConsoleRedactedHost) {
+    try {
+      session.moduleLoader.evaluate(
+        `function(onConsoleCall) {
+          const target = globalThis.console;
+          if (!target || typeof target !== 'object') return;
+          for (const level of ['debug', 'info', 'log', 'warn', 'error']) {
+            target[level] = function(...args) {
+              onConsoleCall(level, args);
+            };
+          }
+        }`,
+        [
+          (level, args) => {
+            const safeArgs = Array.isArray(args) ? [...args] : [];
+            if (level === 'error' || level === 'warn') {
+              session.kernel?.diagnostics?.record?.(level, safeArgs);
+            }
+            if (typeof session.emit === 'function') {
+              session.emit('console', { level, args: safeArgs });
+            }
+            const hostMethod = typeof console?.[level] === 'function' ? console[level].bind(console) : null;
+            if (!hostMethod) return;
+            const secretSet = new Set();
+            try {
+              if (typeof session.getStorageSnapshot === 'function') {
+                collectSensitiveValues(session.getStorageSnapshot(), secretSet);
+              }
+            } catch {
+              // ignore storage errors
+            }
+            try {
+              if (typeof session.getRequestLogs === 'function') {
+                collectSensitiveValues(session.getRequestLogs(), secretSet);
+              }
+            } catch {
+              // ignore request log errors
+            }
+            try {
+              const pages = typeof session.getCurrentPages === 'function' ? session.getCurrentPages() : [];
+              for (const p of pages || []) {
+                if (p?.options) collectSensitiveValues(p.options, secretSet);
+              }
+            } catch {
+              // ignore page options errors
+            }
+            const redactOpts = { extraSecretValues: secretSet };
+            const redactedHostArgs = safeArgs.map((arg) => {
+              if (typeof arg === 'string') {
+                return redactForEvidence(arg, redactOpts);
+              }
+              if (arg instanceof Error) {
+                const safeMsg = redactForEvidence(arg.message || '', redactOpts);
+                return `${arg.name || 'Error'}: ${safeMsg}`;
+              }
+              if (arg === null || arg === undefined || typeof arg === 'number' || typeof arg === 'boolean') {
+                return arg;
+              }
+              return redactForEvidence(serializeDiagnosticValue(arg), redactOpts);
+            });
+            hostMethod(...redactedHostArgs);
+          }
+        ]
+      );
+      session.__mpConsoleRedactedHost = true;
+    } catch {
+      // ignore if moduleLoader evaluate is unavailable
+    }
+  }
+
+  // P0-1 + v0.13.1 render memoization + v1.4.6 fast batched renderer & coalesced render queue:
+  //  - Runs cached-AST zero-clone `renderFastRuntimePageTree()` (with automatic fallback to
+  //    upstream `origRenderCurrentPage()` if any exotic template construct throws)
+  //  - Coalesces rapid `setData` bursts within a macrotask turn into a single render pass
+  //  - Emits compact short `data-sim-node` / `data-sim-scope` IDs lazily on `.wxml` access
+  //  - Memoizes clean `renderCurrentPage()` calls without discarding valid caches before/after taps
   if (typeof session.renderCurrentPage === 'function' && !session.__taroHostIdPatched) {
+    const simIdRegistry = ensureSimIdRegistry(session);
     let renderEpoch = 0;
+    let renderDirty = true;
     let cachedRender = null;
     let cachedEpoch = -1;
     let cachedPageInstance = null;
     let cachedCompCount = -1;
+    let inFastRender = false;
+    let lastRenderedForReentry = null;
+    let coalescedTimer = null;
+    const pendingRenderCallbacks = [];
+
     const bumpRenderEpoch = () => {
       renderEpoch += 1;
+      renderDirty = true;
+      session.__renderEpoch = renderEpoch;
       cachedRender = null;
     };
+    const clearCoalescedTimer = () => {
+      if (coalescedTimer !== null) {
+        clearTimeout(coalescedTimer);
+        coalescedTimer = null;
+      }
+      if (session.renderQueue) {
+        session.renderQueue.pending = false;
+      }
+    };
+    const drainPendingCallbacks = () => {
+      if (pendingRenderCallbacks.length === 0) return;
+      const cbs = pendingRenderCallbacks.splice(0, pendingRenderCallbacks.length);
+      for (let i = 0; i < cbs.length; i += 1) {
+        if (session.isClosed) break;
+        try {
+          cbs[i]();
+        } catch (err) {
+          session.kernel?.diagnostics?.record?.('exception', [err]);
+        }
+      }
+    };
+
+    session.__renderEpoch = renderEpoch;
     session.__bumpRenderEpoch = bumpRenderEpoch;
+    session.__isRenderDirty = () => renderDirty || coalescedTimer !== null || Boolean(session.renderQueue?.pending);
+    session.__mpFastRendererActive = true;
+    session.__mpRenderExecCount = 0;
     installSessionEventDispatchFidelity(session);
 
+    // Track exact initial page lifecycle boundary (`beforeReady`) for fast-renderer's batched ready() flush
+    if (typeof session.runInitialPageLifecycles === 'function') {
+      session.runInitialPageLifecycles = function fastRunInitialPageLifecycles(pageInstance, query) {
+        const isAlive = () =>
+          !session.isClosed &&
+          (session.pages.includes(pageInstance) || session.tabPages?.get(pageInstance.route) === pageInstance);
+        pageInstance.__mpBeforeReady = true;
+        try {
+          session.renderCurrentPage();
+          pageInstance.onLoad?.(query);
+          if (!isAlive()) return;
+          pageInstance.onShow?.();
+          if (!isAlive()) return;
+        } finally {
+          pageInstance.__mpBeforeReady = false;
+        }
+        session.renderCurrentPage();
+        session.kernel.scheduler.setTimeout(() => {
+          if (!isAlive()) return;
+          pageInstance.onReady?.();
+          if (isAlive()) {
+            pageInstance.onRouteDone?.({});
+            session.routeEvents?.ready(pageInstance);
+          }
+        }, 0);
+      };
+    }
+
+    // Coalesce rapid setData bursts (microtask waves, mock request callbacks) into one render per turn
+    if (typeof session.requestRender === 'function') {
+      session.requestRender = function coalescedRequestRender(callback) {
+        if (session.isClosed) return;
+        bumpRenderEpoch();
+        if (typeof callback === 'function') {
+          pendingRenderCallbacks.push(callback);
+        }
+        if (inFastRender) return;
+        if (session.renderQueue) {
+          session.renderQueue.pending = true;
+        }
+        if (coalescedTimer !== null) return;
+        coalescedTimer = setTimeout(() => {
+          coalescedTimer = null;
+          if (session.isClosed) {
+            pendingRenderCallbacks.length = 0;
+            if (session.renderQueue) session.renderQueue.pending = false;
+            return;
+          }
+          try {
+            if (session.currentPageInstance) {
+              session.renderCurrentPage();
+            } else {
+              if (session.renderQueue) session.renderQueue.pending = false;
+              drainPendingCallbacks();
+            }
+          } catch (err) {
+            session.kernel?.diagnostics?.record?.('exception', [err]);
+            if (session.renderQueue) session.renderQueue.pending = false;
+            drainPendingCallbacks();
+          }
+        }, 0);
+      };
+    }
+
+    // Invalidate WXS cache on explicit template reload
+    if (typeof session.reloadTemplates === 'function') {
+      const origReloadTemplates = session.reloadTemplates.bind(session);
+      session.reloadTemplates = (...args) => {
+        clearFastWxsCache(session.moduleLoader);
+        bumpRenderEpoch();
+        return origReloadTemplates(...args);
+      };
+    }
+
+    // Only state-mutating navigation / scroll / lifecycle operations invalidate the render cache
     for (const mutator of [
-      'requestRender',
       'reLaunch',
       'navigateTo',
       'redirectTo',
@@ -82,14 +271,16 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       'triggerReachBottom',
       'triggerPullDownRefresh',
       'pageScrollTo',
-      'dispatchNativeNodeEvent',
-      'callScopeMethod',
-      'callScopeMethodDirect',
+      'reloadPageDefinition',
       'close'
     ]) {
       if (typeof session[mutator] === 'function') {
         const origFn = session[mutator].bind(session);
         session[mutator] = (...args) => {
+          if (mutator === 'close') {
+            clearCoalescedTimer();
+            pendingRenderCallbacks.length = 0;
+          }
           bumpRenderEpoch();
           try {
             return origFn(...args);
@@ -100,39 +291,94 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       }
     }
 
+    // Direct test invocations of page/component methods may mutate data without setData
+    if (typeof session.callScopeMethodDirect === 'function') {
+      const origDirect = session.callScopeMethodDirect.bind(session);
+      session.callScopeMethodDirect = (...args) => {
+        const epochBefore = renderEpoch;
+        try {
+          return origDirect(...args);
+        } finally {
+          if (renderEpoch === epochBefore) {
+            bumpRenderEpoch();
+          }
+        }
+      };
+    }
+
     const origRenderCurrentPage = session.renderCurrentPage.bind(session);
     session.renderCurrentPage = (...args) => {
+      // Prevent O(C^2) recursive re-renders when `attached()` / `ready()` calls `selectComponent()`
+      if (inFastRender && lastRenderedForReentry) {
+        return lastRenderedForReentry;
+      }
+
       const curPage = session.currentPageInstance ?? null;
       const compCount = session.componentCache instanceof Map ? session.componentCache.size : -1;
-      const queuePending = Boolean(session.renderQueue?.pending);
+      const hasPendingWork = renderDirty || coalescedTimer !== null || Boolean(session.renderQueue?.pending);
+
       if (
         args.length === 0 &&
         cachedRender &&
-        !queuePending &&
+        !hasPendingWork &&
         cachedEpoch === renderEpoch &&
         cachedPageInstance === curPage &&
         cachedCompCount === compCount
       ) {
         return cachedRender;
       }
-      const epochBefore = renderEpoch;
-      const rendered = origRenderCurrentPage(...args);
+
+      clearCoalescedTimer();
+      let rendered;
+      let usedFast = false;
+
+      if (args.length === 0 && session.__mpFastRendererActive && curPage) {
+        inFastRender = true;
+        try {
+          rendered = renderFastRuntimePageTree(session);
+          usedFast = true;
+        } catch {
+          // Safe automatic fallback to upstream simulator renderer on any exotic syntax edge case
+          rendered = origRenderCurrentPage(...args);
+          if (rendered?.root) {
+            attachLazyCompactWxml(rendered, simIdRegistry);
+          }
+        } finally {
+          inFastRender = false;
+        }
+      } else {
+        rendered = origRenderCurrentPage(...args);
+        if (rendered?.root) {
+          attachLazyCompactWxml(rendered, simIdRegistry);
+        }
+      }
+
+      session.__mpRenderExecCount += 1;
+      lastRenderedForReentry = rendered;
       syncTaroComponentHostIds(session, rendered);
       normalizeUniAppRenderedTree(session, rendered);
       syncSessionEventFidelity(session, rendered);
+
+      const epochAfterRender = renderEpoch;
       const nextCompCount = session.componentCache instanceof Map ? session.componentCache.size : -1;
       if (
         args.length === 0 &&
-        epochBefore === renderEpoch &&
         !session.renderQueue?.pending &&
+        coalescedTimer === null &&
         (session.currentPageInstance ?? null) === curPage
       ) {
+        renderDirty = false;
         cachedRender = rendered;
-        cachedEpoch = renderEpoch;
+        cachedEpoch = epochAfterRender;
         cachedPageInstance = curPage;
         cachedCompCount = nextCompCount;
       } else {
         cachedRender = null;
+      }
+
+      // Flush queued setData callbacks after the committed render (real WeChat semantics)
+      if (usedFast || pendingRenderCallbacks.length > 0) {
+        drainPendingCallbacks();
       }
       return rendered;
     };
@@ -152,15 +398,10 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     session.resolveScopeMethod = (current, scopeId, methodName) => {
       const fn = origResolveScopeMethod(current, scopeId, methodName);
       return (event, ...rest) => {
-        session.__bumpRenderEpoch?.();
         if (event && typeof event === 'object' && 'type' in event && event.detail === undefined) {
           event.detail = {};
         }
-        try {
-          return fn(event, ...rest);
-        } finally {
-          session.__bumpRenderEpoch?.();
-        }
+        return fn(event, ...rest);
       };
     };
     session.__eventDetailPatched = true;
@@ -550,15 +791,15 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     }
   }
 
-  // v0.13.1: Align wx.nextTick with real WeChat time-slice semantics (runs after current setData render batch
-  // finishes, matching official docs, instead of racing ahead inside a same-turn queueMicrotask).
+  // v0.13.1 + v1.4.6: Align wx.nextTick with real WeChat time-slice semantics while avoiding
+  // redundant full-tree renders when no setData/state mutation occurred before the callback.
   if (typeof wx.nextTick === 'function' && !wx.__nextTickPatched) {
     wx.nextTick = (callback) => {
       if (typeof callback !== 'function') return;
       setTimeout(() => {
         if (session.isClosed) return;
         try {
-          if (session.currentPageInstance) {
+          if (session.currentPageInstance && session.__isRenderDirty?.()) {
             session.renderCurrentPage();
           }
         } catch {

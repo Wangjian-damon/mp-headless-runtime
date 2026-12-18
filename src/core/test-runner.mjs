@@ -14,6 +14,7 @@ import { buildMissingMockSuggestions, loadReplayMocks } from './network-mocks.mj
 import {
   collectSensitiveValues,
   isSensitiveKey,
+  redactContractForEvidence,
   redactForEvidence,
   redactNetworkLogs,
   redactSensitiveData,
@@ -1032,8 +1033,9 @@ async function importSpecFile(absPath, stamp) {
                   releaseTeardown = res;
                 });
                 let used = false;
-                const fixturePromise = new Promise((resolveReady, rejectReady) => {
-                  Promise.resolve()
+                let runPromise;
+                const readyPromise = new Promise((resolveReady, rejectReady) => {
+                  runPromise = Promise.resolve()
                     .then(() =>
                       fFactory(resolvedFixtures, async (val) => {
                         providedValue = val;
@@ -1049,11 +1051,11 @@ async function importSpecFile(absPath, stamp) {
                       if (!used) rejectReady(err);
                     });
                 });
-                await fixturePromise;
+                await readyPromise;
                 resolvedFixtures[fName] = providedValue;
                 customFixtureCleanups.push(async () => {
                   releaseTeardown();
-                  await fixturePromise.catch(() => {});
+                  await runPromise.catch(() => {});
                 });
               }
 
@@ -1144,7 +1146,12 @@ async function importSpecFile(absPath, stamp) {
               } catch {}
               if (caseResult.status !== 'PASS') {
                 try {
-                  const snippet = await ctx.session.wxmlSnippet();
+                  const snippet =
+                    typeof ctx.session.wxmlSnippet === 'function'
+                      ? await ctx.session.wxmlSnippet()
+                      : typeof ctx.session.lastWxml === 'function'
+                      ? (await ctx.session.lastWxml())?.slice(0, 4000)
+                      : null;
                   caseResult.lastWxmlSnippet = snippet ? redactString(snippet) : snippet;
                 } catch {
                   // ignore
@@ -1452,13 +1459,15 @@ async function importSpecFile(absPath, stamp) {
     }
   };
 
+  const safeContract = redactContractForEvidence(materializedContract, { extraSecretValues: runSecretValues });
+  manifest.contractSha256 = sha256(stableJson(safeContract));
   const safeResults = redactForEvidence(results, { extraSecretValues: runSecretValues });
   const safeEvents = redactForEvidence(events, { extraSecretValues: runSecretValues });
   const safeAssertionRows = redactForEvidence(assertionRows, { extraSecretValues: runSecretValues });
 
   await writeSealedEvidenceBundle({
     dir,
-    contract: materializedContract,
+    contract: safeContract,
     manifest,
     safeResults,
     safeEvents,
@@ -1467,5 +1476,5 @@ async function importSpecFile(absPath, stamp) {
     runtimeMeta
   });
 
-  return { dir, runId, manifest, results: safeResults, contract: materializedContract };
+  return { dir, runId, manifest, results: safeResults, contract: safeContract };
 }

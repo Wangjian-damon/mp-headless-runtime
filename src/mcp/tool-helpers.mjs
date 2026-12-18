@@ -1,4 +1,4 @@
-import { redactSensitiveData } from '../core/redaction.mjs';
+import { collectSensitiveValues, redactForEvidence, redactSensitiveData, redactUrl } from '../core/redaction.mjs';
 
 export function textResult(payload, isError = false) {
   return {
@@ -22,6 +22,43 @@ export function extractProviderOptions(args = {}) {
   if (args.autoEscalate !== undefined) opts.autoEscalate = Boolean(args.autoEscalate);
   if (args.wechatChrome !== undefined) opts.wechatChrome = Boolean(args.wechatChrome);
   return Object.keys(opts).length > 0 ? opts : null;
+}
+
+export async function collectMcpSessionSecretValues(entry, routeInfo = null, { requestLogs = null } = {}) {
+  const secretSet = new Set();
+  collectSensitiveValues(entry?.initialRoute, secretSet);
+  collectSensitiveValues(entry?.initialStorage, secretSet);
+  collectSensitiveValues(entry?.recordedMocks, secretSet);
+  if (routeInfo) {
+    collectSensitiveValues(routeInfo.route, secretSet);
+    collectSensitiveValues(routeInfo.query, secretSet);
+  }
+  if (Array.isArray(requestLogs)) {
+    collectSensitiveValues(requestLogs, secretSet);
+  } else if (typeof entry?.session?.requestLog === 'function') {
+    try {
+      collectSensitiveValues(await entry.session.requestLog(), secretSet);
+    } catch {
+      // ignore unavailable request log
+    }
+  }
+  if (typeof entry?.session?.storageSnapshot === 'function') {
+    try {
+      collectSensitiveValues(await entry.session.storageSnapshot(), secretSet);
+    } catch {
+      // ignore unavailable storage snapshot
+    }
+  }
+  return secretSet;
+}
+
+export function sanitizeMcpRouteInfo(routeInfo, secretSet) {
+  if (!routeInfo || typeof routeInfo !== 'object') return routeInfo;
+  return {
+    ...routeInfo,
+    route: typeof routeInfo.route === 'string' ? redactUrl(routeInfo.route) : routeInfo.route,
+    query: redactForEvidence(routeInfo.query || {}, { extraSecretValues: secretSet })
+  };
 }
 
 export function collectComponentIds(coreSession) {

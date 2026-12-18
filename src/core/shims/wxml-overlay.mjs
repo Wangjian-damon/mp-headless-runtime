@@ -27,6 +27,32 @@ const TAP_EVENT_ATTRS = new Set([
   'capture-catchtap'
 ]);
 
+const DYNAMIC_EVENT_ATTR_RE = /^(?:capture-bind:?|capture-catch:?|mut-bind:?|bind:?|catch:?)[A-Za-z][A-Za-z0-9_.:-]*$/;
+
+function isSingleBalancedArrayLiteral(expr) {
+  if (typeof expr !== 'string' || !expr.startsWith('[') || !expr.endsWith(']')) return false;
+  let quote = '';
+  let depth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < expr.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0 && i !== expr.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
 function splitTopLevelArrayItems(inner) {
   const items = [];
   let start = 0;
@@ -72,7 +98,7 @@ function flattenWxmlClassArrayItems(inner) {
   const out = [];
   for (const rawItem of splitTopLevelArrayItems(inner)) {
     if (!rawItem) continue;
-    if (rawItem.startsWith('[') && rawItem.endsWith(']')) {
+    if (isSingleBalancedArrayLiteral(rawItem)) {
       out.push(...flattenWxmlClassArrayItems(rawItem.slice(1, -1)));
       continue;
     }
@@ -100,27 +126,7 @@ export function rewriteWxmlClassArrayValue(attrVal) {
   const trimmed = attrVal.trim();
   if (!trimmed.startsWith('{{') || !trimmed.endsWith('}}')) return null;
   const expr = trimmed.slice(2, -2).trim();
-  if (!expr.startsWith('[') || !expr.endsWith(']')) return null;
-  let quote = '';
-  let depth = 0;
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i];
-    if (quote) {
-      if (ch === '\\' && i + 1 < expr.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = '';
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
-    else if (ch === '[') depth += 1;
-    else if (ch === ']') {
-      depth -= 1;
-      if (depth === 0 && i !== expr.length - 1) return null;
-    }
-  }
-  if (depth !== 0) return null;
+  if (!isSingleBalancedArrayLiteral(expr)) return null;
   const parts = flattenWxmlClassArrayItems(expr.slice(1, -1));
   return parts.join(' ');
 }
@@ -465,9 +471,12 @@ function normalizeOpeningTagAttributes(tagSource) {
     hasTaroDataSid &&
     attrs.some((a) => a.name === 'id' && a.hasValue && isBareTaroId(a.value));
 
-  const hasDynamicTap =
-    !seenCounts.has('data-mp-tap-handler') &&
-    attrs.some((a) => TAP_EVENT_ATTRS.has(a.name) && a.hasValue && a.value.includes('{{'));
+  const hasDynamicEvent = attrs.some(
+    (a) =>
+      (TAP_EVENT_ATTRS.has(a.name) || DYNAMIC_EVENT_ATTR_RE.test(a.name)) &&
+      a.hasValue &&
+      a.value.includes('{{')
+  );
 
   const hasClassArray = attrs.some(
     (a) => a.name === 'class' && a.hasValue && rewriteWxmlClassArrayValue(a.value) !== null
@@ -478,7 +487,21 @@ function normalizeOpeningTagAttributes(tagSource) {
     isTemplateTag &&
     attrs.some((a) => a.name === 'data' && a.hasValue && rewriteTemplateDataShorthand(a.value) !== null);
 
-  if (!hasDuplicates && !hasSingleTaroIdUpgrade && !hasDynamicTap && !hasClassArray && !hasTemplateShorthand) {
+  const hasBooleanAttrNormalize = attrs.some((a) => {
+    if (a.name !== 'disabled' && a.name !== 'hidden') return false;
+    if (!a.hasValue) return true;
+    const t = a.value.trim();
+    return t.startsWith('{{') && t.endsWith('}}') && findMustacheEnd(t, 0) === t.length;
+  });
+
+  if (
+    !hasDuplicates &&
+    !hasSingleTaroIdUpgrade &&
+    !hasDynamicEvent &&
+    !hasClassArray &&
+    !hasTemplateShorthand &&
+    !hasBooleanAttrNormalize
+  ) {
     return tagSource;
   }
 
@@ -498,8 +521,7 @@ function normalizeOpeningTagAttributes(tagSource) {
     idValues.some(isTaroUidSid);
 
   const outAttrs = [];
-  let dynamicTapValue = null;
-  let dynamicTapQuote = '"';
+  const dynamicEvents = [];
   for (let idx = 0; idx < attrs.length; idx += 1) {
     const a = attrs[idx];
     if (lastIndexByName.get(a.name) !== idx) continue;
@@ -529,17 +551,34 @@ function normalizeOpeningTagAttributes(tagSource) {
       } else {
         outAttrs.push(a.raw);
       }
+    } else if ((a.name === 'disabled' || a.name === 'hidden') && !a.hasValue) {
+      outAttrs.push(`${a.name}="true"`);
+    } else if ((a.name === 'disabled' || a.name === 'hidden') && a.hasValue) {
+      const trimmedVal = a.value.trim();
+      if (
+        trimmedVal.startsWith('{{') &&
+        trimmedVal.endsWith('}}') &&
+        findMustacheEnd(trimmedVal, 0) === trimmedVal.length
+      ) {
+        const innerExpr = trimmedVal.slice(2, -2).trim();
+        const q = a.quote || '"';
+        outAttrs.push(innerExpr ? `${a.name}=${q}{{(${innerExpr})?true:false}}${q}` : a.raw);
+      } else {
+        outAttrs.push(a.raw);
+      }
     } else {
       outAttrs.push(a.raw);
-      if (TAP_EVENT_ATTRS.has(a.name) && a.hasValue && a.value.includes('{{')) {
-        dynamicTapValue = a.value;
-        dynamicTapQuote = a.quote || '"';
+      if ((TAP_EVENT_ATTRS.has(a.name) || DYNAMIC_EVENT_ATTR_RE.test(a.name)) && a.hasValue && a.value.includes('{{')) {
+        dynamicEvents.push({ name: a.name, value: a.value, quote: a.quote || '"' });
       }
     }
   }
 
-  if (dynamicTapValue !== null && !seenCounts.has('data-mp-tap-handler')) {
-    outAttrs.push(`data-mp-tap-handler=${dynamicTapQuote}${dynamicTapValue}${dynamicTapQuote}`);
+  for (const dyn of dynamicEvents) {
+    const helperAttr = `data-mp-ev-${dyn.name.replace(/:/g, '__')}`;
+    if (!seenCounts.has(helperAttr)) {
+      outAttrs.push(`${helperAttr}=${dyn.quote}${dyn.value}${dyn.quote}`);
+    }
   }
 
   return `<${tagName} ${outAttrs.join(' ')}${selfClosing}>`;
@@ -848,11 +887,13 @@ export function wrapArtifactSourceForWxmlFidelity(
     if (!globalUsingComponents || typeof filePath !== 'string' || !filePath.toLowerCase().endsWith('.json')) {
       return raw;
     }
-    const baseName = path.basename(filePath).toLowerCase();
-    if (ROOT_CONFIG_JSON_NAMES.has(baseName)) return raw;
     if (normRoot) {
-      const rel = path.relative(normRoot, path.resolve(filePath));
+      const rel = path.relative(normRoot, path.resolve(filePath)).split(path.sep).join('/');
       if (rel.startsWith('..') || path.isAbsolute(rel)) return raw;
+      if (!rel.includes('/') && ROOT_CONFIG_JSON_NAMES.has(rel.toLowerCase())) return raw;
+    } else {
+      const baseName = path.basename(filePath).toLowerCase();
+      if (ROOT_CONFIG_JSON_NAMES.has(baseName)) return raw;
     }
     if (typeof raw === 'string') {
       try {

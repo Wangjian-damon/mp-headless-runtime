@@ -20,6 +20,23 @@ const PERF_WARNING_RULES = new Set([
   'setdata-high-frequency'
 ]);
 
+async function readContainedAssetBytes(absDir, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    return { escaped: true, bytes: null };
+  }
+  const root = path.resolve(absDir);
+  const resolved = path.resolve(root, relPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    return { escaped: true, bytes: null };
+  }
+  const [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(resolved)]);
+  if (realTarget === realRoot || !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    return { escaped: true, bytes: null };
+  }
+  const bytes = await fs.readFile(realTarget);
+  return { escaped: false, bytes };
+}
+
 export async function evaluateGate(runDir, options = {}) {
   const reasons = [];
   const bad = (code) => reasons.push(code);
@@ -60,7 +77,13 @@ export async function evaluateGate(runDir, options = {}) {
     if (manifest.contractSha256 !== sha256(raw['contract.json'])) {
       bad('CONTRACT_HASH_MISMATCH');
     }
-    if (manifest.artifactBefore?.sha256 !== manifest.artifactAfter?.sha256) {
+    if (
+      typeof manifest.artifactBefore?.sha256 !== 'string' ||
+      !manifest.artifactBefore.sha256 ||
+      typeof manifest.artifactAfter?.sha256 !== 'string' ||
+      !manifest.artifactAfter.sha256 ||
+      manifest.artifactBefore.sha256 !== manifest.artifactAfter.sha256
+    ) {
       bad('ARTIFACT_MUTATED_DURING_RUN');
     }
     if (options.requireRuntimeIdentity && !manifest.runtimeIdentity?.attested) {
@@ -76,11 +99,13 @@ export async function evaluateGate(runDir, options = {}) {
 
     // P0-4 Automatic Risk-Routing Gate enforcement
     const enforceRisk = Boolean(options.enforceRiskRouting || contract.enforceRiskRouting);
+    const hasRemainingHandoffRequired = Number(manifest.handoff?.summary?.requiredCount || 0) > 0;
     const hybridSatisfiedOfficial =
       manifest.evidenceLevel === 'HYBRID' &&
       manifest.hybridSummary &&
       manifest.hybridSummary.fallbackCount === 0 &&
       manifest.hybridSummary.blockedCount === 0 &&
+      !hasRemainingHandoffRequired &&
       (manifest.hybridSummary.officialCount > 0 ||
         (manifest.hybridSummary.routeRiskSummary &&
           manifest.hybridSummary.routeRiskSummary.strictOfficialRoutes === 0));
@@ -105,11 +130,14 @@ export async function evaluateGate(runDir, options = {}) {
       }
     }
 
-    // Verify screenshot & trace files referenced in evidence-index exist and match sha256
+    // Verify screenshot & trace files referenced in evidence-index stay inside absDir and match sha256
     for (const item of evidenceIndex) {
       if (item.type === 'screenshot' || item.type === 'trace') {
-        const assetPath = path.join(absDir, item.path);
-        const bytes = await fs.readFile(assetPath);
+        const { escaped, bytes } = await readContainedAssetBytes(absDir, item.path);
+        if (escaped) {
+          bad(`ASSET_PATH_TRAVERSAL:${item.path}`);
+          continue;
+        }
         if (sha256(bytes) !== item.sha256) {
           bad(`${item.type === 'trace' ? 'TRACE' : 'SCREENSHOT'}_HASH_MISMATCH:${item.path}`);
         }
@@ -125,7 +153,12 @@ export async function evaluateGate(runDir, options = {}) {
       }
     }
 
-    const expectedCount = contract.cases.length * manifest.repeat;
+    const validRepeat = Number.isInteger(manifest.repeat) && manifest.repeat >= 1;
+    if (!validRepeat) {
+      bad(`INVALID_REPEAT:${manifest.repeat}`);
+    }
+    const effectiveRepeat = validRepeat ? manifest.repeat : 1;
+    const expectedCount = contract.cases.length * effectiveRepeat;
     if (results.length !== expectedCount) {
       bad(`RESULT_COUNT_MISMATCH:${results.length}!=${expectedCount}`);
     }
@@ -141,7 +174,7 @@ export async function evaluateGate(runDir, options = {}) {
     let skippedCases = 0;
 
     for (const tc of contract.cases) {
-      for (let iter = 1; iter <= manifest.repeat; iter++) {
+      for (let iter = 1; iter <= effectiveRepeat; iter++) {
         const matches = results.filter((r) => r.caseId === tc.id && r.iteration === iter);
         if (matches.length !== 1) {
           bad(`CASE_RESULT_MISSING_OR_DUPLICATE:${tc.id}:${iter}`);
@@ -281,6 +314,8 @@ export async function evaluateGate(runDir, options = {}) {
     }
 
     if (failOnPerfWarnings) {
+      const ux = manifest.uxSummary;
+      const audited = Boolean(ux && ux.auditedCases > 0);
       const perfIssues = [];
       for (const r of results) {
         for (const iss of r.uxAudit?.issues || []) {
@@ -292,11 +327,14 @@ export async function evaluateGate(runDir, options = {}) {
       const uniqueRules = [...new Set(perfIssues.map((p) => p.rule))];
       qualityThresholds.failOnPerfWarnings = {
         enabled: true,
+        audited,
         count: perfIssues.length,
         rules: uniqueRules,
-        pass: perfIssues.length === 0
+        pass: audited && perfIssues.length === 0
       };
-      if (perfIssues.length > 0) {
+      if (!audited) {
+        bad('UX_AUDIT_REQUIRED_FOR_THRESHOLD:failOnPerfWarnings');
+      } else if (perfIssues.length > 0) {
         bad(`PERF_WARNINGS_DETECTED:${perfIssues.length}:${uniqueRules.join(',')}`);
       }
     }
@@ -320,7 +358,11 @@ export async function evaluateGate(runDir, options = {}) {
     const nativeVerdict =
       evidenceLevel === 'OFFICIAL_SIMULATOR' && ok
         ? 'PASS'
-        : evidenceLevel === 'HYBRID' && ok && manifest.hybridSummary?.officialCount > 0 && manifest.hybridSummary?.fallbackCount === 0
+        : evidenceLevel === 'HYBRID' &&
+          ok &&
+          !hasRemainingHandoffRequired &&
+          manifest.hybridSummary?.officialCount > 0 &&
+          manifest.hybridSummary?.fallbackCount === 0
         ? 'PASS_HYBRID'
         : 'NOT_RUN';
 

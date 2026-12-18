@@ -292,10 +292,10 @@ export function installMapShim(session) {
           option
         );
       },
-      setCenterOffset: (option) => invokeWxAsync(session, 'setMapCenterOffset', null, option),
-      setLocMarkerIcon: (option) => invokeWxAsync(session, 'setLocMarkerIcon', null, option),
-      initMarkerCluster: (option) => invokeWxAsync(session, 'initMarkerCluster', null, option),
-      openMapApp: (option) => invokeWxAsync(session, 'openMapApp', null, option),
+      setCenterOffset: (option) => invokeWxAsync(session, 'setMapCenterOffset', () => ({}), option),
+      setLocMarkerIcon: (option) => invokeWxAsync(session, 'setLocMarkerIcon', () => ({}), option),
+      initMarkerCluster: (option) => invokeWxAsync(session, 'initMarkerCluster', () => ({}), option),
+      openMapApp: (option) => invokeWxAsync(session, 'openMapApp', () => ({}), option),
       on() {}
     };
   };

@@ -126,7 +126,7 @@ export async function analyzeArtifactRisk(artifactRoot) {
           scannedFiles += 1;
           const content = await fs.readFile(abs, 'utf8');
           for (const api of NATIVE_WX_APIS) {
-            if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b`).test(content)) {
+            if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b|\\buni\\.${api}\\b`).test(content)) {
               if (!nativeApis.has(api)) nativeApis.set(api, []);
               nativeApis.get(api).push(rel);
             }

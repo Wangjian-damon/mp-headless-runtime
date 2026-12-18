@@ -1,6 +1,5 @@
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
-import { HeadlessTestingNodeHandle, MiniProgramScreen, MiniProgramUser } from '../core/simulator-adapter.mjs';
+import { HeadlessTestingNodeHandle, MiniProgramScreen, MiniProgramUser, createLogicalNode } from '../core/simulator-adapter.mjs';
 import { installSessionInterceptors } from '../core/network-mocks.mjs';
 import { prepareArtifactForSimulator } from '../core/artifact-resolver.mjs';
 import { serializeDiagnostics, serializeDiagnosticValue } from '../core/evidence.mjs';
@@ -25,7 +24,11 @@ function encodeChunks(chunks) {
 function buildRequestMockRules(mocks = []) {
   const counters = new Map();
   return mocks.map((rule, idx) => {
-    const pattern = rule.urlRegex ? new RegExp(rule.urlRegex) : rule.url;
+    const pattern = rule.urlRegex
+      ? new RegExp(rule.urlRegex)
+      : typeof rule.url === 'string' && rule.url
+      ? new RegExp(escapeRegex(rule.url))
+      : rule.url;
     const encodedChunks = encodeChunks(rule.chunks);
     return {
       url: pattern,
@@ -133,14 +136,21 @@ function isHiddenSubtreeNode(attrs = {}) {
   return false;
 }
 
-function findRenderedDomNodeById(root, targetNodeId) {
-  if (!root || !targetNodeId) return null;
+function findRenderedDomNodeById(renderedOrRoot, targetNodeId, session = null) {
+  if (!renderedOrRoot || !targetNodeId) return null;
+  const resolvedId = typeof session?.__toFullSimNodeId === 'function' ? session.__toFullSimNodeId(targetNodeId) : targetNodeId;
+  if (renderedOrRoot.__nodeById instanceof Map) {
+    const hit = renderedOrRoot.__nodeById.get(resolvedId) ?? renderedOrRoot.__nodeById.get(targetNodeId);
+    if (hit) return hit;
+  }
+  const root = renderedOrRoot.root ?? renderedOrRoot;
+  if (!root || typeof root !== 'object') return null;
   const stack = [root];
   while (stack.length > 0) {
     const cur = stack.pop();
     if (!cur || typeof cur !== 'object') continue;
     const nid = cur.attribs?.['data-sim-node'] || cur.nodeId;
-    if (nid === targetNodeId) return cur;
+    if (nid === resolvedId || nid === targetNodeId) return cur;
     if (Array.isArray(cur.children)) {
       for (let i = cur.children.length - 1; i >= 0; i -= 1) {
         stack.push(cur.children[i]);
@@ -180,10 +190,10 @@ function collectDomNodeText(node) {
  * intercepts via `catch:tap` (preserving component `disabled`/`loading` guards), while skipping
  * hidden subtrees (such as `hidden="true"` modal/action-sheet masks).
  */
-function resolveCustomComponentTapTarget(renderedRoot, targetNode) {
-  if (!renderedRoot || !targetNode?.nodeId) return targetNode;
+function resolveCustomComponentTapTarget(renderedOrRoot, targetNode, session = null) {
+  if (!renderedOrRoot || !targetNode?.nodeId) return targetNode;
 
-  const hostNode = findRenderedDomNodeById(renderedRoot, targetNode.nodeId);
+  const hostNode = findRenderedDomNodeById(renderedOrRoot, targetNode.nodeId, session);
   if (!hostNode) return targetNode;
 
   const hostAttrs = hostNode.attribs || hostNode.attrs || hostNode.attributes || {};
@@ -192,7 +202,37 @@ function resolveCustomComponentTapTarget(renderedRoot, targetNode) {
   }
 
   const hostHasTap = hasDirectTapHandler(hostAttrs);
-  let firstCatchChild = null;
+  if (hostHasTap) {
+    // Only delegate a host-bound tap to an inner `catchtap` element when it is the sole
+    // visible root wrapper of the component (e.g. TDesign `<t-btn>` wrapping `<button catch:tap>`),
+    // never to a nested sub-action sibling (such as a delete icon inside a clickable card).
+    let curChildren = hostNode.children;
+    let soleRootCatch = null;
+    while (Array.isArray(curChildren)) {
+      const visibleChildren = curChildren.filter((c) => {
+        if (!c || typeof c !== 'object') return false;
+        if (c.type === 'text') return Boolean(String(c.data || '').trim());
+        const a = c.attribs || c.attrs || c.attributes || {};
+        return !isHiddenSubtreeNode(a);
+      });
+      if (visibleChildren.length !== 1 || visibleChildren[0].type === 'text') break;
+      const only = visibleChildren[0];
+      const attrs = only.attribs || only.attrs || only.attributes || {};
+      const nid = attrs['data-sim-node'] || only.nodeId;
+      if (nid && nid !== targetNode.nodeId && hasCatchTapHandler(attrs)) {
+        soleRootCatch = { nodeId: nid, tag: only.name || only.tag || only.tagName || '', attrs };
+        break;
+      }
+      curChildren = only.children;
+    }
+    if (!soleRootCatch) return targetNode;
+    return {
+      nodeId: soleRootCatch.nodeId,
+      tagName: soleRootCatch.tag || targetNode.tagName,
+      attributes: soleRootCatch.attrs
+    };
+  }
+
   let firstTapChild = null;
   let firstButtonChild = null;
 
@@ -203,7 +243,6 @@ function resolveCustomComponentTapTarget(renderedRoot, targetNode) {
     const tag = cur.name || cur.tag || cur.tagName || '';
     const nid = attrs['data-sim-node'] || cur.nodeId;
     if (nid && nid !== targetNode.nodeId) {
-      if (!firstCatchChild && hasCatchTapHandler(attrs)) firstCatchChild = { nodeId: nid, tag, attrs };
       if (!firstTapChild && hasDirectTapHandler(attrs)) firstTapChild = { nodeId: nid, tag, attrs };
       if (!firstButtonChild && tag === 'button') firstButtonChild = { nodeId: nid, tag, attrs };
     }
@@ -213,7 +252,7 @@ function resolveCustomComponentTapTarget(renderedRoot, targetNode) {
   };
   for (const ch of hostNode.children) scan(ch);
 
-  const chosen = hostHasTap ? (firstCatchChild || null) : (firstTapChild || firstButtonChild || null);
+  const chosen = firstTapChild || firstButtonChild || null;
   if (!chosen) return targetNode;
   return {
     nodeId: chosen.nodeId,
@@ -369,28 +408,46 @@ export function createHeadlessLogicProvider() {
         await handle.reLaunch(targetRouteNorm);
       }
 
-      async function waitForStable({ timeoutMs = 1200, stableFrames = 2, pollMs = 20 } = {}) {
+      async function waitForStable({ timeoutMs = 1200, stableFrames = 2, pollMs = 15 } = {}) {
         const deadline = Date.now() + timeoutMs;
-        let lastWxml = null;
+        let lastRender = null;
+        let lastEpoch = -1;
+        let lastRoute = null;
         let sameCount = 0;
+        const interval = Math.max(5, Math.min(50, Number(pollMs) || 15));
+
         while (Date.now() <= deadline) {
-          const pollStart = performance.now();
-          let cur = '';
-          try {
-            cur = session.renderCurrentPage().wxml;
-          } catch {
-            cur = '';
+          const isDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : true;
+          let curRender = lastRender;
+          if (!curRender || isDirty || (session.__renderEpoch ?? 0) !== lastEpoch) {
+            try {
+              curRender = session.renderCurrentPage();
+            } catch {
+              curRender = null;
+            }
           }
-          const renderCostMs = performance.now() - pollStart;
-          if (cur === lastWxml && cur.length > 0) {
+          const curEpoch = session.__renderEpoch ?? 0;
+          const curRoute = session.currentPageInstance?.route ?? null;
+          const stillDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : false;
+
+          if (
+            curRender?.root &&
+            !stillDirty &&
+            curRender === lastRender &&
+            curEpoch === lastEpoch &&
+            curRoute === lastRoute
+          ) {
             sameCount += 1;
             if (sameCount >= stableFrames) return true;
           } else {
-            lastWxml = cur;
+            lastRender = curRender;
+            lastEpoch = curEpoch;
+            lastRoute = curRoute;
             sameCount = 0;
           }
-          const adaptiveDelay = Math.min(250, Math.max(pollMs, Math.round(renderCostMs)));
-          await settleMs(adaptiveDelay);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await settleMs(Math.min(interval, remaining));
         }
         return false;
       }
@@ -398,28 +455,42 @@ export function createHeadlessLogicProvider() {
       if (typeof testCase.initialSettleMs === 'number') {
         await settleMs(testCase.initialSettleMs);
       } else {
-        await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 25 });
+        await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
       }
 
-      async function getScreenAndUser() {
+      function buildLightweightPageSnapshot(page, rendered) {
+        const tree = rendered || session.renderCurrentPage();
+        if (!tree.__lightLogicalRoot) {
+          const rootNode = tree.root?.type === 'root' ? (tree.root.children?.[0] ?? tree.root) : tree.root;
+          tree.__lightLogicalRoot = createLogicalNode(rootNode);
+        }
+        return {
+          data: page.page?.data ?? {},
+          path: page.path,
+          query: page.query,
+          root: tree.__lightLogicalRoot,
+          get wxml() {
+            return tree.wxml;
+          }
+        };
+      }
+
+      async function getScreenAndUser(preRendered = null) {
         const page = await handle.currentPage();
         if (!page) throw new Error('no active current page');
-        const snap = await page.snapshot();
+        const rendered = preRendered || session.renderCurrentPage();
+        const snap = buildLightweightPageSnapshot(page, rendered);
         const screen = new MiniProgramScreen(page, snap);
         const user = new MiniProgramUser(page, screen, async () => {
-          await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 20 });
-          const nextPage = await handle.currentPage();
-          if (nextPage && nextPage.pageId === page.pageId) {
-            await screen.refresh();
-          }
+          await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 15 });
         });
-        return { page, screen, user, snap };
+        return { page, screen, user, snap, rendered };
       }
 
-      async function queryAllMatchingNodes(page, screen, snap, step, allowedNodeIds = null) {
+      async function queryAllMatchingNodes(page, screen, snap, step, allowedNodeIds = null, preRendered = null) {
         let scopeIds = allowedNodeIds;
         if (!scopeIds && step.within && typeof step.within === 'object') {
-          const container = await queryTargetNode(page, screen, snap, step.within);
+          const container = await queryTargetNode(page, screen, snap, step.within, preRendered);
           if (!container?.nodeId) return [];
           scopeIds = collectSubtreeNodeIds(snap?.root, container.nodeId);
           if (!scopeIds || scopeIds.size === 0) return [];
@@ -428,11 +499,15 @@ export function createHeadlessLogicProvider() {
         const filterScope = (nodes) =>
           scopeIds ? nodes.filter((n) => n?.nodeId && scopeIds.has(n.nodeId)) : nodes;
 
-        const directNodeId = extractDirectSimNodeId(step);
-        if (directNodeId) {
+        const rawDirectNodeId = extractDirectSimNodeId(step);
+        if (rawDirectNodeId) {
+          const directNodeId =
+            typeof session.__toFullSimNodeId === 'function'
+              ? session.__toFullSimNodeId(rawDirectNodeId)
+              : rawDirectNodeId;
           if (scopeIds && !scopeIds.has(directNodeId)) return [];
-          const renderedRoot = session.renderCurrentPage()?.root ?? null;
-          const domNode = findRenderedDomNodeById(renderedRoot, directNodeId);
+          const rendered = preRendered || session.renderCurrentPage();
+          const domNode = findRenderedDomNodeById(rendered, directNodeId, session);
           if (domNode) {
             const pageRootHandle = await page.$('page');
             const directHandle = pageRootHandle?.interactions
@@ -441,7 +516,7 @@ export function createHeadlessLogicProvider() {
             const attribs = domNode.attribs ?? {};
             return [
               {
-                nodeId: directNodeId,
+                nodeId: attribs['data-sim-node'] ?? directNodeId,
                 tagName: domNode.name ?? '',
                 role: attribs.role ?? attribs['aria-role'] ?? '',
                 textContent: collectDomNodeText(domNode),
@@ -511,32 +586,95 @@ export function createHeadlessLogicProvider() {
         throw new Error('unsupported locator for headless-logic');
       }
 
-      async function queryTargetNode(page, screen, snap, step) {
-        const matches = await queryAllMatchingNodes(page, screen, snap, step);
+      async function queryTargetNode(page, screen, snap, step, preRendered = null) {
+        const matches = await queryAllMatchingNodes(page, screen, snap, step, null, preRendered);
         return pickAtIndex(matches, step);
       }
 
       async function waitForTargetNode(step) {
+        // Fast path: reuse pre-resolved nodeId from browser-visual assertActionable on identical render epoch
+        if (
+          step?._resolvedNodeId &&
+          step._resolvedEpoch === (session.__renderEpoch ?? 0) &&
+          !(typeof session.__isRenderDirty === 'function' && session.__isRenderDirty())
+        ) {
+          const rendered = session.renderCurrentPage();
+          const domNode = findRenderedDomNodeById(rendered, step._resolvedNodeId, session);
+          if (domNode) {
+            const page = await handle.currentPage();
+            const pageRootHandle = page ? await page.$('page') : null;
+            const directHandle = pageRootHandle?.interactions
+              ? new HeadlessTestingNodeHandle(domNode, pageRootHandle.interactions)
+              : null;
+            const attribs = domNode.attribs ?? {};
+            return {
+              page,
+              rendered,
+              node: {
+                nodeId: attribs['data-sim-node'] ?? step._resolvedNodeId,
+                tagName: domNode.name ?? '',
+                role: attribs.role ?? attribs['aria-role'] ?? '',
+                textContent: collectDomNodeText(domNode),
+                attributes: attribs,
+                ...(directHandle ? { _handle: directHandle } : {})
+              }
+            };
+          }
+        }
+
         const timeoutMs = step.timeoutMs ?? 2000;
         const deadline = Date.now() + timeoutMs;
         let lastCheckedRender = null;
+        let lastCheckedEpoch = -1;
+        const directIdOnly = Boolean(extractDirectSimNodeId(step) && !step.within);
+
         while (Date.now() <= deadline) {
-          const pollStart = performance.now();
-          let currentRender = null;
-          try {
-            currentRender = session.renderCurrentPage();
-          } catch {
-            currentRender = null;
+          const isDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : true;
+          const curEpoch = session.__renderEpoch ?? 0;
+          if (!lastCheckedRender || isDirty || curEpoch !== lastCheckedEpoch) {
+            let currentRender = null;
+            try {
+              currentRender = session.renderCurrentPage();
+            } catch {
+              currentRender = null;
+            }
+            lastCheckedEpoch = session.__renderEpoch ?? 0;
+            if (currentRender && currentRender !== lastCheckedRender) {
+              lastCheckedRender = currentRender;
+              if (directIdOnly) {
+                const rawId = extractDirectSimNodeId(step);
+                const fullId =
+                  typeof session.__toFullSimNodeId === 'function' ? session.__toFullSimNodeId(rawId) : rawId;
+                const domNode = findRenderedDomNodeById(currentRender, fullId, session);
+                if (domNode) {
+                  const page = await handle.currentPage();
+                  const pageRootHandle = page ? await page.$('page') : null;
+                  const directHandle = pageRootHandle?.interactions
+                    ? new HeadlessTestingNodeHandle(domNode, pageRootHandle.interactions)
+                    : null;
+                  const attribs = domNode.attribs ?? {};
+                  return {
+                    page,
+                    rendered: currentRender,
+                    node: {
+                      nodeId: attribs['data-sim-node'] ?? fullId,
+                      tagName: domNode.name ?? '',
+                      role: attribs.role ?? attribs['aria-role'] ?? '',
+                      textContent: collectDomNodeText(domNode),
+                      attributes: attribs,
+                      ...(directHandle ? { _handle: directHandle } : {})
+                    }
+                  };
+                }
+              }
+              const ctx = await getScreenAndUser(currentRender);
+              const node = await queryTargetNode(ctx.page, ctx.screen, ctx.snap, step, currentRender);
+              if (node) return { ...ctx, node };
+            }
           }
-          if (!currentRender || currentRender !== lastCheckedRender) {
-            lastCheckedRender = currentRender;
-            const ctx = await getScreenAndUser();
-            const node = await queryTargetNode(ctx.page, ctx.screen, ctx.snap, step);
-            if (node) return { ...ctx, node };
-          }
-          const renderCostMs = performance.now() - pollStart;
-          const adaptiveDelay = Math.min(300, Math.max(25, Math.round(renderCostMs)));
-          await settleMs(adaptiveDelay);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await settleMs(Math.min(20, remaining));
         }
         const desc = step.nodeId
           ? `nodeId=${step.nodeId}`
@@ -557,11 +695,11 @@ export function createHeadlessLogicProvider() {
         throw new Error(`timeout (${timeoutMs}ms) waiting for target node: ${desc}${withinDesc}`);
       }
 
-      async function resolveLiveHandle(page, user, node, renderedRoot = null) {
+      async function resolveLiveHandle(page, user, node, rendered = null) {
         if (node?._handle) return node._handle;
         if (node?.nodeId) {
-          const root = renderedRoot ?? session.renderCurrentPage()?.root ?? null;
-          const domNode = findRenderedDomNodeById(root, node.nodeId);
+          const tree = rendered ?? session.renderCurrentPage();
+          const domNode = findRenderedDomNodeById(tree, node.nodeId, session);
           if (domNode) {
             const pageRootHandle = await page.$('page');
             if (pageRootHandle?.interactions) {
@@ -569,7 +707,17 @@ export function createHeadlessLogicProvider() {
             }
           }
         }
-        return user.nodeHandle(node);
+        if (user) return user.nodeHandle(node);
+        const ctx = await getScreenAndUser(rendered);
+        return ctx.user.nodeHandle(node);
+      }
+
+      async function settleAfterAction(step, defaultTimeoutMs = 800) {
+        if (typeof step?.settleMs === 'number') {
+          if (step.settleMs > 0) await settleMs(step.settleMs);
+        } else {
+          await waitForStable({ timeoutMs: defaultTimeoutMs, stableFrames: 2, pollMs: 15 });
+        }
       }
 
       return {
@@ -607,26 +755,29 @@ export function createHeadlessLogicProvider() {
           const deadline = Date.now() + timeoutMs;
           let attempt = 0;
           let lastCheckedRender = null;
+          let lastCheckedEpoch = -1;
           while (Date.now() <= deadline) {
-            const pollStart = performance.now();
-            let currentRender = null;
-            try {
-              currentRender = session.renderCurrentPage();
-            } catch {
-              currentRender = null;
+            const isDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : true;
+            const curEpoch = session.__renderEpoch ?? 0;
+            if (!lastCheckedRender || isDirty || curEpoch !== lastCheckedEpoch) {
+              let currentRender = null;
+              try {
+                currentRender = session.renderCurrentPage();
+              } catch {
+                currentRender = null;
+              }
+              lastCheckedEpoch = session.__renderEpoch ?? 0;
+              if (currentRender && currentRender !== lastCheckedRender) {
+                lastCheckedRender = currentRender;
+                const { screen } = await getScreenAndUser(currentRender);
+                if (screen.queryAllByText(expected).length > 0) return true;
+              }
             }
-            if (!currentRender || currentRender !== lastCheckedRender) {
-              lastCheckedRender = currentRender;
-              const { screen } = await getScreenAndUser();
-              if (screen.queryAllByText(expected).length > 0) return true;
-            }
-            const renderCostMs = performance.now() - pollStart;
-            const backoffMs = Math.min(200, 40 * (1 + Math.floor(attempt / 4)));
-            const adaptiveDelay = Math.min(400, Math.max(backoffMs, Math.round(renderCostMs)));
+            const backoffMs = Math.min(120, 20 * (1 + Math.floor(attempt / 4)));
             attempt += 1;
             const remaining = deadline - Date.now();
             if (remaining <= 0) break;
-            await settleMs(Math.min(adaptiveDelay, remaining));
+            await settleMs(Math.min(backoffMs, remaining));
           }
           throw new Error(`timeout waiting for text: ${expected}`);
         },
@@ -668,31 +819,21 @@ export function createHeadlessLogicProvider() {
           };
         },
         async tap(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          let renderedRoot = null;
-          try {
-            renderedRoot = session.renderCurrentPage()?.root ?? null;
-          } catch {
-            renderedRoot = null;
-          }
-          const effectiveNode = resolveCustomComponentTapTarget(renderedRoot, node);
-          const rawHandle = await resolveLiveHandle(page, user, effectiveNode, renderedRoot);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const effectiveNode = resolveCustomComponentTapTarget(rendered, node, session);
+          const rawHandle = await resolveLiveHandle(page, user, effectiveNode, rendered);
           await rawHandle.tap();
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async longpress(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           await rawHandle.trigger('longpress', { detail: step.detail ?? {} });
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async trigger(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           const eventArg =
             step.detail !== undefined
               ? { detail: step.detail }
@@ -700,62 +841,49 @@ export function createHeadlessLogicProvider() {
               ? step.payload
               : { detail: {} };
           await rawHandle.trigger(step.event, eventArg);
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async switchTab(step) {
           session.switchTab(step.route);
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async back(step = {}) {
           const delta = Number.isInteger(step.delta) && step.delta >= 1 ? step.delta : 1;
           session.navigateBack(delta);
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async input(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           await rawHandle.input(step.value);
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 800);
         },
         async blur(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           await rawHandle.blur(step.value);
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 600);
         },
         async change(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           const targetHandle = resolveChangeTargetHandle(rawHandle);
           const extraEvent = step.detail && typeof step.detail === 'object' ? { detail: step.detail } : {};
           await targetHandle.change(step.value, extraEvent);
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 600);
         },
         async confirm(step) {
-          const { page, user, node } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node);
+          const { page, user, node, rendered } = await waitForTargetNode(step);
+          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
           await rawHandle.trigger('confirm', { detail: { value: step.value ?? '' } });
-          await user.finish();
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 600);
         },
         async scroll(step) {
           if (step.scrollToLower || step.scrollToUpper) {
             const eventName = step.scrollToLower ? 'scrolltolower' : 'scrolltoupper';
-            const { page, user, node } = await waitForTargetNode(step);
-            const rawHandle = await resolveLiveHandle(page, user, node);
+            const { page, user, node, rendered } = await waitForTargetNode(step);
+            const rawHandle = await resolveLiveHandle(page, user, node, rendered);
             await rawHandle.trigger(eventName, { detail: { direction: step.scrollToLower ? 'bottom' : 'top' } });
-            await user.finish();
           } else if (step.reachBottom) {
             session.triggerReachBottom();
           } else if (step.pullDownRefresh) {
@@ -766,8 +894,7 @@ export function createHeadlessLogicProvider() {
               selector: step.selector
             });
           }
-          if (typeof step.settleMs === 'number') await settleMs(step.settleMs);
-          else await waitForStable({ timeoutMs: 600, stableFrames: 2, pollMs: 20 });
+          await settleAfterAction(step, 600);
         },
         async wait(ms = 80) {
           await settleMs(ms);
@@ -938,6 +1065,14 @@ export function createHeadlessLogicProvider() {
             collectSensitiveValues(session.getRequestLogs(), secretSet);
           } catch {
             // ignore request log errors
+          }
+          try {
+            const pages = typeof session.getCurrentPages === 'function' ? session.getCurrentPages() : [];
+            for (const p of pages || []) {
+              if (p?.options) collectSensitiveValues(p.options, secretSet);
+            }
+          } catch {
+            // ignore page options errors
           }
           const redactOpts = { extraSecretValues: secretSet };
           return rawLogs.slice(-200).map((entry) => {

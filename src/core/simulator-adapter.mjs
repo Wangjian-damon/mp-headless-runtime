@@ -17,9 +17,19 @@ import {
   HeadlessTestingSessionHandle,
   HeadlessTestingNodeHandle,
   resolveMiniProgramEventBinding,
+  collectMiniProgramEventBindings,
   querySelectorAll,
   createBrowserVirtualFiles,
-  resolveBrowserPageStyles
+  resolveBrowserPageStyles,
+  createComponentInstance,
+  runComponentLifecycle,
+  runComponentObservers,
+  runComponentPageLifetime,
+  normalizeComponentPropertyValue,
+  hasComponentPropertyValueChanged,
+  cloneValue,
+  resolvePluginRequest,
+  createLogicalNode
 } from '@mpcore/simulator';
 import { MiniProgramScreen, MiniProgramUser } from '@mpcore/test';
 
@@ -46,9 +56,19 @@ export {
   HeadlessTestingSessionHandle,
   HeadlessTestingNodeHandle,
   resolveMiniProgramEventBinding,
+  collectMiniProgramEventBindings,
   querySelectorAll,
   createBrowserVirtualFiles,
   resolveBrowserPageStyles,
+  createComponentInstance,
+  runComponentLifecycle,
+  runComponentObservers,
+  runComponentPageLifetime,
+  normalizeComponentPropertyValue,
+  hasComponentPropertyValueChanged,
+  cloneValue,
+  resolvePluginRequest,
+  createLogicalNode,
   MiniProgramScreen,
   MiniProgramUser
 };

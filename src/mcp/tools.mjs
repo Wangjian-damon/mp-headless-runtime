@@ -19,17 +19,19 @@ import { parseJsonLenient } from '../core/json-lenient.mjs';
 import { launchWithFidelity } from '../core/fidelity-shims.mjs';
 import { getRuntimeMetadata } from '../core/runtime-meta.mjs';
 import { stableJson, serializeDiagnosticValue } from '../core/evidence.mjs';
-import { redactNetworkLogs, redactSensitiveData, redactString, sanitizeStateForTrace } from '../core/redaction.mjs';
+import { redactForEvidence, redactNetworkLogs, redactSensitiveData, redactString, sanitizeStateForTrace } from '../core/redaction.mjs';
 import { buildMissingMockSuggestions } from '../core/network-mocks.mjs';
 import { validateContract } from '../core/contract.mjs';
 import { buildAiRunSummary } from '../core/ai-summary.mjs';
 import { buildSemanticSnapshot, diffSemanticSnapshots } from './snapshot.mjs';
 import { MCP_TOOL_DEFINITIONS } from './tool-schemas.mjs';
 import { createMcpSessionManager } from './session-manager.mjs';
-import { parseSafeBuildCommand, runSafeBuildCommand } from './build-runner.mjs';
+import { parseSafeBuildCommand, resolveBuildCwd, runSafeBuildCommand } from './build-runner.mjs';
 import {
   textResult,
   extractProviderOptions,
+  collectMcpSessionSecretValues,
+  sanitizeMcpRouteInfo,
   collectComponentIds,
   buildCompactUxSummaryForMcp,
   renderExportedSdk
@@ -118,7 +120,9 @@ export function createMcpToolset(options = {}) {
       }
       withinNodeId = refInfo.nodeId;
     }
-    const routeInfo = await entry.session.routeInfo();
+    const rawRouteInfo = await entry.session.routeInfo();
+    const secretSet = await collectMcpSessionSecretValues(entry, rawRouteInfo);
+    const routeInfo = sanitizeMcpRouteInfo(rawRouteInfo, secretSet);
     const rendered = entry.session.session.renderCurrentPage();
     const sem = buildSemanticSnapshot(rendered, {
       route: routeInfo.route,
@@ -127,11 +131,12 @@ export function createMcpToolset(options = {}) {
       includeStaticText: opts.includeStaticText ?? true,
       withinNodeId
     });
+    sem.tree = redactForEvidence(sem.tree, { extraSecretValues: secretSet });
     entry.lastRefMap = sem.refMap;
     if (!withinNodeId) {
       entry.lastSnapshotTree = sem.tree;
     }
-    return { routeInfo, rendered, sem };
+    return { routeInfo, rendered, sem, secretSet };
   }
 
   function buildPortableStepFromAct(entry, args) {
@@ -218,6 +223,9 @@ export function createMcpToolset(options = {}) {
     const providerName = args.provider || 'headless-logic';
     const providerOptions = extractProviderOptions(args);
     const artifactRoot = path.resolve(args.artifact);
+    if (typeof args.buildCwd === 'string' && args.buildCwd.trim()) {
+      resolveBuildCwd(args.buildCwd.trim(), artifactRoot);
+    }
     let initialRoute = args.route;
     if (!initialRoute) {
       const resolved = await resolveMiniprogramRootReadOnly(artifactRoot);
@@ -298,10 +306,13 @@ export function createMcpToolset(options = {}) {
     sessionManager.registerSession(sessionId, entry);
     let routeInfo;
     let sem = null;
+    let secretSet = null;
     if (skipInitialSnapshot) {
-      routeInfo = await entry.session.routeInfo();
+      const rawRoute = await entry.session.routeInfo();
+      secretSet = await collectMcpSessionSecretValues(entry, rawRoute);
+      routeInfo = sanitizeMcpRouteInfo(rawRoute, secretSet);
     } else {
-      ({ routeInfo, sem } = await captureSessionSnapshot(entry));
+      ({ routeInfo, sem, secretSet } = await captureSessionSnapshot(entry));
     }
     const [netLogs, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
       entry.session.requestLog(),
@@ -356,7 +367,7 @@ export function createMcpToolset(options = {}) {
         ? { snapshot: sem.tree, snapshotStats: sem.stats }
         : { snapshot: null, snapshotSkipped: true }),
       networkRequestCount: netLogs.length,
-      consoleLogs: allConsoleLogs.slice(-30),
+      consoleLogs: redactForEvidence(allConsoleLogs.slice(-30), { extraSecretValues: secretSet }),
       consoleErrorCount,
       unhandledRejections: entry.unhandledRejections
     });
@@ -401,7 +412,21 @@ export function createMcpToolset(options = {}) {
       liveStorage = await entry.session.storageSnapshot().catch(() => entry.initialStorage || null);
     }
 
-    const targetRoute = args.route || prevRouteInfo?.route || entry.initialRoute;
+    const prevRouteWithQuery = (() => {
+      const rt = prevRouteInfo?.route;
+      if (!rt || typeof rt !== 'string') return null;
+      if (rt.includes('?') || !prevRouteInfo?.query || typeof prevRouteInfo.query !== 'object') return rt;
+      const qs = new URLSearchParams();
+      let hasParams = false;
+      for (const [k, v] of Object.entries(prevRouteInfo.query)) {
+        if (v !== undefined && v !== null) {
+          qs.append(k, String(v));
+          hasParams = true;
+        }
+      }
+      return hasParams ? `${rt}?${qs.toString()}` : rt;
+    })();
+    const targetRoute = args.route || prevRouteWithQuery || entry.initialRoute;
     if (!preserveMocks) {
       entry.recordedMocks = [];
       entry.recordedWxApiMocks = null;
@@ -464,10 +489,13 @@ export function createMcpToolset(options = {}) {
     let routeInfo;
     let sem = null;
     let snapshotDiff = null;
+    let secretSet = null;
     if (snapshotMode === 'none') {
-      routeInfo = await entry.session.routeInfo();
+      const rawRoute = await entry.session.routeInfo();
+      secretSet = await collectMcpSessionSecretValues(entry, rawRoute);
+      routeInfo = sanitizeMcpRouteInfo(rawRoute, secretSet);
     } else {
-      ({ routeInfo, sem } = await captureSessionSnapshot(entry));
+      ({ routeInfo, sem, secretSet } = await captureSessionSnapshot(entry));
       if (snapshotMode === 'diff') {
         snapshotDiff = diffSemanticSnapshots(prevSnapshotTree, sem.tree);
       }
@@ -533,7 +561,7 @@ export function createMcpToolset(options = {}) {
       networkRequestCount: allLogs.length,
       unmatchedRequests,
       diagnosticsCount: diagnostics.length,
-      consoleLogs: allConsoleLogs.slice(-30),
+      consoleLogs: redactForEvidence(allConsoleLogs.slice(-30), { extraSecretValues: secretSet }),
       consoleErrorCount,
       unhandledRejections: entry.unhandledRejections,
       ...(uxAuditSummary ? { uxAudit: uxAuditSummary } : {}),
@@ -554,13 +582,14 @@ export function createMcpToolset(options = {}) {
 
   async function handleSnapshot(args, lockedEntry = null) {
     const entry = lockedEntry || requireSession(args.sessionId);
-    const { routeInfo, rendered, sem } = await captureSessionSnapshot(entry, {
+    const { routeInfo, rendered, sem, secretSet } = await captureSessionSnapshot(entry, {
       withinRef: args.withinRef || null,
       maxNodes: args.maxNodes,
       includeStaticText: args.includeStaticText
     });
-    const toast = await entry.session.toastInfo();
-    const navTitle = await entry.session.navTitle();
+    const redactOpts = { extraSecretValues: secretSet };
+    const toast = redactForEvidence(await entry.session.toastInfo(), redactOpts);
+    const navTitle = redactForEvidence(await entry.session.navTitle(), redactOpts);
     return textResult({
       sessionId: entry.sessionId,
       route: routeInfo.route,
@@ -570,7 +599,9 @@ export function createMcpToolset(options = {}) {
       toast,
       snapshot: sem.tree,
       stats: sem.stats,
-      ...(args.includeRawWxml ? { rawWxml: (rendered.wxml || '').slice(0, 16384) } : {})
+      ...(args.includeRawWxml
+        ? { rawWxml: redactForEvidence((rendered.wxml || '').slice(0, 16384), redactOpts) }
+        : {})
     });
   }
 
@@ -649,10 +680,13 @@ export function createMcpToolset(options = {}) {
     let routeInfo;
     let sem = null;
     let snapshotDiff = null;
+    let secretSet = null;
     if (effectiveSnapshotMode === 'none') {
-      routeInfo = await entry.session.routeInfo();
+      const rawRoute = await entry.session.routeInfo();
+      secretSet = await collectMcpSessionSecretValues(entry, rawRoute);
+      routeInfo = sanitizeMcpRouteInfo(rawRoute, secretSet);
     } else {
-      ({ routeInfo, sem } = await captureSessionSnapshot(entry));
+      ({ routeInfo, sem, secretSet } = await captureSessionSnapshot(entry));
       if (effectiveSnapshotMode === 'diff') {
         snapshotDiff = diffSemanticSnapshots(prevSnapshotTree, sem.tree);
       }
@@ -661,10 +695,11 @@ export function createMcpToolset(options = {}) {
       entry.session.requestLog(),
       readSessionConsoleLogs(entry.session)
     ]);
+    const redactOpts = { extraSecretValues: secretSet };
     const newRequests = redactNetworkLogs(allLogs.slice(prevNetCount));
-    const newConsoleLogs = allConsoleLogs.slice(prevConsoleCount);
+    const newConsoleLogs = redactForEvidence(allConsoleLogs.slice(prevConsoleCount), redactOpts);
     const newRejections = entry.unhandledRejections.slice(prevRejCount);
-    const toast = await entry.session.toastInfo();
+    const toast = redactForEvidence(await entry.session.toastInfo(), redactOpts);
 
     return textResult({
       ok: true,
@@ -692,17 +727,19 @@ export function createMcpToolset(options = {}) {
   async function handleInspectState(args, lockedEntry = null) {
     const entry = lockedEntry || requireSession(args.sessionId);
     const s = entry.session;
-    const routeInfo = await s.routeInfo();
-    const safeRouteInfo = routeInfo ? { ...routeInfo, query: redactSensitiveData(routeInfo.query || {}) } : routeInfo;
-    const pageData = typeof s.pageDataSnapshot === 'function' ? await s.pageDataSnapshot() : null;
+    const rawRouteInfo = await s.routeInfo();
+    const secretSet = await collectMcpSessionSecretValues(entry, rawRouteInfo);
+    const redactOpts = { extraSecretValues: secretSet };
+    const safeRouteInfo = sanitizeMcpRouteInfo(rawRouteInfo, secretSet);
+    const pageData = typeof s.pageDataSnapshot === 'function' ? redactForEvidence(await s.pageDataSnapshot(), redactOpts) : null;
     const storage = sanitizeStateForTrace(await s.storageSnapshot());
-    const toast = await s.toastInfo();
-    const modals = await s.modalLogs();
-    const navTitle = await s.navTitle();
+    const toast = redactForEvidence(await s.toastInfo(), redactOpts);
+    const modals = redactForEvidence(await s.modalLogs(), redactOpts);
+    const navTitle = redactForEvidence(await s.navTitle(), redactOpts);
     const diagnostics = redactSensitiveData(await s.diagnostics(), 0, { maxDepth: 8, maxStringLength: 1000 });
-    const consoleLogs = (await readSessionConsoleLogs(s)).slice(-50);
+    const consoleLogs = redactForEvidence((await readSessionConsoleLogs(s)).slice(-50), redactOpts);
     const components = collectComponentIds(s.session);
-    const rawWxml = args.includeRawWxml ? redactString((await s.lastWxml()).slice(0, 16384)) : undefined;
+    const rawWxml = args.includeRawWxml ? redactForEvidence((await s.lastWxml()).slice(0, 16384), redactOpts) : undefined;
 
     return textResult({
       sessionId: entry.sessionId,
@@ -990,6 +1027,9 @@ export function createMcpToolset(options = {}) {
   async function handleInspectArtifact(args) {
     if (!args?.artifact) throw new Error('mp_inspect_artifact requires "artifact"');
     const artifactRoot = path.resolve(args.artifact);
+    if (typeof args.buildCwd === 'string' && args.buildCwd.trim()) {
+      resolveBuildCwd(args.buildCwd.trim(), artifactRoot);
+    }
     const prepared = await prepareArtifactForSimulator(artifactRoot);
     let handle = null;
     try {

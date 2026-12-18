@@ -107,6 +107,49 @@ export function installSessionInterceptors(session, {
       const method = normalizeMethod(option.method);
       const startedAt = Date.now();
       const t0 = performance.now();
+      const matchedExplicit = explicitRules.find((r) => matchesExplicitRule(r, option));
+      if (matchedExplicit && matchedExplicit.error && !option.enableChunked) {
+        const errText =
+          typeof matchedExplicit.error === 'string'
+            ? matchedExplicit.error
+            : matchedExplicit.error?.message || 'mock network error';
+        const errObj = {
+          errMsg: errText.startsWith('request:fail') ? errText : `request:fail ${errText}`
+        };
+        const delayMs = Number.isFinite(matchedExplicit.delay) ? Math.max(0, Math.trunc(matchedExplicit.delay)) : 0;
+        const logEntry = {
+          url,
+          method,
+          header: { ...(option.header || {}) },
+          data: option.data ?? null,
+          matched: true,
+          statusCode: null,
+          responseData: null,
+          error: errObj.errMsg,
+          startedAt,
+          endedAt: Date.now(),
+          durationMs: 0
+        };
+        passthroughLogs.push(logEntry);
+        const deliver = () => {
+          logEntry.endedAt = Date.now();
+          logEntry.durationMs = Math.round((performance.now() - t0) * 10) / 10;
+          option.fail?.(errObj);
+          option.complete?.(errObj);
+        };
+        if (delayMs > 0) {
+          setTimeout(deliver, delayMs);
+        } else {
+          queueMicrotask(deliver);
+        }
+        return {
+          abort() {},
+          onHeadersReceived() {},
+          offHeadersReceived() {},
+          onChunkReceived() {},
+          offChunkReceived() {}
+        };
+      }
       const timingRec = { url, method, startedAt, endedAt: startedAt, durationMs: 0 };
       mockRequestTimings.push(timingRec);
       let finalized = false;

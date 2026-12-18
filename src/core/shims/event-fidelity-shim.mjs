@@ -163,41 +163,37 @@ function resolveScopeMethodOptional(session, currentPage, scopeId, methodName) {
   if (!scopeId || scopeId === pageScopeId) {
     const method = currentPage?.[methodName];
     if (typeof method !== 'function') return null;
-    return (event) => {
-      session.__bumpRenderEpoch?.();
-      try {
-        return method.call(currentPage, event);
-      } finally {
-        session.__bumpRenderEpoch?.();
-      }
-    };
+    return (event) => method.call(currentPage, event);
   }
   const instance = session.componentCache?.get(scopeId);
   if (!instance) return null;
   const method = instance[methodName];
   if (typeof method !== 'function') return null;
   return (event) => {
-    session.__bumpRenderEpoch?.();
     instance.__lastInteractionEvent__ = {
       currentTarget: event?.currentTarget,
       mark: event?.mark,
       target: event?.target
     };
-    try {
-      return method.call(instance, event);
-    } finally {
-      session.__bumpRenderEpoch?.();
-    }
+    return method.call(instance, event);
   };
 }
 
-function findNodeBySimKey(root, key) {
-  if (!root || !key) return null;
+function findNodeBySimKey(renderedOrRoot, key, session = null) {
+  if (!renderedOrRoot || !key) return null;
+  const resolvedKey = typeof session?.__toFullSimNodeId === 'function' ? session.__toFullSimNodeId(key) : key;
+  if (renderedOrRoot.__nodeById instanceof Map) {
+    const fastHit = renderedOrRoot.__nodeById.get(resolvedKey) ?? renderedOrRoot.__nodeById.get(key);
+    if (fastHit) return fastHit;
+  }
+  const root = renderedOrRoot.root ?? renderedOrRoot;
+  if (!root || typeof root !== 'object') return null;
   const stack = [root];
   while (stack.length > 0) {
     const cur = stack.pop();
     if (!cur || typeof cur !== 'object') continue;
-    if (cur.attribs?.['data-sim-node'] === key) return cur;
+    const nid = cur.attribs?.['data-sim-node'];
+    if (nid === resolvedKey || nid === key) return cur;
     if (Array.isArray(cur.children)) {
       for (let i = cur.children.length - 1; i >= 0; i -= 1) {
         stack.push(cur.children[i]);
@@ -246,7 +242,6 @@ function resolveInstanceScopeId(session, instance) {
 }
 
 function dispatchComponentTriggerEvent(session, instance, origTriggerEvent, eventName, detail, triggerOptions) {
-  session.__bumpRenderEpoch?.();
   const normalizedName = typeof eventName === 'string' ? eventName.trim() : '';
   const normalizedDetail = detail === undefined ? {} : detail;
   if (!normalizedName) {
@@ -258,12 +253,8 @@ function dispatchComponentTriggerEvent(session, instance, origTriggerEvent, even
   const originScope = scopeId ? session.componentScopes?.get(scopeId) : null;
   const originRoot = scopeId ? session.__mpComponentRootByScope?.get(scopeId) : null;
 
-  if (!currentPage || !originScope || !originRoot) {
-    try {
-      return origTriggerEvent.call(instance, normalizedName, normalizedDetail, triggerOptions);
-    } finally {
-      session.__bumpRenderEpoch?.();
-    }
+  if (!currentPage || !originScope) {
+    return origTriggerEvent.call(instance, normalizedName, normalizedDetail, triggerOptions);
   }
 
   const pageScopeId = pageScopeIdOf(currentPage);
@@ -299,7 +290,7 @@ function dispatchComponentTriggerEvent(session, instance, origTriggerEvent, even
       candidateScope === originListenerScopeId ||
       Boolean(originScopePrefix && typeof candidateScope === 'string' && candidateScope.startsWith(originScopePrefix));
 
-    let cur = originRoot.parent;
+    let cur = originRoot?.parent || originScope.hostNode?.parent || null;
     while (cur) {
       const attrs = cur.attribs;
       if (attrs?.['data-sim-component']) {
@@ -392,25 +383,21 @@ function dispatchComponentTriggerEvent(session, instance, origTriggerEvent, even
   }
 
   const timeStamp = Date.now();
-  try {
-    for (const item of queue) {
-      const call = resolveScopeMethodOptional(session, currentPage, item.scopeId, item.method);
-      if (call) {
-        call({
-          bubbles,
-          capturePhase,
-          composed,
-          currentTarget: item.currentTarget,
-          detail: normalizedDetail,
-          mark,
-          target,
-          timeStamp,
-          type: normalizedName
-        });
-      }
+  for (const item of queue) {
+    const call = resolveScopeMethodOptional(session, currentPage, item.scopeId, item.method);
+    if (call) {
+      call({
+        bubbles,
+        capturePhase,
+        composed,
+        currentTarget: item.currentTarget,
+        detail: normalizedDetail,
+        mark,
+        target,
+        timeStamp,
+        type: normalizedName
+      });
     }
-  } finally {
-    session.__bumpRenderEpoch?.();
   }
 }
 
@@ -510,7 +497,17 @@ function isDisabledButtonNode(node) {
   return val !== 'false' && val !== '0' && val !== false;
 }
 
-function inspectTapAncestorChain(session, currentPage, chainFromTargetToRoot) {
+const BUBBLING_NATIVE_EVENTS = new Set([
+  'tap',
+  'longpress',
+  'longtap',
+  'touchstart',
+  'touchmove',
+  'touchend',
+  'touchcancel'
+]);
+
+function inspectEventAncestorChain(session, currentPage, chainFromTargetToRoot, eventName) {
   const pageScopeId = pageScopeIdOf(currentPage);
   let needsEnhanced = false;
   const entries = [];
@@ -523,12 +520,13 @@ function inspectTapAncestorChain(session, currentPage, chainFromTargetToRoot) {
       if (compScope) {
         const hostNode = compScope.hostNode || cur;
         const listenerScopeId = compScope.listenerScopeId || pageScopeId;
-        const phases = resolveWechatEventPhases(hostNode.attribs, 'tap');
+        const phases = resolveWechatEventPhases(hostNode.attribs, eventName);
         if (phases) {
-          entries.push({ scopeId: listenerScopeId, node: hostNode, phases });
+          entries.push({ scopeId: listenerScopeId, node: hostNode, chainNode: cur, phases });
+          if (session.__mpFastRendererActive) needsEnhanced = true;
           if (phases.capture || phases.mutBubble) needsEnhanced = true;
           if (phases.bubble) {
-            if (phases.bubble.eventName !== 'tap') needsEnhanced = true;
+            if (phases.bubble.eventName !== eventName) needsEnhanced = true;
             if (!resolveScopeMethodOptional(session, currentPage, listenerScopeId, phases.bubble.method)) {
               needsEnhanced = true;
             }
@@ -537,12 +535,12 @@ function inspectTapAncestorChain(session, currentPage, chainFromTargetToRoot) {
       }
     } else {
       const nodeScopeId = attrs['data-sim-scope'] || pageScopeId;
-      const phases = resolveWechatEventPhases(attrs, 'tap');
+      const phases = resolveWechatEventPhases(attrs, eventName);
       if (phases) {
-        entries.push({ scopeId: nodeScopeId, node: cur, phases });
+        entries.push({ scopeId: nodeScopeId, node: cur, chainNode: cur, phases });
         if (phases.capture || phases.mutBubble) needsEnhanced = true;
         if (phases.bubble) {
-          if (phases.bubble.eventName !== 'tap') needsEnhanced = true;
+          if (phases.bubble.eventName !== eventName) needsEnhanced = true;
           if (!resolveScopeMethodOptional(session, currentPage, nodeScopeId, phases.bubble.method)) {
             needsEnhanced = true;
           }
@@ -554,7 +552,7 @@ function inspectTapAncestorChain(session, currentPage, chainFromTargetToRoot) {
   return { needsEnhanced, entries };
 }
 
-function buildTapPayload(targetNode, originNode, event, mark) {
+function buildNativeEventPayload(targetNode, originNode, eventName, event, mark) {
   const targetDataset = collectNodeDataset(originNode);
   const currentDataset = targetNode === originNode ? targetDataset : collectNodeDataset(targetNode);
   const isOrigin = targetNode === originNode;
@@ -575,13 +573,91 @@ function buildTapPayload(targetNode, originNode, event, mark) {
       id: event?.target?.id ?? event?.id ?? originNode.attribs?.id ?? ''
     },
     timeStamp: Date.now(),
-    type: 'tap'
+    type: eventName
   };
 }
 
-function triggerNavigatorIfPresent(session, chainFromTargetToRoot) {
-  const nav = chainFromTargetToRoot.find((n) => n?.name === 'navigator');
-  if (!nav) return false;
+function collectSimpleFormFieldValues(formNode) {
+  const values = {};
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'tag') {
+      const attrs = node.attribs || {};
+      const fieldName = typeof attrs.name === 'string' ? attrs.name.trim() : '';
+      if (fieldName) {
+        const tag = String(node.name || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+          values[fieldName] = attrs.value ?? '';
+        } else if (tag === 'switch') {
+          values[fieldName] = attrs.checked === '' || attrs.checked === 'true' || attrs.checked === true;
+        } else if (tag === 'slider') {
+          values[fieldName] = Number(attrs.value ?? 0);
+        } else if (tag === 'picker') {
+          values[fieldName] = attrs.value ?? '';
+        } else if (tag === 'radio-group') {
+          let chosen = '';
+          const scanRadio = (n) => {
+            if (!n || typeof n !== 'object') return;
+            if (n.type === 'tag' && n.name === 'radio') {
+              const ra = n.attribs || {};
+              if (ra.checked === '' || ra.checked === 'true' || ra.checked === true) {
+                chosen = ra.value ?? '';
+              }
+            }
+            for (const c of n.children || []) scanRadio(c);
+          };
+          scanRadio(node);
+          values[fieldName] = chosen;
+        } else if (tag === 'checkbox-group') {
+          const chosen = [];
+          const scanCb = (n) => {
+            if (!n || typeof n !== 'object') return;
+            if (n.type === 'tag' && n.name === 'checkbox') {
+              const ca = n.attribs || {};
+              if (ca.checked === '' || ca.checked === 'true' || ca.checked === true) {
+                chosen.push(ca.value ?? '');
+              }
+            }
+            for (const c of n.children || []) scanCb(c);
+          };
+          scanCb(node);
+          values[fieldName] = chosen;
+        }
+      }
+    }
+    for (const child of node.children || []) visit(child);
+  };
+  visit(formNode);
+  return values;
+}
+
+function triggerFormActionIfPresent(session, currentPage, chainFromTargetToRoot, bubbleStoppedAtIdx, collectedMark) {
+  const buttonIdx = chainFromTargetToRoot.findIndex((n) => n?.name === 'button');
+  if (buttonIdx === -1) return false;
+  const buttonNode = chainFromTargetToRoot[buttonIdx];
+  const formType = String(buttonNode.attribs?.['form-type'] || '').trim().toLowerCase();
+  if ((formType !== 'submit' && formType !== 'reset') || isDisabledButtonNode(buttonNode)) return false;
+  const formIdx = chainFromTargetToRoot.findIndex((n, idx) => idx > buttonIdx && n?.name === 'form');
+  if (formIdx === -1) return false;
+  if (bubbleStoppedAtIdx !== -1 && bubbleStoppedAtIdx < formIdx) return false;
+  const formNode = chainFromTargetToRoot[formIdx];
+  const pageScopeId = pageScopeIdOf(currentPage);
+  const formScopeId = formNode.attribs?.['data-sim-scope'] || pageScopeId;
+  const phases = resolveWechatEventPhases(formNode.attribs, formType);
+  const method = phases?.bubble?.method || phases?.mutBubble?.method;
+  const call = resolveScopeMethodOptional(session, currentPage, formScopeId, method);
+  if (!call) return false;
+  const detail = formType === 'submit' ? { value: collectSimpleFormFieldValues(formNode) } : {};
+  const payload = buildNativeEventPayload(formNode, formNode, formType, { detail }, collectedMark);
+  call(payload);
+  return true;
+}
+
+function triggerNavigatorIfPresent(session, chainFromTargetToRoot, bubbleStoppedAtIdx = -1) {
+  const navIdx = chainFromTargetToRoot.findIndex((n) => n?.name === 'navigator');
+  if (navIdx === -1) return false;
+  if (bubbleStoppedAtIdx !== -1 && bubbleStoppedAtIdx < navIdx) return false;
+  const nav = chainFromTargetToRoot[navIdx];
   const wx = typeof session.getWx === 'function' ? session.getWx() : session.moduleLoader?.wx;
   if (!wx) return false;
   const openType = nav.attribs?.['open-type'] ?? 'navigate';
@@ -597,9 +673,9 @@ function triggerNavigatorIfPresent(session, chainFromTargetToRoot) {
 
 /**
  * Wraps `session.dispatchNativeNodeEvent` once to add WeChat-faithful `mark:*` collection,
- * `capture-bind`/`capture-catch`, `mut-bind` mutual exclusion, case-tolerant tap bindings,
- * and non-fatal `catchtap="true"` stop-propagation handling while preserving `@mpcore/simulator`'s
- * native `<form>` / `<button>` / `<navigator>` pipeline on the fast path.
+ * `capture-bind`/`capture-catch`, `mut-bind` mutual exclusion, case-tolerant event bindings,
+ * `<form>` submit/reset delegation, and non-fatal `catch*="true"` stop-propagation handling
+ * across bubbling native events while preserving `@mpcore/simulator`'s fast path.
  */
 export function installSessionEventDispatchFidelity(session) {
   if (!session || typeof session.dispatchNativeNodeEvent !== 'function' || session[SESSION_EVENT_FIDELITY_PATCHED]) {
@@ -608,10 +684,9 @@ export function installSessionEventDispatchFidelity(session) {
   const origDispatch = session.dispatchNativeNodeEvent.bind(session);
 
   session.dispatchNativeNodeEvent = function fidelityDispatchNativeNodeEvent(node, eventName, event = {}, onHandlerResult) {
-    if (eventName !== 'tap') {
+    if (event?.__mpCheckedEnhanced) {
       return origDispatch(node, eventName, event, onHandlerResult);
     }
-
     const currentPage = session.currentPageInstance;
     if (!currentPage) {
       return origDispatch(node, eventName, event, onHandlerResult);
@@ -619,7 +694,7 @@ export function installSessionEventDispatchFidelity(session) {
 
     const rendered = session.renderCurrentPage();
     const key = node?.attribs?.['data-sim-node'] ?? '';
-    const currentNode = key ? findNodeBySimKey(rendered?.root, key) : node;
+    const currentNode = key ? findNodeBySimKey(rendered, key, session) : node;
     if (!currentNode) {
       return origDispatch(node, eventName, event, onHandlerResult);
     }
@@ -631,27 +706,44 @@ export function installSessionEventDispatchFidelity(session) {
       cursor = cursor.parent;
     }
 
-    const collectedMark = event?.mark !== undefined ? event.mark : collectAncestorMarks(session, chain);
+    const ancestorMark = collectAncestorMarks(session, chain);
+    const collectedMark =
+      event?.mark && typeof event.mark === 'object'
+        ? ancestorMark
+          ? { ...ancestorMark, ...event.mark }
+          : event.mark
+        : ancestorMark;
+    if (collectedMark !== undefined && event && typeof event === 'object') {
+      event.mark = collectedMark;
+    }
     const enrichedEvent =
-      collectedMark !== undefined && event?.mark === undefined
-        ? { ...(event || {}), mark: collectedMark }
+      collectedMark !== undefined && (!event || typeof event !== 'object')
+        ? { mark: collectedMark }
         : event;
 
-    const { needsEnhanced, entries } = inspectTapAncestorChain(session, currentPage, chain);
+    if (!BUBBLING_NATIVE_EVENTS.has(eventName)) {
+      return origDispatch(node, eventName, enrichedEvent, onHandlerResult);
+    }
+
+    const { needsEnhanced, entries } = inspectEventAncestorChain(session, currentPage, chain, eventName);
     if (!needsEnhanced) {
+      if (event && typeof event === 'object') event.__mpCheckedEnhanced = true;
       return origDispatch(node, eventName, enrichedEvent, onHandlerResult);
     }
 
     // Disabled <button> ancestor swallows taps cleanly
-    for (const anc of chain) {
-      if (anc.name === 'button') {
-        if (isDisabledButtonNode(anc)) return true;
-        break;
+    if (eventName === 'tap') {
+      for (const anc of chain) {
+        if (anc.name === 'button') {
+          if (isDisabledButtonNode(anc)) return true;
+          break;
+        }
       }
     }
 
     const handlers = [];
     let stopped = false;
+    let bubbleStoppedAtIdx = -1;
 
     // Capture phase: outermost -> target
     for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
@@ -659,7 +751,10 @@ export function installSessionEventDispatchFidelity(session) {
       if (entry.phases.capture) {
         const call = resolveScopeMethodOptional(session, currentPage, entry.scopeId, entry.phases.capture.method);
         if (call) {
-          handlers.push({ call, payload: buildTapPayload(entry.node, currentNode, enrichedEvent, collectedMark) });
+          handlers.push({
+            call,
+            payload: buildNativeEventPayload(entry.node, currentNode, eventName, enrichedEvent, collectedMark)
+          });
         }
         if (entry.phases.capture.stopAfter) {
           stopped = true;
@@ -675,16 +770,23 @@ export function installSessionEventDispatchFidelity(session) {
         if (entry.phases.mutBubble && !mutFired) {
           const call = resolveScopeMethodOptional(session, currentPage, entry.scopeId, entry.phases.mutBubble.method);
           if (call) {
-            handlers.push({ call, payload: buildTapPayload(entry.node, currentNode, enrichedEvent, collectedMark) });
+            handlers.push({
+              call,
+              payload: buildNativeEventPayload(entry.node, currentNode, eventName, enrichedEvent, collectedMark)
+            });
           }
           mutFired = true;
         }
         if (entry.phases.bubble) {
           const call = resolveScopeMethodOptional(session, currentPage, entry.scopeId, entry.phases.bubble.method);
           if (call) {
-            handlers.push({ call, payload: buildTapPayload(entry.node, currentNode, enrichedEvent, collectedMark) });
+            handlers.push({
+              call,
+              payload: buildNativeEventPayload(entry.node, currentNode, eventName, enrichedEvent, collectedMark)
+            });
           }
           if (entry.phases.bubble.stopAfter) {
+            bubbleStoppedAtIdx = chain.indexOf(entry.chainNode);
             break;
           }
         }
@@ -696,8 +798,16 @@ export function installSessionEventDispatchFidelity(session) {
       const res = h.call(h.payload);
       onHandlerResult?.(res);
     }
-    if (triggerNavigatorIfPresent(session, chain)) {
-      handled = true;
+    if (eventName === 'tap' && !stopped) {
+      if (triggerFormActionIfPresent(session, currentPage, chain, bubbleStoppedAtIdx, collectedMark)) {
+        handled = true;
+      }
+      if (triggerNavigatorIfPresent(session, chain, bubbleStoppedAtIdx)) {
+        handled = true;
+      }
+    }
+    if (event && typeof event === 'object') {
+      event.__mpEnhancedHandled = true;
     }
     return Boolean(node?.attribs?.['data-sim-node']) ? true : handled;
   };

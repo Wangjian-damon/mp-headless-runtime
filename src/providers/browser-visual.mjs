@@ -22,6 +22,7 @@ import {
   sanitizeWxmlToHtml,
   rewriteWechatCssTags,
   inlineCssUrls,
+  collectWxssImportDeps,
   collectComponentStyles
 } from './visual/wxss-projector.mjs';
 import {
@@ -292,41 +293,47 @@ export function createBrowserVisualProvider(options = {}) {
       if (forceRefresh) {
         activeRun.styleCache.clear();
       } else if (changed.length > 0) {
-        const pageRouteStems = new Set();
-        let canSelectiveClear = true;
-        for (const rel of changed) {
-          const clean = String(rel).replace(/\\/g, '/').replace(/^\/+/, '');
-          const stem = clean.replace(/\.(?:wxss|wxml|js|json|wxs|css)$/i, '');
-          const jsonRaw = virtualFiles.get(`${stem}.json`);
-          let isComponentJson = false;
-          if (typeof jsonRaw === 'string') {
-            try {
-              isComponentJson = Boolean(parseJsonLenient(jsonRaw)?.component);
-            } catch {
-              isComponentJson = false;
-            }
-          }
-          const isPageLocal =
-            !isComponentJson &&
-            stem !== 'app' &&
-            !clean.startsWith('miniprogram_npm/') &&
-            !clean.startsWith('custom-tab-bar/') &&
-            /(?:^|\/)pages\//.test(stem);
-          if (!isPageLocal) {
-            canSelectiveClear = false;
-            break;
-          }
-          pageRouteStems.add(stem);
-        }
-        if (canSelectiveClear) {
-          for (const key of [...activeRun.styleCache.keys()]) {
+        const normalizedChanged = changed.map((rel) => String(rel).replace(/\\/g, '/').replace(/^\/+/, ''));
+        const changedStems = new Set(
+          normalizedChanged.map((c) => c.replace(/\.(?:wxss|wxml|js|json|wxs|css)$/i, ''))
+        );
+        const hasGlobalStyleImpact = normalizedChanged.some((c) => {
+          const stem = c.replace(/\.(?:wxss|wxml|js|json|wxs|css)$/i, '');
+          return (
+            stem === 'app' ||
+            c.startsWith('miniprogram_npm/') ||
+            c.startsWith('custom-tab-bar/')
+          );
+        });
+        if (hasGlobalStyleImpact) {
+          activeRun.styleCache.clear();
+        } else {
+          for (const [key, entry] of [...activeRun.styleCache.entries()]) {
             const keyStem = key.split('@')[0].replace(/^\/+/, '');
-            if (pageRouteStems.has(keyStem)) {
+            const keyDir = path.posix.dirname(keyStem);
+            const deps = entry?.deps;
+            let hit = changedStems.has(keyStem);
+            if (!hit && deps instanceof Set) {
+              for (const c of normalizedChanged) {
+                if (deps.has(c)) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+            if (!hit) {
+              for (const c of normalizedChanged) {
+                const isStyleOrAsset = /\.(?:wxss|css|png|jpe?g|gif|webp|svg|ttf|woff2?|otf|eot)$/i.test(c);
+                if (isStyleOrAsset && (path.posix.dirname(c) === keyDir || !(deps instanceof Set))) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+            if (hit) {
               activeRun.styleCache.delete(key);
             }
           }
-        } else {
-          activeRun.styleCache.clear();
         }
       }
       activeRun.virtualFiles = virtualFiles;
@@ -476,46 +483,72 @@ export function createBrowserVisualProvider(options = {}) {
         _imageFeedbackDepth = 0,
         _selectorFlushDepth = 0
       } = {}) {
-        if (!force && !domDirty && lastSyncedHtml !== null && !sqController?.hasPending()) {
+        const curEpoch = logicSession.session.__renderEpoch ?? 0;
+        const pageClosed = pageCrashed || !browserPage || Boolean(browserPage.isClosed?.());
+        if (
+          !force &&
+          !domDirty &&
+          !pageClosed &&
+          lastSyncedHtml !== null &&
+          !sqController?.hasPending() &&
+          latestDomGeometry?.renderEpoch === curEpoch
+        ) {
           return;
         }
         const currentPages = logicSession.session.getCurrentPages();
         const top = currentPages[currentPages.length - 1];
         const route = top ? top.route : testCase.route.replace(/^\//, '');
-        const routeDir = path.posix.dirname(route.replace(/^\//, ''));
+        const routeNorm = route.replace(/^\//, '');
+        const routeDir = path.posix.dirname(routeNorm);
+        const syncedEpoch = logicSession.session.__renderEpoch ?? 0;
         const rendered = logicSession.session.renderCurrentPage();
         const styleCacheKey = `${route}@${fontScale}`;
         let cachedStyles = styleCache.get(styleCacheKey);
         if (!cachedStyles) {
+          const styleDeps = new Set([`${routeNorm}.wxss`, `${routeNorm}.json`, 'app.wxss', 'app.json']);
+          collectWxssImportDeps(virtualFiles, 'app.wxss', styleDeps);
+          collectWxssImportDeps(virtualFiles, `${routeNorm}.wxss`, styleDeps);
           const styles = resolveBrowserPageStyles(virtualFiles, route, {
             viewportWidth: viewport.width
           });
           const pageCss = scaleCssFontSizes(
-            rewriteWechatCssTags(inlineCssUrls(styles.cssText, routeDir, assetDataUris)),
+            rewriteWechatCssTags(inlineCssUrls(styles.cssText, routeDir, assetDataUris, { depsOut: styleDeps })),
             fontScale
           );
           const compCss = scaleCssFontSizes(
-            collectComponentStyles(virtualFiles, route, viewport.width, assetDataUris),
+            collectComponentStyles(virtualFiles, route, viewport.width, assetDataUris, styleDeps),
             fontScale
           );
-          cachedStyles = { pageCss, compCss };
+          cachedStyles = { pageCss, compCss, deps: styleDeps };
           styleCache.set(styleCacheKey, cachedStyles);
         }
         const { pageCss, compCss } = cachedStyles;
+        const toShortScopeId =
+          typeof logicSession.session?.__toShortSimScopeId === 'function'
+            ? logicSession.session.__toShortSimScopeId
+            : (id) => id;
+        const toShortNodeId =
+          typeof logicSession.session?.__toShortSimNodeId === 'function'
+            ? logicSession.session.__toShortSimNodeId
+            : (id) => id;
         let externalClassesByScope = null;
         let externalClassValuesByScope = null;
         let virtualHostScopes = null;
         if (logicSession.session?.componentCache instanceof Map && logicSession.session.componentCache.size > 0) {
           for (const [scopeId, inst] of logicSession.session.componentCache.entries()) {
+            const shortScopeId = toShortScopeId(scopeId);
             const def = inst?.__definition__;
             if (def?.options?.virtualHost === true) {
               if (!virtualHostScopes) virtualHostScopes = new Set();
               virtualHostScopes.add(scopeId);
+              if (shortScopeId && shortScopeId !== scopeId) virtualHostScopes.add(shortScopeId);
             }
             const extList = def?.externalClasses;
             if (Array.isArray(extList) && extList.length > 0) {
               if (!externalClassesByScope) externalClassesByScope = new Map();
-              externalClassesByScope.set(scopeId, new Set(extList.map(String)));
+              const extSet = new Set(extList.map(String));
+              externalClassesByScope.set(scopeId, extSet);
+              if (shortScopeId && shortScopeId !== scopeId) externalClassesByScope.set(shortScopeId, extSet);
               // UniApp Vue 3 passes externalClasses via u-p virtual props ($vm.$attrs / $vm.$props / properties)
               for (const rawName of extList) {
                 const name = String(rawName);
@@ -533,6 +566,7 @@ export function createBrowserVisualProvider(options = {}) {
                   if (!valMap) {
                     valMap = new Map();
                     externalClassValuesByScope.set(scopeId, valMap);
+                    if (shortScopeId && shortScopeId !== scopeId) externalClassValuesByScope.set(shortScopeId, valMap);
                   }
                   valMap.set(name, candidate.trim());
                 }
@@ -616,11 +650,8 @@ export function createBrowserVisualProvider(options = {}) {
 <body data-mp-route="${safeRouteAttr}">${bodyMarkup}</body>
 </html>`;
         const fullSyncKey = `${fullHtml}\n<!--canvas:${canvasSig}-->`;
-        domDirty = false;
-        if (!force && fullSyncKey === lastSyncedHtml) {
-          return;
-        }
-        if ((pageCrashed || browserPage.isClosed?.()) && isBrowserAlive(browser)) {
+        const pageNeedsRecovery = pageCrashed || !browserPage || Boolean(browserPage.isClosed?.());
+        if (pageNeedsRecovery && isBrowserAlive(browser)) {
           try {
             browserPage = await context.newPage();
             attachPageCrashGuard(browserPage);
@@ -629,6 +660,10 @@ export function createBrowserVisualProvider(options = {}) {
           } catch {
             // Fall through if browser disconnected concurrently.
           }
+        }
+        domDirty = false;
+        if (!force && !pageNeedsRecovery && fullSyncKey === lastSyncedHtml) {
+          return;
         }
         const canIncrementalPatch = lastSyncedHtml !== null && lastSyncedRoute === route;
         lastSyncedHtml = fullSyncKey;
@@ -657,7 +692,7 @@ export function createBrowserVisualProvider(options = {}) {
             key: r.key,
             id: r.id,
             canvasId: r.canvasId,
-            nodeId: r.nodeId,
+            nodeId: r.nodeId ? toShortNodeId(r.nodeId) : r.nodeId,
             width: r.width,
             height: r.height,
             commands: r.commands
@@ -753,7 +788,10 @@ export function createBrowserVisualProvider(options = {}) {
 
         // Capture real Chromium CSS layout geometry & image decode states for SelectorQuery + bindload feedback
         try {
-          latestDomGeometry = await captureBrowserDomGeometry(browserPage, route);
+          latestDomGeometry = await captureBrowserDomGeometry(browserPage, route, logicSession.session);
+          if (latestDomGeometry) {
+            latestDomGeometry.renderEpoch = syncedEpoch;
+          }
         } catch {
           // ignore transient navigation errors
         }
@@ -775,6 +813,11 @@ export function createBrowserVisualProvider(options = {}) {
         }
       }
 
+      const toBrowserSimNodeId = (nodeId) =>
+        typeof logicSession.session?.__toShortSimNodeId === 'function'
+          ? logicSession.session.__toShortSimNodeId(nodeId)
+          : nodeId;
+
       async function assertActionable(step) {
         if (step.force) return { skipped: true };
         const actionTimeoutMs = step.actionTimeoutMs ?? 1200;
@@ -784,8 +827,12 @@ export function createBrowserVisualProvider(options = {}) {
 
         while (Date.now() <= deadline) {
           target = await logicSession.resolveTarget(step);
-          domDirty = true;
+          const curEpoch = logicSession.session.__renderEpoch ?? 0;
+          if (lastSyncedHtml === null || latestDomGeometry?.renderEpoch !== curEpoch || pageCrashed) {
+            domDirty = true;
+          }
           await syncToBrowser();
+          const domNodeId = toBrowserSimNodeId(target.nodeId);
           lastCheck = await browserPage.evaluate((nodeId) => {
             const el = document.querySelector(`[data-sim-node="${CSS.escape(nodeId)}"]`);
             if (!el) return { ok: false, reason: 'ELEMENT_NOT_IN_DOM', nodeId };
@@ -869,10 +916,15 @@ export function createBrowserVisualProvider(options = {}) {
                 height: Math.round(rect.height)
               }
             };
-          }, target.nodeId);
+          }, domNodeId);
 
-          if (lastCheck.ok) return lastCheck;
+          if (lastCheck.ok) {
+            lastCheck._resolvedNodeId = target.nodeId;
+            lastCheck._resolvedEpoch = logicSession.session.__renderEpoch ?? 0;
+            return lastCheck;
+          }
           // If obscured by a persistent overlay, re-check once after brief pause to avoid flaky transitions
+          domDirty = true;
           await new Promise((r) => setTimeout(r, 40));
         }
 
@@ -892,7 +944,9 @@ export function createBrowserVisualProvider(options = {}) {
 
       return {
         session: logicSession.session,
-        browserPage,
+        get browserPage() {
+          return browserPage;
+        },
         syncToBrowser: async (opts) => {
           domDirty = true;
           return syncToBrowser(opts);
@@ -920,14 +974,20 @@ export function createBrowserVisualProvider(options = {}) {
         async countElements(step) { return logicSession.countElements(step); },
         async tap(step) {
           const actionability = await assertActionable(step);
-          await logicSession.tap(step);
+          const resolvedStep = actionability?._resolvedNodeId
+            ? { ...step, _resolvedNodeId: actionability._resolvedNodeId, _resolvedEpoch: actionability._resolvedEpoch }
+            : step;
+          await logicSession.tap(resolvedStep);
           domDirty = true;
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
         },
         async longpress(step) {
           const actionability = await assertActionable(step);
-          await logicSession.longpress(step);
+          const resolvedStep = actionability?._resolvedNodeId
+            ? { ...step, _resolvedNodeId: actionability._resolvedNodeId, _resolvedEpoch: actionability._resolvedEpoch }
+            : step;
+          await logicSession.longpress(resolvedStep);
           domDirty = true;
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
@@ -949,7 +1009,10 @@ export function createBrowserVisualProvider(options = {}) {
         },
         async input(step) {
           const actionability = await assertActionable(step);
-          await logicSession.input(step);
+          const resolvedStep = actionability?._resolvedNodeId
+            ? { ...step, _resolvedNodeId: actionability._resolvedNodeId, _resolvedEpoch: actionability._resolvedEpoch }
+            : step;
+          await logicSession.input(resolvedStep);
           domDirty = true;
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
@@ -960,7 +1023,10 @@ export function createBrowserVisualProvider(options = {}) {
         },
         async change(step) {
           const actionability = await assertActionable(step);
-          await logicSession.change(step);
+          const resolvedStep = actionability?._resolvedNodeId
+            ? { ...step, _resolvedNodeId: actionability._resolvedNodeId, _resolvedEpoch: actionability._resolvedEpoch }
+            : step;
+          await logicSession.change(resolvedStep);
           domDirty = true;
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return actionability;
@@ -1060,7 +1126,8 @@ export function createBrowserVisualProvider(options = {}) {
             throw new Error(`elementScreenshot: target not found for ${JSON.stringify(step)}`);
           }
           await fs.mkdir(path.dirname(filePath), { recursive: true });
-          const pwLoc = browserPage.locator(`[data-sim-node="${target.nodeId.replace(/"/g, '\\"')}"]`).first();
+          const domNodeId = toBrowserSimNodeId(target.nodeId);
+          const pwLoc = browserPage.locator(`[data-sim-node="${domNodeId.replace(/"/g, '\\"')}"]`).first();
           let box = await pwLoc.boundingBox().catch(() => null);
           if (box && box.width > 0 && box.height > 0) {
             await pwLoc.scrollIntoViewIfNeeded().catch(() => {});
@@ -1141,7 +1208,7 @@ export function createBrowserVisualProvider(options = {}) {
               }
             }
             return null;
-          }, nodeId);
+          }, toBrowserSimNodeId(nodeId));
           if (!box) return null;
           const inViewport =
             box.x + box.width > 0 &&
@@ -1173,7 +1240,7 @@ export function createBrowserVisualProvider(options = {}) {
             const cs = window.getComputedStyle(el);
             const val = cs.getPropertyValue(prop) || cs[prop] || '';
             return { found: true, value: String(val).trim() };
-          }, { nid: nodeId, prop: String(propertyName || '') });
+          }, { nid: toBrowserSimNodeId(nodeId), prop: String(propertyName || '') });
         },
         async elementState(step) {
           domDirty = true;
@@ -1244,7 +1311,7 @@ export function createBrowserVisualProvider(options = {}) {
                 height: Math.round(r.height * 10) / 10
               }
             };
-          }, target.nodeId);
+          }, toBrowserSimNodeId(target.nodeId));
           if (!domInfo) {
             return { found: false, visible: false, disabled: false, checked: false, inViewport: false, value: '', text: '', attributes: {}, boundingBox: null };
           }
@@ -1271,13 +1338,13 @@ export function createBrowserVisualProvider(options = {}) {
         },
         async checkVisibility(step) {
           return checkBrowserVisibility(
-            { browserPage, syncToBrowser, markDirty: () => { domDirty = true; } },
+            { get browserPage() { return browserPage; }, syncToBrowser, markDirty: () => { domDirty = true; } },
             step
           );
         },
         async compareScreenshots(baselinePath, currentPath, diffOutPath, opts = {}) {
           return compareBrowserScreenshots(
-            { browserPage, deviceScaleFactor, syncToBrowser, markDirty: () => { domDirty = true; } },
+            { get browserPage() { return browserPage; }, deviceScaleFactor, syncToBrowser, markDirty: () => { domDirty = true; } },
             baselinePath,
             currentPath,
             diffOutPath,
@@ -1286,7 +1353,7 @@ export function createBrowserVisualProvider(options = {}) {
         },
         async layoutCheck(step) {
           return checkBrowserLayout(
-            { browserPage, viewport, syncToBrowser, markDirty: () => { domDirty = true; } },
+            { get browserPage() { return browserPage; }, viewport, syncToBrowser, markDirty: () => { domDirty = true; } },
             step
           );
         },

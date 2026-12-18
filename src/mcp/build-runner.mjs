@@ -1,10 +1,30 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { redactString } from '../core/redaction.mjs';
 import { registerCleanup } from '../core/lifecycle.mjs';
 
 const UNSAFE_META_RE = /[;&|$`<>()\n\r\0]/;
+const DISALLOWED_SHELL_BINS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'csh',
+  'tcsh',
+  'fish',
+  'ash',
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'wsl',
+  'wsl.exe'
+]);
 const TAIL_LIMIT = 4000;
 const BUFFER_CAP = 16000;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -76,15 +96,85 @@ export function parseSafeBuildCommand(command) {
   }
 
   const [bin, ...args] = tokens;
+  const baseBin = path.basename(bin).toLowerCase();
+  if (DISALLOWED_SHELL_BINS.has(baseBin)) {
+    throw makeUnsafeCommandError(
+      `buildCommand disallows shell wrapper executable "${bin}". Pass the direct build tool (e.g. npm, pnpm, yarn, node, taro, vite) instead.`
+    );
+  }
   return { raw, bin, args };
 }
 
-export function resolveBuildCwd(buildCwd, fallbackCwd = process.cwd()) {
-  const base = fallbackCwd ? path.resolve(String(fallbackCwd)) : process.cwd();
-  if (typeof buildCwd === 'string' && buildCwd.trim()) {
-    return path.resolve(base, buildCwd.trim());
+function isDisallowedBroadRoot(absPath) {
+  const parsed = path.parse(absPath);
+  if (absPath === parsed.root) return true;
+  const sysTmp = path.resolve(os.tmpdir());
+  const candidates = new Set([sysTmp, '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
+  try {
+    candidates.add(fs.realpathSync(sysTmp));
+  } catch {
+    // ignore
   }
-  return base;
+  if (candidates.has(absPath)) return true;
+  try {
+    if (candidates.has(fs.realpathSync(absPath))) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function isContainedOrCloseProjectAncestor(candidate, projectRoot) {
+  if (candidate === projectRoot || candidate.startsWith(`${projectRoot}${path.sep}`)) {
+    return true;
+  }
+  if (isDisallowedBroadRoot(candidate)) {
+    return false;
+  }
+  // Allow parent project root when artifact is a compiled output subdir (e.g. <proj>/dist/weapp)
+  const relToProject = path.relative(candidate, projectRoot);
+  if (relToProject && !relToProject.startsWith('..') && !path.isAbsolute(relToProject)) {
+    const depth = relToProject.split(path.sep).filter(Boolean).length;
+    if (depth >= 1 && depth <= 3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveBuildCwd(buildCwd, projectRoot = null) {
+  const hasProjectRoot = typeof projectRoot === 'string' && projectRoot.trim().length > 0;
+  const base = hasProjectRoot ? path.resolve(projectRoot) : process.cwd();
+  if (typeof buildCwd !== 'string' || !buildCwd.trim()) {
+    return base;
+  }
+  const resolved = path.resolve(base, buildCwd.trim());
+  if (!hasProjectRoot) {
+    return resolved;
+  }
+  if (!isContainedOrCloseProjectAncestor(resolved, base)) {
+    const err = new Error(
+      `buildCwd "${resolved}" escapes project root "${base}". Keep buildCwd inside the project workspace.`
+    );
+    err.code = 'UNSAFE_BUILD_CWD';
+    throw err;
+  }
+  try {
+    if (fs.existsSync(resolved) && fs.existsSync(base)) {
+      const realResolved = fs.realpathSync(resolved);
+      const realBase = fs.realpathSync(base);
+      if (!isContainedOrCloseProjectAncestor(realResolved, realBase)) {
+        const err = new Error(
+          `buildCwd "${resolved}" resolves via symlink to "${realResolved}", outside project root "${realBase}".`
+        );
+        err.code = 'UNSAFE_BUILD_CWD';
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err?.code === 'UNSAFE_BUILD_CWD') throw err;
+  }
+  return resolved;
 }
 
 function normalizeTail(bufferStr) {

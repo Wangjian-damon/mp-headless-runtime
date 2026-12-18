@@ -62,9 +62,11 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
   const safeAreaBottom = options.safeAreaBottom ?? 0;
   const configuredViewportWidth =
     typeof options.viewportWidth === 'number' && options.viewportWidth > 0 ? options.viewportWidth : 0;
+  const ignoreRulesList = [...normalizeIgnoreRules(options.ignoreRules)];
 
   return browserPage.evaluate(
-    ({ minTap, severeTap, minCR, minCRLarge, minFont, safeBottom, configuredVw }) => {
+    ({ minTap, severeTap, minCR, minCRLarge, minFont, safeBottom, configuredVw, ignoreRules }) => {
+      const ignoreRuleSet = new Set(Array.isArray(ignoreRules) ? ignoreRules : []);
       function parseRgba(str) {
         if (!str || str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
         const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i.exec(str);
@@ -134,11 +136,23 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
           height: Math.round(r.height * 10) / 10
         };
       }
+      function isHiddenByStyleOrAttr(el, cs) {
+        if (el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')) return true;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return true;
+        return false;
+      }
       function isVisible(el, cs, r) {
-        if (el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')) return false;
-        if (cs.display === 'none' || cs.display === 'contents' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+        if (isHiddenByStyleOrAttr(el, cs) || cs.display === 'contents') return false;
         if (r.width <= 0 || r.height <= 0) return false;
         return true;
+      }
+      function isInsideFixedContainer(el) {
+        let cur = el;
+        while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+          if (window.getComputedStyle(cur).position === 'fixed') return true;
+          cur = cur.parentElement;
+        }
+        return false;
       }
       function isClippedByInViewportAncestor(el, viewportW) {
         let cur = el.parentElement;
@@ -219,9 +233,28 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
       for (const el of allEls) {
         const cs = window.getComputedStyle(el);
         const r = el.getBoundingClientRect();
-        if (!isVisible(el, cs, r)) continue;
         const tag = el.tagName.toLowerCase();
         const sel = describeEl(el);
+        // Catch 0x0 broken images (no explicit width/height) before the zero-rect visibility skip
+        if (tag === 'img' && (r.width <= 0 || r.height <= 0) && !isHiddenByStyleOrAttr(el, cs)) {
+          const src = el.getAttribute('src') || '';
+          if (src && el.complete && el.naturalWidth === 0) {
+            checkedImages += 1;
+            issues.push({
+              rule: 'broken-image',
+              category: 'media',
+              severity: 'error',
+              selector: sel,
+              text: src.slice(0, 48),
+              rect: toRect(r),
+              message: `图片「${sel}」加载失败（naturalWidth=0, src=${src.slice(0, 40)}）`,
+              suggestion: '检查图片路径是否正确打包进产物或资源是否有效。',
+              metrics: { src: src.slice(0, 80) }
+            });
+          }
+          continue;
+        }
+        if (!isVisible(el, cs, r)) continue;
         const txt = (el.textContent || '').trim().slice(0, 32);
 
         // 1. Horizontal overflow
@@ -281,10 +314,10 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
             });
           }
 
-          // Safe area / bottom tabBar occlusion check (for fixed or bottom-pinned controls)
+          // Safe area / bottom tabBar occlusion check (for fixed or bottom-pinned controls, including children inside fixed bottom bars)
           const effectiveBottomLimit = Math.min(tabBarTop, vh - safeBottom);
           if (
-            cs.position === 'fixed' &&
+            (cs.position === 'fixed' || isInsideFixedContainer(el)) &&
             r.bottom > effectiveBottomLimit + 2 &&
             r.top < vh
           ) {
@@ -435,6 +468,13 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
         }
       }
 
+      // Filter ignoreRules BEFORE capping to 60, and prioritize errors ahead of warnings so severe bugs are never truncated
+      const filteredIssues = issues.filter((iss) => !ignoreRuleSet.has(iss.rule));
+      const prioritizedIssues = [
+        ...filteredIssues.filter((i) => i.severity === 'error'),
+        ...filteredIssues.filter((i) => i.severity !== 'error')
+      ];
+
       return {
         viewport: { width: vw, height: vh },
         checked: {
@@ -442,7 +482,7 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
           textNodes: checkedTextNodes,
           images: checkedImages
         },
-        issues: issues.slice(0, 60)
+        issues: prioritizedIssues.slice(0, 60)
       };
     },
     {
@@ -452,7 +492,8 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
       minCRLarge: minContrastLarge,
       minFont: minFontSizePx,
       safeBottom: safeAreaBottom,
-      configuredVw: configuredViewportWidth
+      configuredVw: configuredViewportWidth,
+      ignoreRules: ignoreRulesList
     }
   );
 }

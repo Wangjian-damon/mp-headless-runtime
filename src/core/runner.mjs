@@ -12,6 +12,7 @@ import { buildRecordedMocksFixture, buildMissingMockSuggestions, loadReplayMocks
 import {
   collectSensitiveValues,
   isSensitiveKey,
+  redactContractForEvidence,
   redactForEvidence,
   redactNetworkLogs,
   redactSensitiveData,
@@ -1384,6 +1385,14 @@ export async function runContract({
   collectSensitiveValues(replayMocks, runSecretValues);
   collectSensitiveValues(effectiveContract.mocks, runSecretValues);
   collectSensitiveValues(effectiveContract.storage, runSecretValues);
+  collectSensitiveValues(effectiveContract.sharedMocks, runSecretValues);
+  collectSensitiveValues(effectiveContract.sharedStorage, runSecretValues);
+  collectSensitiveValues(effectiveContract.presets, runSecretValues);
+  for (const tc of effectiveContract.cases || []) {
+    collectSensitiveValues(tc.route, runSecretValues);
+    collectSensitiveValues(tc.storage, runSecretValues);
+    collectSensitiveValues(tc.mocks, runSecretValues);
+  }
   for (const out of taskOutputs) {
     if (!out) continue;
     collectSensitiveValues(out.rawNetworkLogs, runSecretValues);
@@ -1391,13 +1400,15 @@ export async function runContract({
       for (const s of out.caseSecretValues) runSecretValues.add(s);
     }
   }
+  const safeContract = redactContractForEvidence(effectiveContract, { extraSecretValues: runSecretValues });
+  manifest.contractSha256 = sha256(stableJson(safeContract));
   const safeResults = redactForEvidence(results, { extraSecretValues: runSecretValues });
   const safeEvents = redactForEvidence(events, { extraSecretValues: runSecretValues });
   const safeAssertionRows = redactForEvidence(assertionRows, { extraSecretValues: runSecretValues });
 
   await writeSealedEvidenceBundle({
     dir,
-    contract: effectiveContract,
+    contract: safeContract,
     manifest,
     safeResults,
     safeEvents,

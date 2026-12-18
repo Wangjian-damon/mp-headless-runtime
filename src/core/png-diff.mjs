@@ -92,11 +92,12 @@ export async function comparePngInBrowser(browserPage, baselinePath, currentPath
           continue;
         }
         totalPixels += 1;
+        const outOfBounds = x >= imgA.width || y >= imgA.height || x >= imgB.width || y >= imgB.height;
         const dr = Math.abs(dataA[i] - dataB[i]);
         const dg = Math.abs(dataA[i + 1] - dataB[i + 1]);
         const db = Math.abs(dataA[i + 2] - dataB[i + 2]);
         const da = Math.abs(dataA[i + 3] - dataB[i + 3]);
-        if (dr > tol || dg > tol || db > tol || da > tol) {
+        if (outOfBounds || dr > tol || dg > tol || db > tol || da > tol) {
           diffPixels += 1;
           // Highlight differing pixels in vivid magenta/red
           out[i] = 255;
@@ -136,7 +137,8 @@ export async function comparePngInBrowser(browserPage, baselinePath, currentPath
     await fs.writeFile(diffOutPath, Buffer.from(base64, 'base64'));
   }
 
-  const pass = result.diffRatio <= maxDiffRatio;
+  const allowSizeMismatch = Boolean(options.allowSizeMismatch);
+  const pass = result.diffRatio <= maxDiffRatio && (allowSizeMismatch || !result.sizeMismatch);
   return {
     pass,
     maxDiffRatio,

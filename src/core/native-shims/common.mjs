@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 /**
  * Shared AST, attribute, event, and image helpers for clean-room native component shims.
  */
@@ -10,7 +13,7 @@ export function invokeWxAsync(session, apiName, fn, option) {
       typeof option.fail === 'function' ||
       typeof option.complete === 'function');
   try {
-    const extra = fn(option || {}) || {};
+    const extra = (typeof fn === 'function' ? fn(option || {}) : null) || {};
     const res = { errMsg: `${apiName}:ok`, ...extra };
     if (hasCallbacks) {
       queueMicrotask(() => {

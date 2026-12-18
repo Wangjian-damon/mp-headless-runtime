@@ -203,7 +203,7 @@ export async function patchBrowserDomInPlace(browserPage, { bodyHtml, styleText,
  * Captures real Chromium CSS layout geometry, image decode dimensions, and render-health signals
  * in one single Playwright evaluate round-trip.
  */
-export async function captureBrowserDomGeometry(browserPage, route = null) {
+export async function captureBrowserDomGeometry(browserPage, route = null, session = null) {
   const raw = await browserPage.evaluate(() => {
     const MAX_NODES = 4000;
     const vw = window.innerWidth || 375;
@@ -313,6 +313,8 @@ export async function captureBrowserDomGeometry(browserPage, route = null) {
       }
 
       const parentDomIdx = el.parentElement && elToIdx.has(el.parentElement) ? elToIdx.get(el.parentElement) : -1;
+      const inheritedScopeId =
+        el.getAttribute('data-sim-scope') || (parentDomIdx >= 0 ? nodes[parentDomIdx]?.scopeId ?? null : null);
       const classes =
         typeof el.className === 'string' && el.className.trim()
           ? el.className.trim().split(/\s+/).filter(Boolean)
@@ -322,7 +324,7 @@ export async function captureBrowserDomGeometry(browserPage, route = null) {
         domIdx: i,
         parentDomIdx,
         nodeId,
-        scopeId: el.getAttribute('data-sim-scope') || null,
+        scopeId: inheritedScopeId,
         id: el.id || '',
         tag,
         classes,
@@ -373,13 +375,23 @@ export async function captureBrowserDomGeometry(browserPage, route = null) {
     };
   });
 
-  // Pre-index class sets and domIdx map on the Node side for O(1) selector resolution
+  // Pre-index class sets and domIdx map on the Node side for O(1) selector resolution,
+  // expanding compact browser data-sim-node / data-sim-scope IDs back to canonical paths.
   const normRoute = route ? String(route).replace(/^\/+/, '') : raw.route ? String(raw.route).replace(/^\/+/, '') : null;
   raw.route = normRoute;
+  const toFullNode = typeof session?.__toFullSimNodeId === 'function' ? session.__toFullSimNodeId : null;
+  const toFullScope = typeof session?.__toFullSimScopeId === 'function' ? session.__toFullSimScopeId : null;
   const byDomIdx = new Map();
   for (const n of raw.nodes) {
+    if (toFullNode && n.nodeId) n.nodeId = toFullNode(n.nodeId);
+    if (toFullScope && n.scopeId) n.scopeId = toFullScope(n.scopeId);
     n._classSet = new Set(n.classes);
     byDomIdx.set(n.domIdx, n);
+  }
+  if (toFullNode && Array.isArray(raw.images)) {
+    for (const img of raw.images) {
+      if (img.nodeId) img.nodeId = toFullNode(img.nodeId);
+    }
   }
   raw._byDomIdx = byDomIdx;
   return raw;
@@ -542,7 +554,11 @@ export function installSelectorQueryGeometryBridge(session, getLatestGeometry) {
           const queuedCallbacks = [...callbacks];
           const geom = typeof getLatestGeometry === 'function' ? getLatestGeometry() : null;
           const curRoute = activeSessionRoute(session);
-          const geomMatchesRoute = Boolean(geom && (!geom.route || !curRoute || geom.route === curRoute));
+          const curEpoch = session.__renderEpoch ?? 0;
+          const geomMatchesEpoch = geom?.renderEpoch === undefined || geom.renderEpoch === curEpoch;
+          const geomMatchesRoute = Boolean(
+            geom && (!geom.route || !curRoute || geom.route === curRoute) && geomMatchesEpoch
+          );
           const requiresDomGeom = needsGeometryFields(queuedRequests);
 
           const immediate = session.executeSelectorQuery(queuedRequests, scope);

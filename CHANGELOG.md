@@ -2,6 +2,28 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.4.1] - 2026-12-18
+
+### Performance (Deep Recursive Taro / Parser Rendering & Compact Sim IDs)
+- **Fast Batched Page & Component Renderer (`src/core/shims/fast-renderer.mjs`, `src/core/shims/fast-wxml-engine.mjs`, `src/core/shims/fast-wxml-expr.mjs`, `src/core/simulator-adapter.mjs`)**:
+  - Eliminated `@mpcore/simulator`'s `O(N_nodes * N_data)` `findObjectPaths` scans, per-render `cloneNode` deep copies, and `O(C^2)` full-page restart loops triggered when nested components call `setData()` inside `attached()`.
+  - Added a zero-`eval` cached WXML expression compiler/evaluator (8,192-entry LRU AST cache, linear `O(N)` mustache scanner, safe WXS registry) and per-artifact cached WXML/include/import/WXS graph.
+  - Batched `attached()` / `detached()` / `relations` / `ready()` lifecycle convergence and macrotask `requestRender` coalescing, reducing 110-component deep Taro parser launches from 10s–90s to ~120ms and steady-state renders from 1s–3s to ~15–25ms.
+- **Compact `data-sim-node` / `data-sim-scope` IDs & Lazy WXML Serialization (`src/core/shims/sim-id-registry.mjs`, `src/providers/browser-visual.mjs`, `src/providers/visual/dom-geometry-bridge.mjs`, `src/mcp/snapshot.mjs`)**:
+  - Replaced multi-kilobyte nested path attributes in serialized WXML and Chromium DOM with bidirectional `n<k>` / `s<k>` short IDs (omitting inherited `data-sim-scope` and pure structural `<block>` `data-sim-node` while preserving canonical paths in memory), shrinking deep-parser WXML by ~94.5% (1.58MB -> 87KB).
+  - Made `rendered.wxml` lazily materialized on demand and added zero-allocation `estimateRawWxmlChars` for MCP snapshots so internal renders, `waitForStable`, event dispatch, and semantic snapshots incur zero WXML serialization cost.
+- **Zero-Waste Polling & Action Fast Path (`src/providers/headless-logic.mjs`, `src/providers/browser-visual.mjs`, `src/core/shims/event-fidelity-shim.mjs`, `src/core/shims/runtime-wx-shims.mjs`)**:
+  - Switched `waitForStable` to epoch-driven checks without `renderCostMs` lower-bound throttling, removed duplicate post-tap `waitForStable` passes and redundant pre/post `bumpRenderEpoch()` invalidations, reused `assertActionable` resolved `nodeId`/`epoch`, and added `O(1)` `rendered.__nodeById` lookup.
+
+### Fixed & Hardened (P0/P1 Security, Concurrency, Gate Integrity & Runtime Fidelity)
+- **Security, Redaction & Gate/Handoff Hardening (`src/core/redaction.mjs`, `src/core/gate.mjs`, `src/core/handoff-workflow.mjs`, `src/core/shard.mjs`, `src/core/ci-export.mjs`, `src/mcp/*`)**:
+  - Extended cross-surface secret redaction across `contract.json`, MCP snapshots/`rawWxml`, and host console stdout; hardened `buildCommand` validation and redaction fuzzing.
+  - Hardened `mergeHandoffRun`, `evaluateGate`, `mergeShardRuns`, and policy gates against self-merge/forgery, partial official route coverage, `repeat=0`, asset path traversal, missing `uxAudit`, and unbound `diffReport`.
+  - Deduplicated concurrent cold `browser-visual` warm-pool launches (`session-manager.mjs`), made `resolveDeviceProfile` strictly idempotent, and fixed `hybrid` `**` globstar matching plus `uni.<api>` risk detection.
+- **Runtime, Event & Visual Fidelity (`src/core/shims/*`, `src/providers/*`, `src/core/ux-audit.mjs`, `src/core/png-diff.mjs`, `src/core/native-shims/*`)**:
+  - Hardened Chromium page-crash recovery on unchanged DOM, `SelectorQuery` post-`setData` freshness, `styleCache` dependency invalidation, WXSS projector edge cases, `PNG` `sizeMismatch`, `layoutAssert(noHorizontalOverflow)` parity, and UX audit blind spots.
+  - Added semantic snapshot reorder detection, `hidden`/`display:none` exclusion, `mp_reload` route query preservation, virtual `miniprogram_npm` fingerprinting, multi-dynamic `tap`, `longpress` `mark`/capture, form `submit` under capture, `attached()` `triggerEvent`, host `bindtap`, `MapContext`, and `theme.json` support.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added & Improved (Incremental Reload, Console Capture, WeChat Chrome & Actionable Handoff Closure)

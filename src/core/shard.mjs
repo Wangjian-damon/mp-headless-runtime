@@ -92,6 +92,34 @@ function parseCsvRows(csvText) {
   });
 }
 
+async function resolveContainedShardReadPath(absDir, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    throw new Error(`SHARD_ASSET_PATH_TRAVERSAL: ${relPath} escapes ${absDir}`);
+  }
+  const root = path.resolve(absDir);
+  const resolved = path.resolve(root, relPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error(`SHARD_ASSET_PATH_TRAVERSAL: ${relPath} escapes ${absDir}`);
+  }
+  const [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(resolved)]);
+  if (realTarget === realRoot || !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`SHARD_ASSET_PATH_TRAVERSAL: ${relPath} escapes ${absDir}`);
+  }
+  return realTarget;
+}
+
+function resolveContainedShardWritePath(absDir, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    throw new Error(`SHARD_ASSET_PATH_TRAVERSAL: ${relPath} escapes ${absDir}`);
+  }
+  const root = path.resolve(absDir);
+  const resolved = path.resolve(root, relPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error(`SHARD_ASSET_PATH_TRAVERSAL: ${relPath} escapes ${absDir}`);
+  }
+  return resolved;
+}
+
 async function readVerifiedShard(shardDir) {
   const absDir = path.resolve(shardDir);
   const seal = JSON.parse(await fs.readFile(path.join(absDir, 'seal.json'), 'utf8'));
@@ -111,7 +139,8 @@ async function readVerifiedShard(shardDir) {
 
   for (const item of evidenceIndex) {
     if (item.type === 'screenshot' || item.type === 'trace') {
-      const bytes = await fs.readFile(path.join(absDir, item.path));
+      const safePath = await resolveContainedShardReadPath(absDir, item.path);
+      const bytes = await fs.readFile(safePath);
       if (sha256(bytes) !== item.sha256) {
         throw new Error(`SHARD_ASSET_HASH_MISMATCH: ${item.path} in ${absDir}`);
       }
@@ -143,6 +172,13 @@ export async function mergeShardRuns({ shardDirs, outDir, gateOptions = {} }) {
   const expectedProvider = first.manifest.provider;
   const expectedEvidenceLevel = first.manifest.evidenceLevel;
   const expectedRepeat = first.manifest.repeat;
+
+  if (typeof expectedArtifactSha !== 'string' || !expectedArtifactSha) {
+    throw new Error(`SHARD_ARTIFACT_MISMATCH: missing artifact SHA-256 in ${first.absDir}`);
+  }
+  if (!Number.isInteger(expectedRepeat) || expectedRepeat < 1) {
+    throw new Error(`SHARD_REPEAT_MISMATCH: invalid repeat=${expectedRepeat} in ${first.absDir}`);
+  }
 
   for (const s of shards) {
     if (s.manifest.artifactBefore?.sha256 !== expectedArtifactSha || s.manifest.artifactAfter?.sha256 !== expectedArtifactSha) {
@@ -227,8 +263,8 @@ export async function mergeShardRuns({ shardDirs, outDir, gateOptions = {} }) {
     for (const item of s.evidenceIndex) {
       if (item.type === 'screenshot' || item.type === 'trace') {
         if (!copiedPaths.has(item.path)) {
-          const srcAbs = path.join(s.absDir, item.path);
-          const dstAbs = path.join(mergedDir, item.path);
+          const srcAbs = await resolveContainedShardReadPath(s.absDir, item.path);
+          const dstAbs = resolveContainedShardWritePath(mergedDir, item.path);
           await fs.mkdir(path.dirname(dstAbs), { recursive: true });
           await fs.copyFile(srcAbs, dstAbs);
           copiedPaths.add(item.path);

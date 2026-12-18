@@ -30,8 +30,11 @@ export function matchOfficialRoutePattern(route, patterns = []) {
     if (normPat.includes('*')) {
       const escaped = normPat
         .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*\*/g, '.*')
-        .replace(/\*/g, '[^/]*');
+        .replace(/\/\*\*$/g, '__MP_TRAILING_GLOBSTAR__')
+        .replace(/\*\*/g, '__MP_GLOBSTAR__')
+        .replace(/\*/g, '[^/]*')
+        .replace(/__MP_TRAILING_GLOBSTAR__/g, '(?:/.*)?')
+        .replace(/__MP_GLOBSTAR__/g, '.*');
       if (new RegExp(`^${escaped}$`).test(norm)) return normPat;
     }
   }

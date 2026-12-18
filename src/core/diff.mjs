@@ -94,12 +94,14 @@ export async function computeStructuredDiff(leftDir, rightDir) {
       provider: leftManifest.provider,
       evidenceLevel: leftManifest.evidenceLevel,
       runId: leftManifest.runId,
+      artifactSha256: leftManifest.artifactBefore?.sha256 ?? null,
       totalMs: leftManifest.timings.totalMs
     },
     right: {
       provider: rightManifest.provider,
       evidenceLevel: rightManifest.evidenceLevel,
       runId: rightManifest.runId,
+      artifactSha256: rightManifest.artifactBefore?.sha256 ?? null,
       totalMs: rightManifest.timings.totalMs
     },
     summary: {
