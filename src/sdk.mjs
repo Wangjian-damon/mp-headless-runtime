@@ -38,6 +38,12 @@ import {
   formatStickyPrComment,
   upsertGitHubPrComment
 } from './core/pr-comment.mjs';
+import {
+  computeStructuredDiff,
+  comparePngBuffersNode,
+  formatParityScorecardMarkdown,
+  renderParityDashboardHtml
+} from './core/diff.mjs';
 
 export {
   defineConfig,
@@ -88,7 +94,11 @@ export {
   PR_COMMENT_MARKER_PREFIX,
   buildStickyPrMarker,
   formatStickyPrComment,
-  upsertGitHubPrComment
+  upsertGitHubPrComment,
+  computeStructuredDiff,
+  comparePngBuffersNode,
+  formatParityScorecardMarkdown,
+  renderParityDashboardHtml
 };
 
 /**

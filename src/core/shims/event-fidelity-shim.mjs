@@ -170,12 +170,17 @@ function resolveScopeMethodOptional(session, currentPage, scopeId, methodName) {
   const method = instance[methodName];
   if (typeof method !== 'function') return null;
   return (event) => {
+    const prevInteraction = instance.__lastInteractionEvent__;
     instance.__lastInteractionEvent__ = {
       currentTarget: event?.currentTarget,
       mark: event?.mark,
       target: event?.target
     };
-    return method.call(instance, event);
+    try {
+      return method.call(instance, event);
+    } finally {
+      instance.__lastInteractionEvent__ = prevInteraction;
+    }
   };
 }
 
@@ -577,12 +582,57 @@ function buildNativeEventPayload(targetNode, originNode, eventName, event, mark)
   };
 }
 
-function collectSimpleFormFieldValues(formNode) {
+function hasFormFieldBehavior(definition, visited = new Set()) {
+  if (!definition || typeof definition !== 'object' || visited.has(definition)) return false;
+  visited.add(definition);
+  const behaviors = definition.behaviors;
+  if (!Array.isArray(behaviors)) return false;
+  return behaviors.some(
+    (b) =>
+      b === 'wx://form-field' ||
+      b === 'uni://form-field' ||
+      (b && typeof b === 'object' && hasFormFieldBehavior(b, visited))
+  );
+}
+
+function formContainsCustomFormField(formNode, session) {
+  if (!formNode || !(session?.componentCache instanceof Map)) return false;
+  const stack = [...(formNode.children || [])];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    const scopeId = cur.attribs?.['data-sim-component'] ? cur.attribs?.['data-sim-scope'] : null;
+    if (scopeId) {
+      const inst = session.componentCache.get(scopeId);
+      if (inst && hasFormFieldBehavior(inst.__definition__)) return true;
+    }
+    if (Array.isArray(cur.children)) {
+      for (let i = 0; i < cur.children.length; i += 1) stack.push(cur.children[i]);
+    }
+  }
+  return false;
+}
+
+function collectSimpleFormFieldValues(formNode, session = null) {
   const values = {};
   const visit = (node) => {
     if (!node || typeof node !== 'object') return;
     if (node.type === 'tag') {
       const attrs = node.attribs || {};
+      if (attrs['data-sim-component'] && attrs['data-sim-scope'] && session?.componentCache instanceof Map) {
+        const inst = session.componentCache.get(attrs['data-sim-scope']);
+        if (inst && hasFormFieldBehavior(inst.__definition__)) {
+          const compName = String(attrs.name ?? inst.properties?.name ?? inst.data?.name ?? '').trim();
+          if (compName) {
+            const compVal =
+              inst.data && Object.hasOwn(inst.data, 'value')
+                ? inst.data.value
+                : inst.properties?.value ?? '';
+            values[compName] = compVal;
+          }
+          return;
+        }
+      }
       const fieldName = typeof attrs.name === 'string' ? attrs.name.trim() : '';
       if (fieldName) {
         const tag = String(node.name || '').toLowerCase();
@@ -631,6 +681,56 @@ function collectSimpleFormFieldValues(formNode) {
   return values;
 }
 
+function resetCustomFormFields(formNode, session) {
+  if (!formNode || !(session?.componentCache instanceof Map)) return;
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    const attrs = node.attribs || {};
+    if (attrs['data-sim-component'] && attrs['data-sim-scope']) {
+      const inst = session.componentCache.get(attrs['data-sim-scope']);
+      if (inst && hasFormFieldBehavior(inst.__definition__) && typeof inst.setData === 'function') {
+        const curVal = inst.data?.value ?? inst.properties?.value;
+        const resetVal =
+          typeof curVal === 'boolean' ? false : typeof curVal === 'number' ? 0 : Array.isArray(curVal) ? [] : '';
+        inst.setData({ value: resetVal });
+        return;
+      }
+    }
+    for (const child of node.children || []) visit(child);
+  };
+  visit(formNode);
+}
+
+function applyNativeModelBinding(session, currentPage, currentNode, eventName, event) {
+  const bindings = currentNode?.__mpModelBindings;
+  if (!bindings || (eventName !== 'input' && eventName !== 'change')) return false;
+  if (!event?.detail || !Object.hasOwn(event.detail, 'value')) return false;
+  const tag = String(currentNode.name || '').toLowerCase();
+  const propName =
+    tag === 'switch'
+      ? bindings.checked
+        ? 'checked'
+        : bindings.value
+        ? 'value'
+        : null
+      : bindings.value
+      ? 'value'
+      : bindings.checked
+      ? 'checked'
+      : null;
+  if (!propName) return false;
+  const expr = bindings[propName];
+  if (!expr) return false;
+  const pageScopeId = pageScopeIdOf(currentPage);
+  const nodeScopeId = currentNode.attribs?.['data-sim-scope'] || pageScopeId;
+  const owner = nodeScopeId === pageScopeId ? currentPage : session.componentCache?.get(nodeScopeId);
+  if (owner && typeof owner.setData === 'function') {
+    owner.setData({ [expr]: event.detail.value });
+    return true;
+  }
+  return false;
+}
+
 function triggerFormActionIfPresent(session, currentPage, chainFromTargetToRoot, bubbleStoppedAtIdx, collectedMark) {
   const buttonIdx = chainFromTargetToRoot.findIndex((n) => n?.name === 'button');
   if (buttonIdx === -1) return false;
@@ -641,13 +741,16 @@ function triggerFormActionIfPresent(session, currentPage, chainFromTargetToRoot,
   if (formIdx === -1) return false;
   if (bubbleStoppedAtIdx !== -1 && bubbleStoppedAtIdx < formIdx) return false;
   const formNode = chainFromTargetToRoot[formIdx];
+  if (formType === 'reset') {
+    resetCustomFormFields(formNode, session);
+  }
   const pageScopeId = pageScopeIdOf(currentPage);
   const formScopeId = formNode.attribs?.['data-sim-scope'] || pageScopeId;
   const phases = resolveWechatEventPhases(formNode.attribs, formType);
   const method = phases?.bubble?.method || phases?.mutBubble?.method;
   const call = resolveScopeMethodOptional(session, currentPage, formScopeId, method);
-  if (!call) return false;
-  const detail = formType === 'submit' ? { value: collectSimpleFormFieldValues(formNode) } : {};
+  if (!call) return formType === 'reset';
+  const detail = formType === 'submit' ? { value: collectSimpleFormFieldValues(formNode, session) } : {};
   const payload = buildNativeEventPayload(formNode, formNode, formType, { detail }, collectedMark);
   call(payload);
   return true;
@@ -721,14 +824,58 @@ export function installSessionEventDispatchFidelity(session) {
         ? { mark: collectedMark }
         : event;
 
+    const runOrigDispatchScoped = () => {
+      const savedInteractions = [];
+      if (session.componentCache instanceof Map) {
+        const seenInsts = new Set();
+        for (const anc of chain) {
+          const sid = anc?.attribs?.['data-sim-scope'];
+          if (!sid) continue;
+          const inst = session.componentCache.get(sid);
+          if (inst && !seenInsts.has(inst)) {
+            seenInsts.add(inst);
+            savedInteractions.push([inst, inst.__lastInteractionEvent__]);
+          }
+        }
+      }
+      try {
+        return origDispatch(node, eventName, enrichedEvent, onHandlerResult);
+      } finally {
+        for (let i = 0; i < savedInteractions.length; i += 1) {
+          const [inst, prev] = savedInteractions[i];
+          if (prev === undefined) {
+            delete inst.__lastInteractionEvent__;
+          } else {
+            inst.__lastInteractionEvent__ = prev;
+          }
+        }
+      }
+    };
+
+    const modelSynced = applyNativeModelBinding(session, currentPage, currentNode, eventName, enrichedEvent);
+
     if (!BUBBLING_NATIVE_EVENTS.has(eventName)) {
-      return origDispatch(node, eventName, enrichedEvent, onHandlerResult);
+      const origHandled = runOrigDispatchScoped();
+      return origHandled || modelSynced;
     }
 
-    const { needsEnhanced, entries } = inspectEventAncestorChain(session, currentPage, chain, eventName);
+    const { needsEnhanced: baseEnhanced, entries } = inspectEventAncestorChain(session, currentPage, chain, eventName);
+    let needsEnhanced = baseEnhanced;
+    if (!needsEnhanced && eventName === 'tap') {
+      const btnIdx = chain.findIndex((n) => n?.name === 'button');
+      if (btnIdx !== -1) {
+        const ft = String(chain[btnIdx].attribs?.['form-type'] || '').trim().toLowerCase();
+        if (ft === 'submit' || ft === 'reset') {
+          const formNode = chain.slice(btnIdx + 1).find((n) => n?.name === 'form');
+          if (formNode && formContainsCustomFormField(formNode, session)) {
+            needsEnhanced = true;
+          }
+        }
+      }
+    }
     if (!needsEnhanced) {
       if (event && typeof event === 'object') event.__mpCheckedEnhanced = true;
-      return origDispatch(node, eventName, enrichedEvent, onHandlerResult);
+      return runOrigDispatchScoped();
     }
 
     // Disabled <button> ancestor swallows taps cleanly

@@ -154,8 +154,16 @@ export async function startMcpStdioServer({
       if (offset > 0) rawBuf = rawBuf.subarray(offset);
       if (rawBuf.length === 0) break;
 
-      // Detect Content-Length header framing (LSP / legacy MCP clients)
-      if (rawBuf.subarray(0, 15).toString('ascii').toLowerCase().startsWith('content-length:')) {
+      // Detect LSP / legacy MCP header framing regardless of header order (e.g. Content-Type before Content-Length)
+      const firstByte = rawBuf[0];
+      const looksLikeJsonStart = firstByte === 0x7b /* '{' */ || firstByte === 0x5b /* '[' */;
+      const headProbe = looksLikeJsonStart ? '' : rawBuf.subarray(0, Math.min(rawBuf.length, 64)).toString('ascii');
+      const isLspHeader =
+        !looksLikeJsonStart &&
+        (/^[A-Za-z][A-Za-z0-9-]*:\s*/.test(headProbe) ||
+          (rawBuf.indexOf(0x0a) === -1 && /^[A-Za-z][A-Za-z0-9-]*$/.test(headProbe)));
+
+      if (isLspHeader) {
         const sepIdx = rawBuf.indexOf('\r\n\r\n');
         if (sepIdx === -1) {
           if (rawBuf.length > maxFrameBytes) {
@@ -165,7 +173,7 @@ export async function startMcpStdioServer({
           break; // wait for complete header
         }
         const headerStr = rawBuf.subarray(0, sepIdx).toString('ascii');
-        const m = /content-length:\s*(\d+)/i.exec(headerStr);
+        const m = /(?:^|\r\n)content-length:\s*(\d+)\s*(?:\r\n|$)/i.exec(headerStr);
         if (!m) {
           rawBuf = rawBuf.subarray(sepIdx + 4);
           continue;

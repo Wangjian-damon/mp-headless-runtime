@@ -136,9 +136,33 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
           height: Math.round(r.height * 10) / 10
         };
       }
+      const hiddenAncestorCache = new WeakMap();
+      function hasHiddenAncestor(el) {
+        let cur = el.parentElement;
+        const chain = [];
+        let hidden = false;
+        while (cur && cur !== document.documentElement) {
+          if (hiddenAncestorCache.has(cur)) {
+            hidden = hiddenAncestorCache.get(cur);
+            break;
+          }
+          chain.push(cur);
+          const pCs = window.getComputedStyle(cur);
+          if (pCs.display === 'none' || Number(pCs.opacity) === 0) {
+            hidden = true;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        for (const node of chain) {
+          hiddenAncestorCache.set(node, hidden);
+        }
+        return hidden;
+      }
       function isHiddenByStyleOrAttr(el, cs) {
         if (el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')) return true;
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return true;
+        if (hasHiddenAncestor(el)) return true;
         return false;
       }
       function isVisible(el, cs, r) {

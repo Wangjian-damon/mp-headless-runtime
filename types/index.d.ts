@@ -658,3 +658,84 @@ export function upsertGitHubPrComment(opts: {
   prNumber: number;
   marker: string;
 }>;
+
+export interface PngPixelDiffResult {
+  pass: boolean;
+  identicalBytes: boolean;
+  sizeMismatch: boolean;
+  leftSize: { width: number; height: number } | null;
+  rightSize: { width: number; height: number } | null;
+  diffPixels: number | null;
+  totalPixels: number | null;
+  diffRatio: number | null;
+  similarityPct: number | null;
+}
+
+export interface ParityScorecard {
+  grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'BLOCKED' | 'N/A';
+  overallParityPct: number | null;
+  logicParityPct: number | null;
+  visualParityPct: number | null;
+  comparableCases: number;
+  divergedCases: number;
+  uxParity: {
+    leftAvgScore: number | null;
+    rightAvgScore: number | null;
+    uxScoreDelta: number | null;
+    sharedRules: string[];
+    leftOnlyRules: string[];
+    rightOnlyRules: string[];
+    ruleJaccardPct: number | null;
+    ruleRecallPct: number | null;
+  };
+  screenshotParity: {
+    comparedCount: number;
+    matchedCount: number;
+    sizeMismatchCount: number;
+    avgPixelSimilarityPct: number | null;
+    pairs: Array<Record<string, any>>;
+  };
+  ecosystemMatrix?: Array<Record<string, any>>;
+}
+
+export interface StructuredDiffReport {
+  status: 'MATCH' | 'DIVERGED' | 'PARTIAL_CAPABILITY_DIFF' | 'BOTH_FAILED' | 'BLOCKED';
+  left: Record<string, any>;
+  right: Record<string, any>;
+  summary: {
+    total: number;
+    match: number;
+    bothFailed: number;
+    blocked: number;
+    logicDiff: number;
+    visualDiff: number;
+    capabilityDiff: number;
+    speedupRatio: number | null;
+  };
+  parityScorecard: ParityScorecard;
+  comparisons: Array<Record<string, any>>;
+}
+
+export function comparePngBuffersNode(
+  bufA: Buffer,
+  bufB: Buffer,
+  options?: { channelTolerance?: number; maxDiffRatio?: number }
+): PngPixelDiffResult;
+
+export function computeStructuredDiff(
+  leftDir: string,
+  rightDir: string,
+  options?: {
+    compareScreenshots?: boolean;
+    channelTolerance?: number;
+    maxPixelDiffRatio?: number;
+    ecosystemMatrix?: Array<Record<string, any>>;
+  }
+): Promise<StructuredDiffReport>;
+
+export function formatParityScorecardMarkdown(diffReport: StructuredDiffReport): string;
+
+export function renderParityDashboardHtml(
+  diffReport: StructuredDiffReport,
+  options?: { title?: string }
+): string;

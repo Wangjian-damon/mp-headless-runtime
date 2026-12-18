@@ -168,7 +168,7 @@ function annotateParsedTag(node) {
     node._wxElifAst = compileWxmlExpression(attribs['wx:elif']);
   }
   if (attribs['wx:for'] != null) {
-    node._wxForAst = compileWxmlExpression(attribs['wx:for']);
+    node._wxForPlan = compileInterpolationPlan(attribs['wx:for']);
   }
 }
 
@@ -368,44 +368,305 @@ export function parseWxmlTemplateDocument(source) {
 // ============================================================================
 
 
+export const WXS_LOAD_TIMEOUT_MS = 500;
+export const WXS_CALL_TIMEOUT_MS = 250;
+
+function makeWxsFatalError(message, code = 'MP_WXS_SECURITY_ERROR', cause = null) {
+  const err = new Error(message);
+  err.code = code;
+  err.fatalWxsError = true;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function classifyWxsVmError(err, phase = 'execution') {
+  if (err?.fatalWxsError) return err;
+  const msg = String(err?.message || err || '');
+  if (/timed out/i.test(msg)) {
+    return makeWxsFatalError(`WXS ${phase} timed out: ${msg}`, 'MP_WXS_TIMEOUT_ERROR', err);
+  }
+  if (/Code generation from strings disallowed/i.test(msg) || /Wasm code generation disallowed/i.test(msg)) {
+    return makeWxsFatalError(`WXS sandbox security violation (${phase}): ${msg}`, 'MP_WXS_SECURITY_ERROR', err);
+  }
+  return err;
+}
+
+function resolveProjectContainedPath(projectRoot, ownerFilePath, src, kind) {
+  const resolved = src.startsWith('/')
+    ? path.resolve(projectRoot, src.slice(1))
+    : path.resolve(path.dirname(ownerFilePath), src);
+  if (projectRoot) {
+    const rootAbs = path.resolve(projectRoot);
+    const rel = path.relative(rootAbs, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw makeWxsFatalError(
+        `WXS/WXML ${kind} path escapes project root: ${String(src)}`,
+        'MP_WXS_SECURITY_ERROR'
+      );
+    }
+  }
+  return resolved;
+}
+
+const WXS_VM_BOOTSTRAP_SOURCE = `
+(function(hostRequireBridge) {
+  var __callTarget = null;
+  var __callThis = undefined;
+  var __callArgs = null;
+  var __pendingFactory = null;
+  var __pendingMod = null;
+  var __pendingOwnerPath = '';
+  var __reqOut = undefined;
+  var __vmOwned = new WeakSet();
+
+  function __cloneIntoVm(v, seen) {
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v;
+    if (typeof v === 'function') return undefined;
+    if (__vmOwned.has(v)) return v;
+    if (!seen) seen = new WeakMap();
+    if (seen.has(v)) return seen.get(v);
+    var tag = Object.prototype.toString.call(v);
+    if (tag === '[object Date]') return new Date(v.getTime());
+    if (tag === '[object RegExp]') return new RegExp(v.source, v.flags);
+    if (Array.isArray(v)) {
+      var arr = new Array(v.length);
+      seen.set(v, arr);
+      for (var i = 0; i < v.length; i += 1) {
+        arr[i] = __cloneIntoVm(v[i], seen);
+      }
+      return arr;
+    }
+    var obj = {};
+    seen.set(v, obj);
+    var keys = Object.keys(v);
+    for (var j = 0; j < keys.length; j += 1) {
+      var k = keys[j];
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      obj[k] = __cloneIntoVm(v[k], seen);
+    }
+    return obj;
+  }
+
+  function __getDate() {
+    return Reflect.construct(Date, arguments);
+  }
+
+  function __getRegExp() {
+    return Reflect.construct(RegExp, arguments);
+  }
+
+  function __markVmOwned(v, seen) {
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return;
+    if (!seen) seen = new WeakSet();
+    if (seen.has(v)) return;
+    seen.add(v);
+    __vmOwned.add(v);
+    if (typeof v === 'object') {
+      var keys = Object.keys(v);
+      for (var i = 0; i < keys.length; i += 1) {
+        __markVmOwned(v[keys[i]], seen);
+      }
+    }
+  }
+
+  function __createModule() {
+    var mod = { exports: {} };
+    __vmOwned.add(mod);
+    __vmOwned.add(mod.exports);
+    return mod;
+  }
+
+  function __makeRequire(ownerPath) {
+    return function require(request) {
+      if (typeof request !== 'string') {
+        throw new Error('WXS require must reference a relative .wxs file: ' + String(request));
+      }
+      var prevOut = __reqOut;
+      __reqOut = undefined;
+      var errMsg = hostRequireBridge(ownerPath, request);
+      var loaded = __reqOut;
+      __reqOut = prevOut;
+      if (errMsg !== null) {
+        throw new Error(String(errMsg));
+      }
+      return loaded;
+    };
+  }
+
+  function __runPendingModule() {
+    var factory = __pendingFactory;
+    var mod = __pendingMod;
+    var ownerPath = __pendingOwnerPath;
+    __pendingFactory = null;
+    __pendingMod = null;
+    __pendingOwnerPath = '';
+    if (typeof factory !== 'function' || !mod) return undefined;
+    var req = __makeRequire(ownerPath);
+    factory(mod, mod.exports, req, __getDate, __getRegExp);
+    __markVmOwned(mod.exports);
+    return mod.exports;
+  }
+
+  function __runExportedCall() {
+    var fn = __callTarget;
+    var th = __callThis;
+    var args = __callArgs;
+    __callTarget = null;
+    __callThis = undefined;
+    __callArgs = null;
+    if (typeof fn !== 'function' || !args) return undefined;
+    var cloned = new Array(args.length);
+    for (var i = 0; i < args.length; i += 1) {
+      cloned[i] = __cloneIntoVm(args[i]);
+    }
+    var safeThis = th === undefined || th === null ? undefined : (__vmOwned.has(th) ? th : __cloneIntoVm(th));
+    return fn.apply(safeThis, cloned);
+  }
+
+  Object.defineProperty(globalThis, '__mpWxsInvoke', {
+    configurable: false,
+    enumerable: false,
+    writable: false,
+    value: __runExportedCall
+  });
+  Object.defineProperty(globalThis, '__mpWxsExecModule', {
+    configurable: false,
+    enumerable: false,
+    writable: false,
+    value: __runPendingModule
+  });
+
+  return {
+    createModule: __createModule,
+    setReqOut: function(val) {
+      __reqOut = val;
+    },
+    setPendingModule: function(factory, mod, ownerPath) {
+      __pendingFactory = factory;
+      __pendingMod = mod;
+      __pendingOwnerPath = String(ownerPath || '');
+    },
+    clearPendingModule: function() {
+      __pendingFactory = null;
+      __pendingMod = null;
+      __pendingOwnerPath = '';
+    },
+    setCallState: function(fn, th, args) {
+      __callTarget = fn;
+      __callThis = th;
+      __callArgs = args;
+    },
+    clearCallState: function() {
+      __callTarget = null;
+      __callThis = undefined;
+      __callArgs = null;
+    }
+  };
+})
+`;
+
+const WXS_VM_BOOTSTRAP_SCRIPT = new vm.Script(WXS_VM_BOOTSTRAP_SOURCE, {
+  filename: 'mp-wxs-sandbox-bootstrap.js'
+});
+const WXS_VM_INVOKE_SCRIPT = new vm.Script('__mpWxsInvoke()', {
+  filename: 'mp-wxs-sandbox-invoke.js'
+});
+const WXS_VM_EXEC_MODULE_SCRIPT = new vm.Script('__mpWxsExecModule()', {
+  filename: 'mp-wxs-sandbox-exec-module.js'
+});
+
 export function clearFastWxsCache(owner) {
   wxsLoaderByOwner.get(owner)?.clear();
   wxsLoaderByOwner.delete(owner);
   wxsRevisionByOwner.set(owner, (wxsRevisionByOwner.get(owner) ?? 0) + 1);
 }
 
-function getFastWxsLoader(owner, artifactSource) {
+function getFastWxsLoader(owner, artifactSource, projectRoot) {
   let loader = wxsLoaderByOwner.get(owner);
   if (!loader) {
     const cache = new Map();
+    const vmSandbox = Object.create(null);
+    const vmCtx = vm.createContext(vmSandbox, {
+      codeGeneration: { strings: false, wasm: false }
+    });
+
+    let pendingRequireFatal = null;
+    let loadFn = null;
+    let runtime = null;
+
+    const hostRequireBridge = (ownerPath, request) => {
+      if (typeof request !== 'string' || !request.startsWith('.') || !request.endsWith('.wxs')) {
+        return `WXS require must reference a relative .wxs file: ${String(request)}`;
+      }
+      let resolved;
+      try {
+        resolved = resolveProjectContainedPath(projectRoot, ownerPath, request, 'require');
+      } catch (err) {
+        pendingRequireFatal = err;
+        return err.message;
+      }
+      try {
+        const exportsObj = loadFn(resolved);
+        runtime.setReqOut(exportsObj);
+        return null;
+      } catch (err) {
+        if (err?.fatalWxsError) {
+          pendingRequireFatal = err;
+        }
+        return String(err?.message || err);
+      }
+    };
+
+    const bootstrapFactory = WXS_VM_BOOTSTRAP_SCRIPT.runInContext(vmCtx, { timeout: WXS_LOAD_TIMEOUT_MS });
+    runtime = bootstrapFactory(hostRequireBridge);
+
+    const sandboxInvoker = (fn, receiver, args) => {
+      runtime.setCallState(fn, receiver, args);
+      try {
+        return WXS_VM_INVOKE_SCRIPT.runInContext(vmCtx, { timeout: WXS_CALL_TIMEOUT_MS });
+      } catch (err) {
+        throw classifyWxsVmError(err, 'call');
+      } finally {
+        runtime.clearCallState();
+      }
+    };
+
     const load = (filePath, inlineSource) => {
       const cached = cache.get(filePath);
       if (cached) return cached.exports;
       const source = inlineSource ?? artifactSource.readText(filePath);
       if (source == null) throw new Error(`Missing WXS module: ${filePath}`);
-      const mod = { exports: {} };
+      const mod = runtime.createModule();
       cache.set(filePath, mod);
+      pendingRequireFatal = null;
       try {
-        const script = new vm.Script(`(function(module, exports, require) { ${source}\n})`, {
-          filename: filePath
-        });
-        const ctx = vm.createContext({
-          getDate: (...args) => Reflect.construct(Date, args),
-          getRegExp: (...args) => Reflect.construct(RegExp, args)
-        });
-        script.runInContext(ctx)(mod, mod.exports, (request) => {
-          if (typeof request !== 'string' || !request.startsWith('.') || !request.endsWith('.wxs')) {
-            throw new Error(`WXS require must reference a relative .wxs file: ${String(request)}`);
-          }
-          return load(path.resolve(path.dirname(filePath), request));
-        });
-        registerWxsExports(mod.exports);
+        const script = new vm.Script(
+          `(function(module, exports, require, getDate, getRegExp) { ${source}\n})`,
+          { filename: filePath }
+        );
+        const factory = script.runInContext(vmCtx, { timeout: WXS_LOAD_TIMEOUT_MS });
+        runtime.setPendingModule(factory, mod, filePath);
+        WXS_VM_EXEC_MODULE_SCRIPT.runInContext(vmCtx, { timeout: WXS_LOAD_TIMEOUT_MS });
+        if (pendingRequireFatal) {
+          const fatal = pendingRequireFatal;
+          pendingRequireFatal = null;
+          throw fatal;
+        }
+        registerWxsExports(mod.exports, new Set(), sandboxInvoker);
         return mod.exports;
       } catch (err) {
         cache.delete(filePath);
-        throw err;
+        if (pendingRequireFatal) {
+          const fatal = pendingRequireFatal;
+          pendingRequireFatal = null;
+          throw fatal;
+        }
+        throw classifyWxsVmError(err, 'load');
+      } finally {
+        runtime.clearPendingModule();
       }
     };
+    loadFn = load;
     loader = { load, clear: () => cache.clear() };
     wxsLoaderByOwner.set(owner, loader);
   }
@@ -529,13 +790,11 @@ export function getCachedTemplateBundle(artifactSource, moduleLoader, filePath, 
     return parsed;
   };
 
-  const loadWxsFn = getFastWxsLoader(moduleLoader, artifactSource);
+  const loadWxsFn = getFastWxsLoader(moduleLoader, artifactSource, projectRoot);
   const loadWxsNode = (owner, node) => {
     const src = node.attribs?.src;
     if (src) {
-      const resolved = src.startsWith('/')
-        ? path.resolve(projectRoot, src.slice(1))
-        : path.resolve(path.dirname(owner), src);
+      const resolved = resolveProjectContainedPath(projectRoot, owner, src, 'wxs src');
       const rawWxs = artifactSource.readText(resolved);
       if (rawWxs != null && !depsMap.has(resolved)) depsMap.set(resolved, rawWxs);
       return loadWxsFn(resolved);
@@ -545,9 +804,7 @@ export function getCachedTemplateBundle(artifactSource, moduleLoader, filePath, 
   };
 
   const loadImport = (owner, src) => {
-    const resolved = src.startsWith('/')
-      ? path.resolve(projectRoot, src.slice(1))
-      : path.resolve(path.dirname(owner), src);
+    const resolved = resolveProjectContainedPath(projectRoot, owner, src, 'template import/include');
     const parsed = trackFile(resolved);
     return { filePath: resolved, root: parsed.root };
   };

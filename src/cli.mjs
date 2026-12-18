@@ -7,7 +7,11 @@ import { MiniProgramScreen } from './core/simulator-adapter.mjs';
 import { runContract } from './core/runner.mjs';
 import { evaluateGate } from './core/gate.mjs';
 import { generateHtmlReport } from './core/html-report.mjs';
-import { computeStructuredDiff } from './core/diff.mjs';
+import {
+  computeStructuredDiff,
+  formatParityScorecardMarkdown,
+  renderParityDashboardHtml
+} from './core/diff.mjs';
 import { generateJUnitXml, generatePrSummary, evaluatePolicyGate } from './core/ci-export.mjs';
 import { analyzeArtifactRisk, scanArtifactWxApiGaps } from './core/risk-router.mjs';
 import { startInteractiveRecorder } from './core/recorder.mjs';
@@ -992,20 +996,34 @@ async function main() {
     }
 
     if (cmd === 'diff') {
-      for (const k of ['artifact', 'contract']) {
-        if (!opts[k]) throw new Error(`missing required option --${k}`);
-      }
-      const outDir = opts.out || 'runs';
-      const leftName = opts.left || 'headless-logic';
-      const rightName = opts.right || 'official-ide';
-      const contract = JSON.parse(await fs.readFile(opts.contract, 'utf8'));
+      let leftRunDir = opts['left-run'] ? path.resolve(opts['left-run']) : null;
+      let rightRunDir = opts['right-run'] ? path.resolve(opts['right-run']) : null;
+      if (!leftRunDir || !rightRunDir) {
+        for (const k of ['artifact', 'contract']) {
+          if (!opts[k]) throw new Error(`missing required option --${k} (or provide --left-run and --right-run)`);
+        }
+        const outDir = opts.out || 'runs';
+        const leftName = opts.left || 'headless-logic';
+        const rightName = opts.right || 'official-ide';
+        const contract = JSON.parse(await fs.readFile(opts.contract, 'utf8'));
 
-      const leftRun = await runContract({ artifact: opts.artifact, contract, outDir, provider: getProvider(leftName) });
-      const rightRun = await runContract({ artifact: opts.artifact, contract, outDir, provider: getProvider(rightName) });
-      const diffReport = await computeStructuredDiff(leftRun.dir, rightRun.dir);
+        const leftRun = await runContract({ artifact: opts.artifact, contract, outDir, provider: getProvider(leftName) });
+        const rightRun = await runContract({ artifact: opts.artifact, contract, outDir, provider: getProvider(rightName) });
+        leftRunDir = leftRun.dir;
+        rightRunDir = rightRun.dir;
+      }
+      const diffReport = await computeStructuredDiff(leftRunDir, rightRunDir);
       if (opts['out-file']) {
         await fs.mkdir(path.dirname(opts['out-file']), { recursive: true });
         await fs.writeFile(opts['out-file'], stableJson(diffReport));
+      }
+      if (opts.markdown) {
+        await fs.mkdir(path.dirname(opts.markdown), { recursive: true });
+        await fs.writeFile(opts.markdown, formatParityScorecardMarkdown(diffReport), 'utf8');
+      }
+      if (opts.html) {
+        await fs.mkdir(path.dirname(opts.html), { recursive: true });
+        await fs.writeFile(opts.html, renderParityDashboardHtml(diffReport), 'utf8');
       }
       writeCliOutput(stableJson(diffReport));
       process.exitCode = diffReport.status === 'BLOCKED' ? 2 : diffReport.status === 'MATCH' || diffReport.status === 'PARTIAL_CAPABILITY_DIFF' ? 0 : 1;

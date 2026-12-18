@@ -67,6 +67,35 @@ export function createSimIdRegistry() {
     hasShortScopeId(id) {
       return typeof id === 'string' && scopeShortToFull.has(id);
     },
+    size() {
+      return {
+        nodes: nodeFullToShort.size,
+        scopes: scopeFullToShort.size
+      };
+    },
+    prune(activeNodeIds, activeScopeIds) {
+      let prunedNodes = 0;
+      let prunedScopes = 0;
+      if (activeNodeIds && typeof activeNodeIds.has === 'function') {
+        for (const [fullId, shortId] of [...nodeFullToShort.entries()]) {
+          if (!activeNodeIds.has(fullId)) {
+            nodeFullToShort.delete(fullId);
+            nodeShortToFull.delete(shortId);
+            prunedNodes += 1;
+          }
+        }
+      }
+      if (activeScopeIds && typeof activeScopeIds.has === 'function') {
+        for (const [fullId, shortId] of [...scopeFullToShort.entries()]) {
+          if (!activeScopeIds.has(fullId)) {
+            scopeFullToShort.delete(fullId);
+            scopeShortToFull.delete(shortId);
+            prunedScopes += 1;
+          }
+        }
+      }
+      return { prunedNodes, prunedScopes };
+    },
     clear() {
       nodeFullToShort.clear();
       nodeShortToFull.clear();
@@ -76,6 +105,28 @@ export function createSimIdRegistry() {
       nextScopeSeq = 1;
     }
   };
+}
+
+export function pruneSimIdRegistryForSession(
+  session,
+  activeNodeIds,
+  activeScopeIds,
+  { force = false, maxRetainedNodes = 2048, maxRetainedScopes = 512 } = {}
+) {
+  const reg = session?.__mpSimIdRegistry;
+  if (!reg || typeof reg.prune !== 'function') return { prunedNodes: 0, prunedScopes: 0 };
+  const cur = reg.size();
+  const activeN = activeNodeIds?.size ?? 0;
+  const activeS = activeScopeIds?.size ?? 0;
+  const shouldPruneNodes = force || (cur.nodes > maxRetainedNodes && cur.nodes > activeN * 2);
+  const shouldPruneScopes = force || (cur.scopes > maxRetainedScopes && cur.scopes > activeS * 2);
+  if (!shouldPruneNodes && !shouldPruneScopes) {
+    return { prunedNodes: 0, prunedScopes: 0 };
+  }
+  return reg.prune(
+    shouldPruneNodes ? activeNodeIds : null,
+    shouldPruneScopes ? activeScopeIds : null
+  );
 }
 
 export function ensureSimIdRegistry(session) {

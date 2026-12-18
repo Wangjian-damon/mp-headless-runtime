@@ -14,16 +14,6 @@
 
 import path from 'node:path';
 import {
-  createComponentInstance,
-  runComponentLifecycle,
-  runComponentObservers,
-  normalizeComponentPropertyValue,
-  hasComponentPropertyValueChanged,
-  cloneValue,
-  collectMiniProgramEventBindings,
-  resolvePluginRequest
-} from '../simulator-adapter.mjs';
-import {
   getCachedTemplateBundle,
   parseWxmlTemplateDocument,
   evalWxmlAst,
@@ -31,15 +21,28 @@ import {
   evalAttributePlan,
   evalTemplateDataPlan
 } from './fast-wxml-engine.mjs';
-import { ensureSimIdRegistry, attachLazyCompactWxml } from './sim-id-registry.mjs';
-import { patchComponentInstanceFidelity } from './event-fidelity-shim.mjs';
+import {
+  ensureSimIdRegistry,
+  attachLazyCompactWxml,
+  pruneSimIdRegistryForSession
+} from './sim-id-registry.mjs';
+import {
+  stripLeadingSlash,
+  wxsScopeData,
+  resolveComponentEntry,
+  resolveComponentGenerics,
+  createComponentScopeFast,
+  resolveComponentPropertiesFast,
+  attachComponentModelSync,
+  syncComponentPropertiesFast,
+  createFastComponentInstance,
+  flushFastPassLifecycles
+} from './fast-renderer-components.mjs';
 
-const LEADING_SLASH_RE = /^\/+/;
 const JS_FILE_RE = /\.js$/;
-const CLASS_SPLIT_RE = /\s+/;
 const DATASET_NAME_RE = /-([a-z])/g;
 const LOOP_SCOPE_ESCAPE_RE = /[^\w-]/g;
-const CAMEL_PROP_RE = /-([a-z])/g;
+const MODEL_DATA_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*$/;
 
 const STRUCTURAL_ATTRS = new Set([
   'wx:if',
@@ -51,24 +54,6 @@ const STRUCTURAL_ATTRS = new Set([
   'wx:key'
 ]);
 const EVENT_TAP_ATTRS = new Set(['bindtap', 'bind:tap', 'catchtap', 'catch:tap']);
-const RESERVED_COMPONENT_HOST_PROPS = new Set(['id', 'class', 'slot']);
-const MPCORE_COMPONENT_SCOPE_ID = '__mpcoreComponentScopeId';
-const OPPOSITE_RELATION = {
-  parent: 'child',
-  child: 'parent',
-  ancestor: 'descendant',
-  descendant: 'ancestor'
-};
-
-const configCacheBySource = new WeakMap();
-const usingCompCacheBySource = new WeakMap();
-const attachedComponentPages = new WeakSet();
-const fastInstanceLifecycle = new WeakMap(); // instance -> { attached: boolean, ready: boolean }
-const fastRelationsByInstance = new WeakMap(); // instance -> Map<key, { definition, targets }>
-
-function stripLeadingSlash(str) {
-  return String(str ?? '').replace(LEADING_SLASH_RE, '');
-}
 
 function isDatasetAttr(key) {
   return key.startsWith('data-') && !key.startsWith('data-sim-');
@@ -76,10 +61,6 @@ function isDatasetAttr(key) {
 
 function toDatasetKey(key) {
   return key.slice(5).replace(DATASET_NAME_RE, (_, ch) => ch.toUpperCase());
-}
-
-function isPrimitive(val) {
-  return val === null || (typeof val !== 'object' && typeof val !== 'function');
 }
 
 function encodeLoopCoordinate(value) {
@@ -90,6 +71,17 @@ function resolveLoopEntries(value) {
   if (Array.isArray(value)) {
     const out = new Array(value.length);
     for (let i = 0; i < value.length; i += 1) out[i] = [i, value[i]];
+    return out;
+  }
+  if (typeof value === 'string') {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) out[i] = [i, value[i]];
+    return out;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const n = Math.min(Math.floor(value), 10000);
+    const out = new Array(n);
+    for (let i = 0; i < n; i += 1) out[i] = [i, i];
     return out;
   }
   if (value !== null && typeof value === 'object') {
@@ -105,189 +97,6 @@ function resolveLoopInstanceSuffix(item, index, key, occurrences) {
   const occurrence = occurrences.get(normalized) ?? 0;
   occurrences.set(normalized, occurrence + 1);
   return `:key-${normalized}${occurrence ? `:duplicate-${occurrence}` : ''}`;
-}
-
-function wxsScopeData(scope) {
-  if (!scope.wxs) return scope.data;
-  if (scope._mergedWxsData && scope._mergedWxsDataSrc === scope.data && scope._mergedWxsRef === scope.wxs) {
-    return scope._mergedWxsData;
-  }
-  const merged = { ...scope.data, ...scope.wxs };
-  scope._mergedWxsData = merged;
-  scope._mergedWxsDataSrc = scope.data;
-  scope._mergedWxsRef = scope.wxs;
-  return merged;
-}
-
-function readComponentConfigCached(artifactSource, jsonPath) {
-  const raw = artifactSource.readText(jsonPath);
-  let cache = configCacheBySource.get(artifactSource);
-  if (!cache) {
-    cache = new Map();
-    configCacheBySource.set(artifactSource, cache);
-  }
-  const hit = cache.get(jsonPath);
-  if (hit && hit.raw === raw) return hit.parsed;
-  let parsed = {};
-  if (typeof raw === 'string' && raw) {
-    try {
-      const obj = JSON.parse(raw);
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
-    } catch {
-      parsed = {};
-    }
-  }
-  cache.set(jsonPath, { raw, parsed });
-  return parsed;
-}
-
-function resolveMiniProgramNpmComponent(ownerAbsFile, request, rootDir, hasFile) {
-  let curDir = path.dirname(ownerAbsFile);
-  const normRoot = path.resolve(rootDir);
-  for (;;) {
-    const npmBase = path.join(curDir, 'miniprogram_npm', request);
-    for (const candidate of [`${npmBase}.js`, path.join(npmBase, 'index.js')]) {
-      if (hasFile(candidate)) {
-        return path.relative(normRoot, candidate).split(path.sep).join('/').slice(0, -3);
-      }
-    }
-    if (curDir === normRoot || !curDir.startsWith(normRoot)) break;
-    const parent = path.dirname(curDir);
-    if (parent === curDir) break;
-    curDir = parent;
-  }
-  return null;
-}
-
-function resolveMiniProgramComponentPath(ownerFilePath, request, miniprogramRootPath, hasFile) {
-  const localPath = request.startsWith('/')
-    ? stripLeadingSlash(request)
-    : path.posix.normalize(path.posix.join(path.posix.dirname(ownerFilePath.replaceAll('\\', '/')), request));
-  const hasCompArtifact = (base) =>
-    hasFile(path.join(miniprogramRootPath, `${base}.js`)) ||
-    hasFile(path.join(miniprogramRootPath, `${base}.json`)) ||
-    hasFile(path.join(miniprogramRootPath, `${base}.wxml`)) ||
-    hasFile(path.join(miniprogramRootPath, `${base}.wxss`));
-
-  if (request.startsWith('/') || request.startsWith('.')) {
-    if (hasCompArtifact(localPath)) return localPath;
-    const dirIndex = path.posix.join(localPath, 'index');
-    return hasCompArtifact(dirIndex) ? dirIndex : localPath;
-  }
-  if (hasFile(path.join(miniprogramRootPath, `${localPath}.js`))) return localPath;
-  const npmResolved = resolveMiniProgramNpmComponent(
-    path.join(miniprogramRootPath, ownerFilePath),
-    request,
-    miniprogramRootPath,
-    hasFile
-  );
-  return npmResolved || localPath;
-}
-
-function resolveUsingComponentCached(context, ownerJsonPath, ownerFilePath, alias) {
-  const artifactSource = context.artifactSource;
-  const rawJson = artifactSource.readText(ownerJsonPath);
-  let bySource = usingCompCacheBySource.get(artifactSource);
-  if (!bySource) {
-    bySource = new Map();
-    usingCompCacheBySource.set(artifactSource, bySource);
-  }
-  const cacheKey = `${ownerJsonPath}\0${ownerFilePath}`;
-  let entry = bySource.get(cacheKey);
-  if (!entry || entry.rawJson !== rawJson) {
-    entry = { rawJson, aliases: new Map() };
-    bySource.set(cacheKey, entry);
-  }
-  if (entry.aliases.has(alias)) {
-    return entry.aliases.get(alias);
-  }
-  let resolved;
-  try {
-    const cfg = readComponentConfigCached(artifactSource, ownerJsonPath);
-    const using = cfg.usingComponents;
-    if (using && typeof using === 'object' && !Array.isArray(using)) {
-      const rawPath = using[alias];
-      if (typeof rawPath === 'string') {
-        const pluginHit = resolvePluginRequest(context.project.plugins, rawPath, 'publicComponent')?.resourcePath;
-        const target =
-          pluginHit ??
-          resolveMiniProgramComponentPath(
-            ownerFilePath,
-            rawPath,
-            context.project.miniprogramRootPath,
-            (candidate) => artifactSource.has(candidate)
-          );
-        resolved = stripLeadingSlash(target);
-      }
-    }
-  } catch {
-    resolved = undefined;
-  }
-  entry.aliases.set(alias, resolved);
-  return resolved;
-}
-
-function resolveComponentEntry(context, ownerJsonPath, ownerFilePath, alias, genericBasePath) {
-  const componentBasePath =
-    genericBasePath ?? resolveUsingComponentCached(context, ownerJsonPath, ownerFilePath, alias);
-  if (!componentBasePath) return null;
-  const filePath = `${componentBasePath}.js`;
-  const templatePath = `${componentBasePath}.wxml`;
-  const absoluteFilePath = path.resolve(context.project.miniprogramRootPath, filePath);
-  const absoluteTemplatePath = path.resolve(context.project.miniprogramRootPath, templatePath);
-  return {
-    definition: context.moduleLoader.executeComponentModule(absoluteFilePath, componentBasePath),
-    filePath,
-    templatePath,
-    absoluteTemplatePath
-  };
-}
-
-function resolveComponentGenerics(context, hostAttribs, ownerJsonPath, ownerFilePath, componentFilePath, ownerGenerics) {
-  const jsonPath = path.resolve(
-    context.project.miniprogramRootPath,
-    `${componentFilePath.replace(JS_FILE_RE, '')}.json`
-  );
-  const compGenerics = readComponentConfigCached(context.artifactSource, jsonPath).componentGenerics;
-  if (!compGenerics || typeof compGenerics !== 'object' || Array.isArray(compGenerics)) return undefined;
-  const resolved = new Map();
-  for (const [genericName, def] of Object.entries(compGenerics)) {
-    const selectedAlias = hostAttribs?.[`generic:${genericName}`];
-    const selectedPath = selectedAlias
-      ? ownerGenerics?.get(selectedAlias) ??
-        resolveUsingComponentCached(context, ownerJsonPath, ownerFilePath, selectedAlias)
-      : undefined;
-    if (selectedPath) {
-      resolved.set(genericName, selectedPath);
-      continue;
-    }
-    const defaultPath = def && typeof def === 'object' ? def.default : undefined;
-    if (typeof defaultPath !== 'string' || !defaultPath) continue;
-    const resolvedDefault = defaultPath.startsWith('/')
-      ? stripLeadingSlash(defaultPath)
-      : path.posix.normalize(path.posix.join(path.posix.dirname(componentFilePath), defaultPath));
-    resolved.set(genericName, stripLeadingSlash(resolvedDefault));
-  }
-  return resolved.size > 0 ? resolved : undefined;
-}
-
-function includesExportBehavior(definition, visited = new Set()) {
-  if (!definition || typeof definition !== 'object' || visited.has(definition)) return false;
-  visited.add(definition);
-  const behaviors = definition.behaviors;
-  if (!Array.isArray(behaviors)) return false;
-  return behaviors.some(
-    (b) => b === 'wx://component-export' || (b && typeof b === 'object' && includesExportBehavior(b, visited))
-  );
-}
-
-function resolveNativeComponentSelection(instance) {
-  if (!instance) return null;
-  const def = instance.__definition__;
-  if (def && includesExportBehavior(def) && typeof instance.export === 'function') {
-    return instance.export();
-  }
-  return instance;
 }
 
 function renderRichTextNodesFast(value) {
@@ -367,193 +176,6 @@ function selectConditionalChildrenFast(children, scope) {
   return selected;
 }
 
-function resolveEventBindingsMap(attribs) {
-  const eventBindings = collectMiniProgramEventBindings(attribs);
-  return { eventBindings };
-}
-
-function createComponentScopeFast(hostNode, parentScope, componentScopeId, instance, genericComponents, slots) {
-  const parentId = parentScope.getScopeId();
-  const ownerScopeId = parentId.includes('/') ? parentId : undefined;
-  const clsStr = typeof hostNode.attribs?.class === 'string' ? hostNode.attribs.class : '';
-  const classList = clsStr ? clsStr.split(CLASS_SPLIT_RE).map((s) => s.trim()).filter(Boolean) : [];
-  return {
-    alias: hostNode.name,
-    classList,
-    data: instance?.data ?? {},
-    dataOwner: instance,
-    dataset: hostNode.dataset ? { ...hostNode.dataset } : {},
-    ...resolveEventBindingsMap(hostNode.attribs),
-    getMethod: (methodName) => {
-      const m = instance?.[methodName];
-      return typeof m === 'function' ? m.bind(instance) : undefined;
-    },
-    getScopeId: () => componentScopeId,
-    genericComponents,
-    hostId: typeof hostNode.attribs?.id === 'string' ? hostNode.attribs.id : undefined,
-    hostNode,
-    id: typeof hostNode.attribs?.id === 'string' ? hostNode.attribs.id : undefined,
-    listenerScopeId: parentId,
-    ownerScopeId,
-    slots
-  };
-}
-
-function resolveComponentPropertiesFast(templateNode, scope, definition) {
-  const nextProperties = {};
-  const bindingExpressions = {};
-  const declaredProps = definition?.properties ?? {};
-  const rawAttribs = templateNode.attribs;
-  if (!rawAttribs) return { nextProperties, bindingExpressions };
-  const plans = templateNode._attrPlans;
-  const valueless = templateNode.attributeForms;
-  const source = wxsScopeData(scope);
-
-  const keys = Object.keys(rawAttribs);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (
-      key.startsWith('bind') ||
-      key.startsWith('catch') ||
-      key.startsWith('mut-bind') ||
-      key.startsWith('capture-') ||
-      key.startsWith('generic:') ||
-      key.startsWith('wx:') ||
-      RESERVED_COMPONENT_HOST_PROPS.has(key)
-    ) {
-      continue;
-    }
-    const camel = key.includes('-') ? key.replace(CAMEL_PROP_RE, (_, ch) => ch.toUpperCase()) : key;
-    const propKey = key in declaredProps || !(camel in declaredProps) ? key : camel;
-    const plan = plans?.[key];
-    if (plan?.kind === 'mustache') {
-      bindingExpressions[propKey] = plan.rawExpr;
-    }
-    if (Object.hasOwn(declaredProps, propKey) && valueless?.has(key)) {
-      nextProperties[propKey] = true;
-    } else if (plan) {
-      const val = evalAttributePlan(plan, source, true);
-      nextProperties[propKey] = plan.kind === 'mustache' ? (val ?? null) : val;
-    } else {
-      nextProperties[propKey] = rawAttribs[key];
-    }
-  }
-  return { nextProperties, bindingExpressions };
-}
-
-function syncComponentPropertiesFast(instance, definition, nextProperties, bindingExpressions, changedPageKeys) {
-  const declaredProps = definition?.properties;
-  if (!declaredProps) return;
-  const freshPageChanges = changedPageKeys.length > 0 && instance.__mpConsumedPageChanges !== changedPageKeys;
-  if (freshPageChanges) instance.__mpConsumedPageChanges = changedPageKeys;
-
-  const changedRootKeys = [];
-  const previousProperties = {};
-  const snapshots = (instance.__propertySnapshots ??= {});
-  const keys = Object.keys(nextProperties);
-
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (!Object.hasOwn(declaredProps, key)) continue;
-    const rawValue = nextProperties[key];
-    const nextValue = normalizeComponentPropertyValue(definition, key, rawValue);
-    const bindingExpr = bindingExpressions[key];
-    const bindingAffected =
-      freshPageChanges &&
-      Boolean(bindingExpr) &&
-      changedPageKeys.some(
-        (ck) => ck === bindingExpr || ck.startsWith(`${bindingExpr}.`) || ck.startsWith(`${bindingExpr}[`)
-      );
-
-    // Fast path for unchanged primitives (zero cloneValue allocation)
-    const curVal = instance.properties[key];
-    if (!bindingAffected && isPrimitive(nextValue) && Object.is(curVal, nextValue) && Object.is(snapshots[key], nextValue)) {
-      continue;
-    }
-
-    const prevSnap = snapshots[key];
-    if (hasComponentPropertyValueChanged(curVal, prevSnap, nextValue, bindingAffected)) {
-      previousProperties[key] = curVal;
-      const delivered = isPrimitive(nextValue) ? nextValue : cloneValue(nextValue);
-      instance.properties[key] = delivered;
-      snapshots[key] = isPrimitive(nextValue) ? nextValue : cloneValue(nextValue);
-      changedRootKeys.push(key);
-    }
-  }
-
-  if (changedRootKeys.length > 0) {
-    runComponentObservers(definition, instance, changedRootKeys, previousProperties);
-  }
-}
-
-function createFastComponentInstance(
-  componentScopeId,
-  context,
-  componentEntry,
-  nextProperties,
-  ownerScopeId,
-  hostNode,
-  parentScope,
-  genericComponents,
-  slots
-) {
-  const instanceOptions = {
-    definition: componentEntry.definition,
-    requestRender: (callback) => context.session.requestRender(callback)
-  };
-  const instance = createComponentInstance(instanceOptions);
-  Object.defineProperty(instance, MPCORE_COMPONENT_SCOPE_ID, {
-    configurable: true,
-    enumerable: false,
-    value: componentScopeId,
-    writable: true
-  });
-  instance.is = componentEntry.filePath.replace(JS_FILE_RE, '');
-  instance.getRelationNodes = (key) => {
-    const map = fastRelationsByInstance.get(instance);
-    return map?.get(key)?.targets ? [...map.get(key).targets] : [];
-  };
-  instance.createIntersectionObserver = (options) => context.session.createIntersectionObserver(instance, options);
-  instance.createMediaQueryObserver = () => context.session.createMediaQueryObserver(instance);
-  instance.createSelectorQuery = () => context.moduleLoader.wx.createSelectorQuery().in(instance);
-  instance.selectComponent = (selector) =>
-    resolveNativeComponentSelection(context.session.selectComponentWithin(componentScopeId, selector));
-  instance.selectAllComponents = (selector) =>
-    context.session.selectAllComponentsWithin(componentScopeId, selector).map(resolveNativeComponentSelection);
-  instance.selectOwnerComponent = () =>
-    ownerScopeId ? resolveNativeComponentSelection(context.componentCache.get(ownerScopeId)) : null;
-
-  context.componentCache.set(componentScopeId, instance);
-  context.componentScopes.set(
-    componentScopeId,
-    createComponentScopeFast(hostNode, parentScope, componentScopeId, instance, genericComponents, slots)
-  );
-  patchComponentInstanceFidelity(context.session, instance);
-  fastInstanceLifecycle.set(instance, { attached: false, ready: false });
-
-  try {
-    runComponentLifecycle(instance, 'created');
-    const propSnapshots = {};
-    for (const [k, v] of Object.entries(instance.properties)) {
-      propSnapshots[k] = isPrimitive(v) ? v : cloneValue(v);
-    }
-    instance.__propertySnapshots = propSnapshots;
-    syncComponentPropertiesFast(
-      instance,
-      instance.__definition__ ?? componentEntry.definition,
-      nextProperties,
-      {},
-      []
-    );
-    return instance;
-  } catch (err) {
-    context.componentCache.delete(componentScopeId);
-    context.componentScopes.delete(componentScopeId);
-    fastInstanceLifecycle.delete(instance);
-    throw err;
-  }
-}
-
 function materializeTagBindings(templateNode, scope, richText = false) {
   const rawAttribs = templateNode.attribs;
   const plans = templateNode._attrPlans;
@@ -562,6 +184,7 @@ function materializeTagBindings(templateNode, scope, richText = false) {
   let dataset;
   let nativeBoolMap;
   let richTextChildren = null;
+  let modelBindings = null;
   let source = null;
 
   if (rawAttribs) {
@@ -575,30 +198,36 @@ function materializeTagBindings(templateNode, scope, richText = false) {
         attribs['data-sim-tap'] = rawVal;
         continue;
       }
+      const isModelAttr = key.startsWith('model:') && key.length > 6;
+      const effectiveKey = isModelAttr ? key.slice(6) : key;
       const plan = plans?.[key];
       let resolved;
       if (plan) {
         if (source === null) source = wxsScopeData(scope);
         resolved = evalAttributePlan(plan, source, true);
+        if (isModelAttr && plan.kind === 'mustache' && MODEL_DATA_PATH_RE.test(plan.rawExpr.trim())) {
+          if (!modelBindings) modelBindings = {};
+          modelBindings[effectiveKey] = plan.rawExpr.trim();
+        }
       } else {
         resolved = rawVal;
       }
-      if (key === 'checked' || key === 'disabled') {
+      if (effectiveKey === 'checked' || effectiveKey === 'disabled') {
         if (!nativeBoolMap) nativeBoolMap = new Map();
-        nativeBoolMap.set(key, { value: resolved, valueless: Boolean(valueless?.has(key)) });
+        nativeBoolMap.set(effectiveKey, { value: resolved, valueless: Boolean(valueless?.has(key)) });
       }
-      if (richText && key === 'nodes') {
+      if (richText && effectiveKey === 'nodes') {
         richTextChildren = renderRichTextNodesFast(resolved);
       }
-      attribs[key] = resolved === undefined || resolved === null ? '' : String(resolved);
-      if (isDatasetAttr(key)) {
+      attribs[effectiveKey] = resolved === undefined || resolved === null ? '' : String(resolved);
+      if (isDatasetAttr(effectiveKey)) {
         if (!dataset) dataset = {};
-        dataset[toDatasetKey(key)] = resolved;
+        dataset[toDatasetKey(effectiveKey)] = resolved;
       }
     }
   }
 
-  return { attribs, dataset, nativeBoolMap, richTextChildren };
+  return { attribs, dataset, nativeBoolMap, richTextChildren, modelBindings };
 }
 
 function collectComponentSlotsFast(templateNode, scope, ownerJsonPath, ownerFilePath, instancePath, templateRenderState) {
@@ -824,7 +453,7 @@ function renderNodeFast(templateNode, scope, context, ownerJsonPath, ownerFilePa
   if (componentEntry) {
     const componentScopeId = `${instancePath}/${tagName}`;
     const ownerScopeId = scope.getScopeId().includes('/') ? scope.getScopeId() : undefined;
-    const { nextProperties, bindingExpressions } = resolveComponentPropertiesFast(
+    const { nextProperties, bindingExpressions, modelBindings } = resolveComponentPropertiesFast(
       templateNode,
       scope,
       componentEntry.definition
@@ -885,6 +514,7 @@ function renderNodeFast(templateNode, scope, context, ownerJsonPath, ownerFilePa
       );
     }
 
+    attachComponentModelSync(componentInstance, modelBindings);
     renderPass.seenComponentScopes.add(componentScopeId);
     const componentScope = createComponentScopeFast(
       hostNode,
@@ -947,6 +577,7 @@ function renderNodeFast(templateNode, scope, context, ownerJsonPath, ownerFilePa
     attribs: mat.attribs,
     dataset: mat.dataset,
     ...(mat.nativeBoolMap ? { nativeBooleanValues: mat.nativeBoolMap } : {}),
+    ...(mat.modelBindings ? { __mpModelBindings: mat.modelBindings } : {}),
     children: richText ? (mat.richTextChildren ?? []) : [],
     parent: null
   };
@@ -983,11 +614,11 @@ function renderNodeVariantsFast(templateNode, scope, context, ownerJsonPath, own
   }
 
   const listVal =
-    templateNode._wxForAst !== undefined
-      ? templateNode._wxForAst
-        ? evalWxmlAst(templateNode._wxForAst, wxsScopeData(scope))
-        : undefined
-      : evalWxmlExpression(forExpr, wxsScopeData(scope));
+    templateNode._wxForPlan !== undefined
+      ? evalAttributePlan(templateNode._wxForPlan, wxsScopeData(scope), true)
+      : forExpr.includes('{{')
+        ? evalWxmlExpression(forExpr, wxsScopeData(scope))
+        : forExpr;
   const items = resolveLoopEntries(listVal);
   if (items.length === 0) return [];
 
@@ -1064,113 +695,6 @@ function linkParentsAndIndex(root, nodeById) {
       }
     }
   }
-}
-
-function matchesRelationTarget(instance, key, relation, target) {
-  if (typeof relation?.target === 'function' || (relation?.target && typeof relation.target === 'object')) {
-    const behaviors = target?.__definition__?.behaviors;
-    return Array.isArray(behaviors) && behaviors.includes(relation.target);
-  }
-  const ownerPath = instance?.is || '';
-  const targetPath = target?.is || '';
-  if (!ownerPath || !targetPath) return false;
-  const resolved = key.startsWith('/')
-    ? stripLeadingSlash(key)
-    : path.posix.normalize(path.posix.join(path.posix.dirname(ownerPath), key));
-  return stripLeadingSlash(targetPath) === resolved;
-}
-
-function syncFastComponentRelations(componentCache, activeScopeIds, pageScopeId) {
-  const activeEntries = [];
-  let anyHasRelations = false;
-  for (const [scopeId, instance] of componentCache.entries()) {
-    if (activeScopeIds.has(scopeId)) {
-      activeEntries.push([scopeId, instance]);
-      if (instance?.__definition__?.relations && Object.keys(instance.__definition__.relations).length > 0) {
-        anyHasRelations = true;
-      }
-    }
-  }
-  if (!anyHasRelations) {
-    // Check if any previously linked component still needs unlinked callbacks
-    let hadPrev = false;
-    for (const [scopeId, inst] of componentCache.entries()) {
-      if (scopeId.startsWith(`${pageScopeId}/`) && fastRelationsByInstance.has(inst)) {
-        hadPrev = true;
-        break;
-      }
-    }
-    if (!hadPrev) return false;
-  }
-
-  const nextStates = new Map();
-  for (const [scopeId, instance] of componentCache.entries()) {
-    if (!scopeId.startsWith(`${pageScopeId}/`) && !activeScopeIds.has(scopeId)) continue;
-    const next = new Map();
-    nextStates.set(instance, next);
-    if (!activeScopeIds.has(scopeId)) continue;
-    const relDefs = instance?.__definition__?.relations;
-    if (!relDefs || typeof relDefs !== 'object') continue;
-    for (const [key, relation] of Object.entries(relDefs)) {
-      const upward = relation.type === 'parent' || relation.type === 'ancestor';
-      const oppType = OPPOSITE_RELATION[relation.type];
-      const candidates = activeEntries.filter(([targetScopeId, target]) => {
-        if (target === instance) return false;
-        const ancestor = upward ? targetScopeId : scopeId;
-        const descendant = upward ? scopeId : targetScopeId;
-        if (!descendant.startsWith(`${ancestor}/`)) return false;
-        if (
-          (relation.type === 'parent' || relation.type === 'child') &&
-          activeEntries.some(
-            ([between]) =>
-              between !== ancestor &&
-              between !== descendant &&
-              between.startsWith(`${ancestor}/`) &&
-              descendant.startsWith(`${between}/`)
-          )
-        ) {
-          return false;
-        }
-        const targetRels = target?.__definition__?.relations;
-        if (!targetRels) return false;
-        return (
-          matchesRelationTarget(instance, key, relation, target) &&
-          Object.entries(targetRels).some(
-            ([otherKey, other]) => other.type === oppType && matchesRelationTarget(target, otherKey, other, instance)
-          )
-        );
-      });
-      if (upward) candidates.sort(([a], [b]) => b.length - a.length);
-      next.set(key, { definition: relation, targets: candidates.map(([, t]) => t) });
-    }
-  }
-
-  let changed = false;
-  const callbacks = [];
-  for (const [instance, next] of nextStates.entries()) {
-    const prev = fastRelationsByInstance.get(instance) ?? new Map();
-    for (const [key, prevState] of prev.entries()) {
-      const nextTargets = next.get(key)?.targets ?? [];
-      for (const target of prevState.targets) {
-        if (!nextTargets.includes(target)) {
-          changed = true;
-          callbacks.push(() => prevState.definition.unlinked?.call(instance, target));
-        }
-      }
-    }
-    for (const [key, nextState] of next.entries()) {
-      const prevTargets = prev.get(key)?.targets ?? [];
-      for (const target of nextState.targets) {
-        if (!prevTargets.includes(target)) {
-          changed = true;
-          callbacks.push(() => nextState.definition.linked?.call(instance, target));
-        }
-      }
-    }
-    fastRelationsByInstance.set(instance, next);
-  }
-  for (let i = 0; i < callbacks.length; i += 1) callbacks[i]();
-  return changed;
 }
 
 /**
@@ -1283,96 +807,18 @@ export function renderFastRuntimePageTree(session) {
     linkParentsAndIndex(treeRoot, nodeById);
     session.__mpComponentRootByScope = renderPass.componentRoots;
 
-    // Handle Component()-as-Page initial created/attached lifecycle (e.g. UniApp Vue 3 pages)
-    let pageAttachedNow = false;
-    if (page.__mpComponentPageMeta && !attachedComponentPages.has(page)) {
-      attachedComponentPages.add(page);
-      pageAttachedNow = true;
-      const meta = page.__mpComponentPageMeta;
-      if (typeof meta.created === 'function') meta.created.call(page);
-      if (typeof meta.attached === 'function') meta.attached.call(page);
-    }
-
-    // Batch-flush attached() on all newly mounted components in parent-before-child order
-    const orderedScopes = [...renderPass.seenComponentScopes].sort((a, b) => a.length - b.length);
-    const newlyAttached = [];
-    for (let i = 0; i < orderedScopes.length; i += 1) {
-      const sid = orderedScopes[i];
-      const inst = session.componentCache.get(sid);
-      if (!inst) continue;
-      let lc = fastInstanceLifecycle.get(inst);
-      if (!lc) {
-        lc = { attached: false, ready: Boolean(inst.__ready__) };
-        fastInstanceLifecycle.set(inst, lc);
-      }
-      if (!lc.attached) {
-        lc.attached = true;
-        newlyAttached.push(inst);
-      }
-    }
-    for (let i = 0; i < newlyAttached.length; i += 1) {
-      runComponentLifecycle(newlyAttached[i], 'attached');
-    }
-
-    // Reconcile removed components (detached) + component relations (linked/unlinked)
-    const removed = [];
-    for (const [sid, inst] of session.componentCache.entries()) {
-      if (sid.startsWith(`${pageScopeId}/`) && !renderPass.seenComponentScopes.has(sid)) {
-        removed.push([sid, inst]);
-      }
-    }
-    for (let i = 0; i < removed.length; i += 1) {
-      const [sid, inst] = removed[i];
-      const lc = fastInstanceLifecycle.get(inst);
-      if (!lc || lc.attached) {
-        runComponentLifecycle(inst, 'detached');
-      }
-      session.componentCache.delete(sid);
-      session.componentScopes.delete(sid);
-      fastInstanceLifecycle.delete(inst);
-    }
-
-    const relationsChanged = syncFastComponentRelations(
-      session.componentCache,
-      renderPass.seenComponentScopes,
-      pageScopeId
-    );
-
-    const epochAfterAttach = session.__renderEpoch ?? 0;
-    const mutatedDuringAttach =
-      pageAttachedNow || relationsChanged || epochAfterAttach !== epochStart || removed.length > 0;
-    if (mutatedDuringAttach && passIdx < MAX_CONVERGE_PASSES - 1) {
+    const lifecycleStatus = flushFastPassLifecycles({
+      session,
+      page,
+      route,
+      pageScopeId,
+      customTabBarScope: customTabBarScopeId(route),
+      seenComponentScopes: renderPass.seenComponentScopes,
+      epochStart,
+      canConvergeFurther: passIdx < MAX_CONVERGE_PASSES - 1
+    });
+    if (lifecycleStatus === 'continue') {
       continue;
-    }
-
-    // Batch-flush ready() once page has completed initial onLoad/onShow
-    if (!page.__mpBeforeReady) {
-      const ctbScope = customTabBarScopeId(route);
-      const pendingReady = [];
-      for (let i = 0; i < orderedScopes.length; i += 1) {
-        const sid = orderedScopes[i];
-        const inst = session.componentCache.get(sid);
-        if (!inst) continue;
-        const lc = fastInstanceLifecycle.get(inst);
-        if (lc && lc.attached && !lc.ready && !inst.__ready__) {
-          lc.ready = true;
-          inst.__ready__ = true;
-          pendingReady.push([sid, inst]);
-        }
-      }
-      if (pendingReady.length > 0) {
-        const epochBeforeReady = session.__renderEpoch ?? 0;
-        for (let i = 0; i < pendingReady.length; i += 1) {
-          const [sid, inst] = pendingReady[i];
-          runComponentLifecycle(inst, 'ready');
-          if (sid !== ctbScope) {
-            inst.__definition__?.pageLifetimes?.show?.call(inst);
-          }
-        }
-        if ((session.__renderEpoch ?? 0) !== epochBeforeReady && passIdx < MAX_CONVERGE_PASSES - 1) {
-          continue;
-        }
-      }
     }
 
     break;
@@ -1391,6 +837,16 @@ export function renderFastRuntimePageTree(session) {
       }
     }
   }
+
+  const activeScopeIds = new Set(session.componentCache.keys());
+  activeScopeIds.add(pageScopeId);
+  if (Array.isArray(session.pages)) {
+    for (let i = 0; i < session.pages.length; i += 1) {
+      const p = session.pages[i];
+      if (p?.route) activeScopeIds.add(`page:${stripLeadingSlash(p.route)}`);
+    }
+  }
+  pruneSimIdRegistryForSession(session, nodeById, activeScopeIds);
 
   const rendered = {
     root: treeRoot,

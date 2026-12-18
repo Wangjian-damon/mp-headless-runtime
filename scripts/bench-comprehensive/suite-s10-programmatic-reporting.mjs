@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { runProgrammaticTests } from '../../src/core/test-runner.mjs';
 import { runContract } from '../../src/core/runner.mjs';
@@ -16,7 +17,7 @@ import { createHeadlessLogicProvider } from '../../src/providers/headless-logic.
 import { createBrowserVisualProvider } from '../../src/providers/browser-visual.mjs';
 import { writeTree, withTempDir, runBenchCase, summarizeSuite } from './helpers.mjs';
 
-const REPO_ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 export async function runSuiteS10() {
   const tSuite0 = performance.now();

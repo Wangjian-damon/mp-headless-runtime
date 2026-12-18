@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { createHeadlessLogicProvider } from '../../src/providers/headless-logic.mjs';
 import { createBrowserVisualProvider } from '../../src/providers/browser-visual.mjs';
@@ -12,7 +13,7 @@ import {
 import { parseJsonLenient } from '../../src/core/json-lenient.mjs';
 import { writeTree, withTempDir, summarizeLatency, runBenchCase, summarizeSuite } from './helpers.mjs';
 
-const REPO_ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 export async function runSuiteS2({ quick = false } = {}) {
   const tSuite0 = performance.now();

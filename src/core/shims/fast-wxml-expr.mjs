@@ -10,17 +10,21 @@ export const BLOCKED_MEMBER_KEYS = new Set(["__proto__", "constructor", "prototy
 const MAX_EXPR_CACHE_SIZE = 8192;
 const exprAstCache = new Map();
 const wxsFunctionRegistry = new WeakSet();
+const wxsSandboxInvoker = new WeakMap();
 
-export function registerWxsExports(value, visited = new Set()) {
+export function registerWxsExports(value, visited = new Set(), invoker = null) {
   if (value == null || visited.has(value) || (typeof value !== "object" && typeof value !== "function")) {
     return;
   }
   visited.add(value);
   if (typeof value === "function") {
     wxsFunctionRegistry.add(value);
+    if (typeof invoker === "function") {
+      wxsSandboxInvoker.set(value, invoker);
+    }
   }
   for (const v of Object.values(value)) {
-    registerWxsExports(v, visited);
+    registerWxsExports(v, visited, invoker);
   }
 }
 // ============================================================================
@@ -753,7 +757,11 @@ export function evalWxmlAst(node, source) {
         if (p.kind === 'spread') {
           const val = evalWxmlAst(p.arg, source);
           if (val && typeof val === 'object') {
-            Object.assign(out, val);
+            for (const [sk, sv] of Object.entries(val)) {
+              if (!BLOCKED_MEMBER_KEYS.has(sk)) {
+                out[sk] = sv;
+              }
+            }
           }
         } else if (p.kind === 'computed') {
           const k = evalWxmlAst(p.keyExpr, source);
@@ -789,17 +797,22 @@ export function evalWxmlAst(node, source) {
         fn = evalWxmlAst(node.callee, source);
       }
       if (typeof fn !== 'function' || !wxsFunctionRegistry.has(fn)) return undefined;
+      const sandboxInvoke = wxsSandboxInvoker.get(fn);
       const args = [];
       for (let i = 0; i < node.args.length; i += 1) {
         const a = node.args[i];
         if (a.type === 'Spread') {
           const iter = evalWxmlAst(a.arg, source);
           if (iter != null && typeof iter[Symbol.iterator] === 'function') {
-            for (const x of iter) args.push(safeCloneWxsArg(x));
+            for (const x of iter) args.push(sandboxInvoke ? x : safeCloneWxsArg(x));
           }
         } else {
-          args.push(safeCloneWxsArg(evalWxmlAst(a, source)));
+          const evaluatedArg = evalWxmlAst(a, source);
+          args.push(sandboxInvoke ? evaluatedArg : safeCloneWxsArg(evaluatedArg));
         }
+      }
+      if (sandboxInvoke) {
+        return sandboxInvoke(fn, receiver, args);
       }
       return Reflect.apply(fn, receiver, args);
     }

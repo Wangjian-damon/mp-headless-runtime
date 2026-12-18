@@ -4,8 +4,8 @@
 
 const WXS_CTOR_HELPER_NAME = '__mpcoreWxsCtorName';
 const WXS_CTOR_HELPER_DECL =
-  `\n;function ${WXS_CTOR_HELPER_NAME}(value){` +
-  `if(value===null||value===void 0)return value;` +
+  `\n;function ${WXS_CTOR_HELPER_NAME}(value,opt){` +
+  `if(value===null||value===void 0)return opt?void 0:value;` +
   `var kind=typeof value;` +
   `if(kind==='string')return 'String';` +
   `if(kind==='number')return 'Number';` +
@@ -118,7 +118,8 @@ const WXS_MULTI_PUNCTS = [
   '&=',
   '|=',
   '^=',
-  '?.'
+  '?.',
+  '??'
 ];
 
 function isWxsTrivia(tok) {
@@ -493,7 +494,9 @@ function findPrecedingMemberExprStart(outTokens) {
     if (tok.type === 'ident') {
       const before = prevSigIndex(outTokens, pos - 1);
       const isPropertyAfterDot =
-        before !== -1 && outTokens[before].type === 'punct' && outTokens[before].value === '.';
+        before !== -1 &&
+        outTokens[before].type === 'punct' &&
+        (outTokens[before].value === '.' || outTokens[before].value === '?.');
       if (!isPropertyAfterDot && WXS_NON_VALUE_KEYWORDS.has(tok.value)) return exprStart;
       exprStart = pos;
       if (isPropertyAfterDot) {
@@ -531,6 +534,13 @@ function findPrecedingMemberExprStart(outTokens) {
       const before = prevSigIndex(outTokens, openPos - 1);
       if (before !== -1) {
         const bTok = outTokens[before];
+        if (bTok.type === 'punct' && bTok.value === '?.') {
+          const beforeOpt = prevSigIndex(outTokens, before - 1);
+          if (beforeOpt !== -1) {
+            pos = beforeOpt;
+            continue;
+          }
+        }
         const canChain =
           (bTok.type === 'ident' && !WXS_NON_VALUE_KEYWORDS.has(bTok.value)) ||
           (bTok.type === 'punct' && (bTok.value === ']' || (bTok.value === ')' && !isControlHeaderParen(outTokens, before)))) ||
@@ -551,6 +561,161 @@ function findPrecedingMemberExprStart(outTokens) {
   }
 
   return exprStart;
+}
+
+const WXS_COMPARISON_PUNCTS = new Set(['==', '===', '!=', '!==', '<', '<=', '>', '>=']);
+
+function collectRegExpPatternStringIndices(tokens, rawStart, rawEnd, outIndices) {
+  let start = rawStart;
+  while (start < rawEnd && isWxsTrivia(tokens[start])) start += 1;
+  let end = rawEnd;
+  while (end > start && isWxsTrivia(tokens[end - 1])) end -= 1;
+  if (start >= end) return;
+
+  // Unwrap balanced outer grouping parens `(...)`
+  if (
+    tokens[start].type === 'punct' &&
+    tokens[start].value === '(' &&
+    tokens[end - 1].type === 'punct' &&
+    tokens[end - 1].value === ')'
+  ) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let k = start; k < end; k += 1) {
+      const t = tokens[k];
+      if (t.type === 'punct') {
+        if (t.value === '(') depth += 1;
+        else if (t.value === ')') {
+          depth -= 1;
+          if (depth === 0 && k < end - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+    }
+    if (wrapsAll) {
+      collectRegExpPatternStringIndices(tokens, start + 1, end - 1, outIndices);
+      return;
+    }
+  }
+
+  // Scan top-level operators to distinguish result branches from condition/comparison operands
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let ternaryQ = -1;
+  let ternaryNest = 0;
+  let ternaryColon = -1;
+  const orSplits = [];
+  let lastAndIdx = -1;
+  const plusSplits = [];
+  let hasComparison = false;
+
+  for (let k = start; k < end; k += 1) {
+    const t = tokens[k];
+    if (t.type === 'punct') {
+      if (t.value === '(') {
+        parenDepth += 1;
+        continue;
+      }
+      if (t.value === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+        continue;
+      }
+      if (t.value === '[') {
+        bracketDepth += 1;
+        continue;
+      }
+      if (t.value === ']') {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+        continue;
+      }
+      if (t.value === '{') {
+        braceDepth += 1;
+        continue;
+      }
+      if (t.value === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        continue;
+      }
+      if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) continue;
+
+      if (t.value === '?') {
+        if (ternaryQ === -1) ternaryQ = k;
+        else ternaryNest += 1;
+      } else if (t.value === ':' && ternaryQ !== -1) {
+        if (ternaryNest === 0 && ternaryColon === -1) {
+          ternaryColon = k;
+        } else if (ternaryNest > 0) {
+          ternaryNest -= 1;
+        }
+      } else if (ternaryQ === -1) {
+        if (t.value === '||' || t.value === '??') orSplits.push(k);
+        else if (t.value === '&&') lastAndIdx = k;
+        else if (t.value === '+') plusSplits.push(k);
+        else if (WXS_COMPARISON_PUNCTS.has(t.value)) hasComparison = true;
+      }
+    } else if (
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      braceDepth === 0 &&
+      ternaryQ === -1 &&
+      t.type === 'ident' &&
+      (t.value === 'in' || t.value === 'instanceof')
+    ) {
+      hasComparison = true;
+    }
+  }
+
+  // Ternary: ONLY inspect consequent & alternate (never the test condition before `?`)
+  if (ternaryQ !== -1 && ternaryColon !== -1) {
+    collectRegExpPatternStringIndices(tokens, ternaryQ + 1, ternaryColon, outIndices);
+    collectRegExpPatternStringIndices(tokens, ternaryColon + 1, end, outIndices);
+    return;
+  }
+
+  // Logical fallback (`a || '\\d+'`, `a ?? '\\d+'`)
+  if (orSplits.length > 0) {
+    let segStart = start;
+    for (const sp of orSplits) {
+      collectRegExpPatternStringIndices(tokens, segStart, sp, outIndices);
+      segStart = sp + 1;
+    }
+    collectRegExpPatternStringIndices(tokens, segStart, end, outIndices);
+    return;
+  }
+
+  // Logical guard (`cond && '\\d+'`): only the RHS yields the pattern value
+  if (lastAndIdx !== -1) {
+    collectRegExpPatternStringIndices(tokens, lastAndIdx + 1, end, outIndices);
+    return;
+  }
+
+  // String concatenation (`'^' + '\\d+' + '$'`), excluding comparison expressions
+  if (plusSplits.length > 0 && !hasComparison) {
+    let segStart = start;
+    for (const sp of plusSplits) {
+      collectRegExpPatternStringIndices(tokens, segStart, sp, outIndices);
+      segStart = sp + 1;
+    }
+    collectRegExpPatternStringIndices(tokens, segStart, end, outIndices);
+    return;
+  }
+
+  // Single string literal operand
+  if (start === end - 1 && tokens[start].type === 'string') {
+    outIndices.push(start);
+  }
+}
+
+function isPrecededByDeleteOrUpdate(outTokens, exprStart) {
+  const prevIdx = prevSigIndex(outTokens, exprStart - 1);
+  if (prevIdx === -1) return false;
+  const prev = outTokens[prevIdx];
+  if (prev.type === 'ident' && prev.value === 'delete') return true;
+  if (prev.type === 'punct' && (prev.value === '++' || prev.value === '--')) return true;
+  return false;
 }
 
 /**
@@ -586,52 +751,64 @@ export function transformWxsSemantics(source) {
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
+    let arg1End = tokens.length;
     for (let j = openIdx + 1; j < tokens.length; j += 1) {
       const t = tokens[j];
       if (t.type === 'punct') {
         if (t.value === '(') parenDepth += 1;
         else if (t.value === ')') {
-          if (parenDepth === 0) break;
+          if (parenDepth === 0) {
+            arg1End = j;
+            break;
+          }
           parenDepth -= 1;
         } else if (t.value === '[') bracketDepth += 1;
         else if (t.value === ']') bracketDepth = Math.max(0, bracketDepth - 1);
         else if (t.value === '{') braceDepth += 1;
         else if (t.value === '}') braceDepth = Math.max(0, braceDepth - 1);
         else if (t.value === ',' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          arg1End = j;
           break;
         }
-      } else if (t.type === 'string' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-        const normalized = normalizeWxsRegExpStringLiteral(t.value);
-        if (normalized !== t.value) {
-          tokens[j] = { type: 'string', value: normalized };
-          changed = true;
-        }
+      }
+    }
+    const patternStrIndices = [];
+    collectRegExpPatternStringIndices(tokens, openIdx + 1, arg1End, patternStrIndices);
+    for (const strIdx of patternStrIndices) {
+      const normalized = normalizeWxsRegExpStringLiteral(tokens[strIdx].value);
+      if (normalized !== tokens[strIdx].value) {
+        tokens[strIdx] = { type: 'string', value: normalized };
+        changed = true;
       }
     }
   }
 
-  // Pass 2: Rewrite `expr.constructor` and `expr['constructor']` reads to `__mpcoreWxsCtorName(expr)`
+  // Pass 2: Rewrite `expr.constructor`, `expr?.constructor`, and `expr['constructor']` reads to `__mpcoreWxsCtorName(expr)`
   const outTokens = [];
   let usedCtorHelper = false;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
 
-    // Match `.constructor`
-    if (tok.type === 'punct' && tok.value === '.') {
+    // Match `.constructor` or `?.constructor`
+    if (tok.type === 'punct' && (tok.value === '.' || tok.value === '?.')) {
+      const isOptional = tok.value === '?.';
       const nameIdx = nextSigIndex(tokens, i + 1);
       if (nameIdx !== -1 && tokens[nameIdx].type === 'ident' && tokens[nameIdx].value === 'constructor') {
         const afterIdx = nextSigIndex(tokens, nameIdx + 1);
         const isWrite = afterIdx !== -1 && tokens[afterIdx].type === 'punct' && WXS_ASSIGN_OPS.has(tokens[afterIdx].value);
         if (!isWrite) {
           const exprStart = findPrecedingMemberExprStart(outTokens);
-          if (exprStart !== -1) {
+          if (exprStart !== -1 && !isPrecededByDeleteOrUpdate(outTokens, exprStart)) {
             outTokens.splice(
               exprStart,
               0,
               { type: 'ident', value: WXS_CTOR_HELPER_NAME },
               { type: 'punct', value: '(' }
             );
+            if (isOptional) {
+              outTokens.push({ type: 'punct', value: ',' }, { type: 'number', value: '1' });
+            }
             outTokens.push({ type: 'punct', value: ')' });
             usedCtorHelper = true;
             changed = true;
@@ -656,7 +833,7 @@ export function transformWxsSemantics(source) {
           const isWrite = afterIdx !== -1 && tokens[afterIdx].type === 'punct' && WXS_ASSIGN_OPS.has(tokens[afterIdx].value);
           if (!isWrite) {
             const exprStart = findPrecedingMemberExprStart(outTokens);
-            if (exprStart !== -1) {
+            if (exprStart !== -1 && !isPrecededByDeleteOrUpdate(outTokens, exprStart)) {
               outTokens.splice(
                 exprStart,
                 0,

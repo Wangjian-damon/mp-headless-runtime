@@ -185,6 +185,17 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     session.__isRenderDirty = () => renderDirty || coalescedTimer !== null || Boolean(session.renderQueue?.pending);
     session.__mpFastRendererActive = true;
     session.__mpRenderExecCount = 0;
+    session.__mpFastRenderCount = 0;
+    session.__mpFastFallbackCount = 0;
+    session.__mpFastLastFallbackError = null;
+    session.__getFastRendererStats = () => ({
+      active: Boolean(session.__mpFastRendererActive),
+      renderExecCount: session.__mpRenderExecCount,
+      fastRenderCount: session.__mpFastRenderCount,
+      fallbackCount: session.__mpFastFallbackCount,
+      lastFallbackError: session.__mpFastLastFallbackError,
+      simIdRegistrySize: simIdRegistry.size()
+    });
     installSessionEventDispatchFidelity(session);
 
     // Track exact initial page lifecycle boundary (`beforeReady`) for fast-renderer's batched ready() flush
@@ -280,6 +291,9 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
           if (mutator === 'close') {
             clearCoalescedTimer();
             pendingRenderCallbacks.length = 0;
+            simIdRegistry.clear();
+          } else if (mutator === 'reLaunch') {
+            simIdRegistry.clear();
           }
           bumpRenderEpoch();
           try {
@@ -337,7 +351,17 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
         try {
           rendered = renderFastRuntimePageTree(session);
           usedFast = true;
-        } catch {
+          session.__mpFastRenderCount += 1;
+        } catch (fastErr) {
+          if (
+            fastErr?.fatalWxsError ||
+            fastErr?.code === 'MP_WXS_SECURITY_ERROR' ||
+            fastErr?.code === 'MP_WXS_TIMEOUT_ERROR'
+          ) {
+            throw fastErr;
+          }
+          session.__mpFastFallbackCount += 1;
+          session.__mpFastLastFallbackError = String(fastErr?.message || fastErr).slice(0, 300);
           // Safe automatic fallback to upstream simulator renderer on any exotic syntax edge case
           rendered = origRenderCurrentPage(...args);
           if (rendered?.root) {

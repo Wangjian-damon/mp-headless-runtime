@@ -2,6 +2,30 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.5.0] - 2026-12-18
+
+### Added (Ecosystem Fidelity, Official-IDE Parity Scorecard & Benchmark v3)
+- **WeChat Two-Way Binding (`model:value` / `model:checked`) & Custom Form Controls (`wx://form-field` / `uni://form-field`) (`src/core/shims/fast-renderer-components.mjs`, `src/core/shims/fast-renderer.mjs`, `src/core/shims/event-fidelity-shim.mjs`)**:
+  - Added full `model:prop="{{path}}"` bidirectional sync for custom components (including nested dot-path parent `setData` propagation) and handler-free native `<input>`, `<textarea>`, `<switch>`, and `<slider>` elements.
+  - Added built-in `wx://form-field` and `uni://form-field` behavior support (`name`/`value` property sync, `<form bindsubmit>` value collection, and `<form bindreset>` reset closure).
+- **Official-IDE Parity Scorecard & Zero-Dependency Pure-Node PNG Pixel Diff (`src/core/diff.mjs`, `src/cli.mjs`, `src/sdk.mjs`, `types/index.d.ts`)**:
+  - Added `comparePngBuffersNode()` (pure `node:zlib` RGBA PNG pixel comparator requiring zero Chromium/C++ addons) and upgraded `computeStructuredDiff()` with a structured `parityScorecard` (`grade`, `overallParityPct`, `logicParityPct`, `visualParityPct`, `uxParity` score delta & rule Recall/Jaccard, and `screenshotParity` pixel similarity).
+  - Exported `formatParityScorecardMarkdown()` and XSS-safe `renderParityDashboardHtml()`, and extended `mp-headless diff` with `--left-run`, `--right-run`, `--html`, and `--markdown` flags.
+- **12-Suite / 63-Case Self-Upgrade Benchmark v3 & CI Regression Guard (`scripts/bench-comprehensive.mjs`, `scripts/bench-comprehensive/suite-s11-fast-renderer-and-scale.mjs`, `scripts/bench-comprehensive/suite-s12-ecosystem-and-parity.mjs`)**:
+  - Added Suite `S11` (110+ component scale/perf ceiling, WXS VM security red-team probes, `fast-renderer` vs `@mpcore/simulator` differential equivalence, and `simIdRegistry` churn pruning/telemetry) and Suite `S12` (6-library / 3-framework real UI ecosystem compatibility matrix: Vant Weapp, TDesign MiniProgram, wot-design-uni, uView Plus, NutUI Taro, and WeUI Official + Official-IDE Parity Scorecard verification).
+  - Added `--strict-probes`, `--compare <baseline.json>`, and `--max-perf-regression-pct <N>` CI gate flags (achieving 63/63 = 100%, P0=0/P1=0/P2=0).
+
+### Security, Architecture & P2 Hardening
+- **Hardened Fast WXS VM Sandbox (`src/core/shims/fast-wxml-engine.mjs`, `src/core/shims/fast-wxml-expr.mjs`, `src/core/shims/runtime-wx-shims.mjs`)**:
+  - Isolated WXS module loading and WXML-invoked WXS calls inside a `codeGeneration: { strings: false, wasm: false }` VM context with zero host-realm object leakage (`module`, `exports`, `require`, `getDate`, `getRegExp`, and call arguments strictly isolated to VM realm), enforced `projectRoot` path containment on `require` / `<wxs src>` / `<import>` / `<include>`, and added load (500ms) & call (250ms) timeouts.
+  - Prevented `runtime-wx-shims.mjs` from silently falling back to the unsandboxed upstream renderer on fatal WXS security/timeout errors, and exposed `__getFastRendererStats()` fallback telemetry.
+- **Modular Fast-Renderer Split & Bounded Sim-ID Lifecycle (`src/core/shims/fast-renderer.mjs`, `src/core/shims/fast-renderer-components.mjs`, `src/core/shims/sim-id-registry.mjs`)**:
+  - Split component resolution, property sync, batched lifecycle convergence, and relations into `fast-renderer-components.mjs` (`fast-renderer.mjs` reduced from 1,401 to ~850 lines), added WeChat-spec `wx:for` string/number iteration and removed-component `unlinked` callbacks, and added automatic `simIdRegistry` dead-entry pruning + `reLaunch`/`close` cleanup.
+- **Cleared All Remaining P2 Fidelity & Protocol Gaps (`tests/v147-p2-and-fast-renderer-hardening.test.mjs`, `tests/v150-ecosystem-matrix-and-parity-scorecard.test.mjs`)**:
+  - Scoped `instance.__lastInteractionEvent__` in `try/finally` across both enhanced and native dispatch (`event-fidelity-shim.mjs`) to eliminate stale `event.mark` leakage across programmatic `triggerEvent`.
+  - Fixed `wxs-shim.mjs` optional chaining (`a?.b.constructor`, `a?.constructor`), `delete`/update expressions on `.constructor`, and ternary `getRegExp()` pattern-branch selection.
+  - Skipped `opacity: 0` / `display: none` ancestor subtrees in `ux-audit.mjs`, supported arbitrary LSP header ordering (`Content-Type` before `Content-Length`) in `src/mcp/server.mjs`, and upgraded `risk-router.mjs` with single-pass comment/string sanitization plus bracket, destructuring, and optional-chain native API detection.
+
 ## [1.4.1] - 2026-12-18
 
 ### Performance (Deep Recursive Taro / Parser Rendering & Compact Sim IDs)

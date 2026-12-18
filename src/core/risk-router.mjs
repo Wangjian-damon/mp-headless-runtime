@@ -41,6 +41,8 @@ export const NATIVE_WX_APIS = [
   'requestSubscribeMessage'
 ];
 
+const NATIVE_WX_API_SET = new Set(NATIVE_WX_APIS);
+
 const SKIP_BUNDLE_JS_FILES = new Set([
   'taro.js',
   'vendors.js',
@@ -53,8 +55,192 @@ const SKIP_BUNDLE_JS_FILES = new Set([
 
 const MAX_JS_GRAPH_DEPTH = 6;
 
+const NATIVE_API_ACCESS_PATTERNS = NATIVE_WX_APIS.map((api) => ({
+  api,
+  re: new RegExp(
+    `\\b(?:wx|Taro|uni)\\s*\\??\\.\\s*${api}\\b|\\b(?:wx|Taro|uni)\\s*(?:\\?\\.)?\\s*\\[\\s*['"]${api}['"]\\s*\\]`
+  )
+}));
+
+/**
+ * Single-pass lexical sanitizer for JS source:
+ * - `commentFree`: strips // and /* comments while preserving strings (for import extraction).
+ * - `scanCode`: strips comments AND non-bracketed string/template text while preserving
+ *   bracket-key string literals (`wx['api']`) and `${...}` template expressions.
+ */
+function sanitizeJsForStaticScan(jsSource) {
+  if (typeof jsSource !== 'string' || !jsSource) {
+    return { commentFree: '', scanCode: '' };
+  }
+  const len = jsSource.length;
+  let commentFree = '';
+  let scanCode = '';
+  let lastNonWs = '';
+  const tplBraceStack = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = jsSource[i];
+    const next = jsSource[i + 1];
+
+    // Single-line comment
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && jsSource[i] !== '\n') i += 1;
+      commentFree += ' ';
+      scanCode += ' ';
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(jsSource[i] === '*' && jsSource[i + 1] === '/')) i += 1;
+      if (i < len) i += 2;
+      commentFree += ' ';
+      scanCode += ' ';
+      continue;
+    }
+
+    // Single or double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      while (i < len) {
+        if (jsSource[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (jsSource[i] === quote) {
+          i += 1;
+          break;
+        }
+        if (jsSource[i] === '\n') break;
+        i += 1;
+      }
+      const lit = jsSource.slice(start, i);
+      commentFree += lit;
+      scanCode += lastNonWs === '[' ? lit : '""';
+      lastNonWs = '"';
+      continue;
+    }
+
+    // Template literal
+    if (ch === '`') {
+      const start = i;
+      i += 1;
+      let chunk = '`';
+      let scanChunk = '""';
+      while (i < len) {
+        if (jsSource[i] === '\\' && i + 1 < len) {
+          chunk += jsSource.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (jsSource[i] === '$' && jsSource[i + 1] === '{') {
+          chunk += '${';
+          scanChunk += ';(';
+          tplBraceStack.push(0);
+          i += 2;
+          break;
+        }
+        if (jsSource[i] === '`') {
+          chunk += '`';
+          i += 1;
+          break;
+        }
+        chunk += jsSource[i];
+        i += 1;
+      }
+      commentFree += chunk;
+      scanCode += scanChunk;
+      lastNonWs = tplBraceStack.length > 0 ? '(' : '"';
+      continue;
+    }
+
+    // Track braces inside template `${...}` expressions
+    if (tplBraceStack.length > 0) {
+      if (ch === '{') {
+        tplBraceStack[tplBraceStack.length - 1] += 1;
+      } else if (ch === '}') {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          commentFree += '}';
+          scanCode += ')';
+          i += 1;
+          // Resume scanning rest of template string until next `${` or closing `` ` ``
+          while (i < len) {
+            if (jsSource[i] === '\\' && i + 1 < len) {
+              commentFree += jsSource.slice(i, i + 2);
+              i += 2;
+              continue;
+            }
+            if (jsSource[i] === '$' && jsSource[i + 1] === '{') {
+              commentFree += '${';
+              scanCode += ';(';
+              tplBraceStack.push(0);
+              i += 2;
+              break;
+            }
+            if (jsSource[i] === '`') {
+              commentFree += '`';
+              i += 1;
+              break;
+            }
+            commentFree += jsSource[i];
+            i += 1;
+          }
+          lastNonWs = tplBraceStack.length > 0 ? '(' : '"';
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1] -= 1;
+      }
+    }
+
+    commentFree += ch;
+    scanCode += ch;
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
+      lastNonWs = ch;
+    }
+    i += 1;
+  }
+
+  return { commentFree, scanCode };
+}
+
+export function detectNativeApisInJs(jsSource) {
+  const { scanCode } = sanitizeJsForStaticScan(jsSource);
+  if (!scanCode) return [];
+  const found = new Set();
+
+  for (const { api, re } of NATIVE_API_ACCESS_PATTERNS) {
+    if (re.test(scanCode)) {
+      found.add(api);
+    }
+  }
+
+  // Catch destructuring from wx / Taro / uni: `const { scanCode, openLocation: fn } = wx`
+  const destructRe = /\{([^{}]{1,600})\}\s*=\s*(?:wx|Taro|uni)\b/g;
+  for (const m of scanCode.matchAll(destructRe)) {
+    const inner = m[1];
+    for (const part of inner.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith('...')) continue;
+      // Extract property key before `:` (alias) or `=` (default)
+      const keyToken = trimmed.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, '');
+      if (NATIVE_WX_API_SET.has(keyToken)) {
+        found.add(keyToken);
+      }
+    }
+  }
+
+  return [...found];
+}
+
 export function extractLocalJsImports(jsSource) {
   if (typeof jsSource !== 'string' || !jsSource) return [];
+  const { commentFree } = sanitizeJsForStaticScan(jsSource);
   const specs = new Set();
   const patterns = [
     /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
@@ -63,7 +249,7 @@ export function extractLocalJsImports(jsSource) {
     /(?:^|[;\n])\s*export\s+(?:[^'"\n;]*?\s+from\s+)['"]([^'"]+)['"]/g
   ];
   for (const re of patterns) {
-    for (const m of jsSource.matchAll(re)) {
+    for (const m of commentFree.matchAll(re)) {
       const s = String(m[1] || '').trim();
       if (s) specs.add(s);
     }
@@ -125,11 +311,9 @@ export async function analyzeArtifactRisk(artifactRoot) {
         } else if (ext === '.js') {
           scannedFiles += 1;
           const content = await fs.readFile(abs, 'utf8');
-          for (const api of NATIVE_WX_APIS) {
-            if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b|\\buni\\.${api}\\b`).test(content)) {
-              if (!nativeApis.has(api)) nativeApis.set(api, []);
-              nativeApis.get(api).push(rel);
-            }
+          for (const api of detectNativeApisInJs(content)) {
+            if (!nativeApis.has(api)) nativeApis.set(api, []);
+            nativeApis.get(api).push(rel);
           }
         } else if (ext === '.json') {
           scannedFiles += 1;
@@ -315,10 +499,8 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
     if (!js) return [];
 
     const hits = [];
-    for (const api of NATIVE_WX_APIS) {
-      if (new RegExp(`\\bwx\\.${api}\\b|\\bTaro\\.${api}\\b|\\buni\\.${api}\\b`).test(js)) {
-        hits.push({ api, file: cleanRel });
-      }
+    for (const api of detectNativeApisInJs(js)) {
+      hits.push({ api, file: cleanRel });
     }
 
     const baseDir = path.posix.dirname(cleanRel);

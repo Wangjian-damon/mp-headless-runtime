@@ -9,10 +9,13 @@
  *
  * Usage:
  *   node scripts/bench-comprehensive.mjs [--quick] [--no-write] [--suite S1,S3] [--json]
+ *                                        [--strict-probes] [--compare <baseline.json>]
+ *                                        [--max-perf-regression-pct <N>]
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { getRuntimeMetadata } from '../src/core/runtime-meta.mjs';
 import { runCleanups } from '../src/core/lifecycle.mjs';
@@ -26,12 +29,15 @@ import { runSuiteS7 } from './bench-comprehensive/suite-s7-risk-hybrid-handoff.m
 import { runSuiteS8 } from './bench-comprehensive/suite-s8-gate-mutation.mjs';
 import { runSuiteS9 } from './bench-comprehensive/suite-s9-redaction-privacy.mjs';
 import { runSuiteS10 } from './bench-comprehensive/suite-s10-programmatic-reporting.mjs';
+import { runSuiteS11 } from './bench-comprehensive/suite-s11-fast-renderer-and-scale.mjs';
+import { runSuiteS12 } from './bench-comprehensive/suite-s12-ecosystem-and-parity.mjs';
 import { memorySnapshotMb } from './bench-comprehensive/helpers.mjs';
 
 const RAW_ARGS = process.argv.slice(2);
 const QUICK = RAW_ARGS.includes('--quick');
 const NO_WRITE = RAW_ARGS.includes('--no-write');
 const JSON_ONLY = RAW_ARGS.includes('--json');
+const STRICT_PROBES = RAW_ARGS.includes('--strict-probes');
 
 let suiteFilter = null;
 const suiteFlagIdx = RAW_ARGS.indexOf('--suite');
@@ -44,7 +50,22 @@ if (suiteFlagIdx >= 0 && RAW_ARGS[suiteFlagIdx + 1]) {
   );
 }
 
-const REPORT_JSON = path.resolve(new URL('../report/comprehensive-benchmark.json', import.meta.url).pathname);
+let comparePath = null;
+const compareFlagIdx = RAW_ARGS.indexOf('--compare');
+if (compareFlagIdx >= 0 && RAW_ARGS[compareFlagIdx + 1]) {
+  comparePath = path.resolve(RAW_ARGS[compareFlagIdx + 1]);
+}
+
+let maxPerfRegressionPct = 50;
+const maxPerfFlagIdx = RAW_ARGS.indexOf('--max-perf-regression-pct');
+if (maxPerfFlagIdx >= 0 && RAW_ARGS[maxPerfFlagIdx + 1]) {
+  const parsedPct = Number(RAW_ARGS[maxPerfFlagIdx + 1]);
+  if (Number.isFinite(parsedPct) && parsedPct > 0) {
+    maxPerfRegressionPct = parsedPct;
+  }
+}
+
+const REPORT_JSON = fileURLToPath(new URL('../report/comprehensive-benchmark.json', import.meta.url));
 
 const ALL_SUITES = [
   { id: 'S1', run: runSuiteS1 },
@@ -56,8 +77,95 @@ const ALL_SUITES = [
   { id: 'S7', run: runSuiteS7 },
   { id: 'S8', run: runSuiteS8 },
   { id: 'S9', run: runSuiteS9 },
-  { id: 'S10', run: runSuiteS10 }
+  { id: 'S10', run: runSuiteS10 },
+  { id: 'S11', run: runSuiteS11 },
+  { id: 'S12', run: runSuiteS12 }
 ];
+
+function extractTrackedPerfMetrics(suites) {
+  const map = {};
+  const byId = new Map();
+  for (const s of suites || []) {
+    for (const c of s.cases || []) {
+      byId.set(c.id, c);
+    }
+  }
+  const s11 = byId.get('S1.1');
+  if (Array.isArray(s11?.metrics?.curve)) {
+    const deepest = s11.metrics.curve[s11.metrics.curve.length - 1];
+    if (deepest) {
+      if (typeof deepest.refTapMs === 'number') map['S1.1.deepRefTapMs'] = { val: deepest.refTapMs, minDelta: 20 };
+      if (typeof deepest.cssTapMs === 'number') map['S1.1.deepCssTapMs'] = { val: deepest.cssTapMs, minDelta: 20 };
+    }
+  }
+  const s11Scale = byId.get('S11.1');
+  if (s11Scale?.metrics) {
+    const m = s11Scale.metrics;
+    if (typeof m.coldOpenMs === 'number') map['S11.1.coldOpenMs'] = { val: m.coldOpenMs, minDelta: 80 };
+    if (typeof m.steadyRenderMs === 'number') map['S11.1.steadyRenderMs'] = { val: m.steadyRenderMs, minDelta: 15 };
+    if (typeof m.tapMs === 'number') map['S11.1.tapMs'] = { val: m.tapMs, minDelta: 30 };
+    if (typeof m.compactWxmlChars === 'number') {
+      map['S11.1.compactWxmlChars'] = { val: m.compactWxmlChars, minDelta: 10_000, maxPct: 25 };
+    }
+  }
+  return map;
+}
+
+function compareAgainstBaseline(currentReport, baselineReport, perfThresholdPct) {
+  const prevCases = new Map();
+  for (const s of baselineReport?.suites || []) {
+    for (const c of s.cases || []) {
+      prevCases.set(c.id, c);
+    }
+  }
+  const regressedCases = [];
+  const improvedCases = [];
+  for (const s of currentReport.suites || []) {
+    for (const c of s.cases || []) {
+      const prev = prevCases.get(c.id);
+      if (!prev) continue;
+      if (prev.pass && !c.pass) {
+        regressedCases.push({ id: c.id, kind: c.kind, severity: c.severity, summary: c.summary });
+      } else if (!prev.pass && c.pass) {
+        improvedCases.push({ id: c.id, kind: c.kind, severity: c.severity });
+      }
+    }
+  }
+
+  const prevPerf = extractTrackedPerfMetrics(baselineReport?.suites || []);
+  const curPerf = extractTrackedPerfMetrics(currentReport.suites || []);
+  const perfDeltas = {};
+  const perfRegressions = [];
+  for (const [metric, cur] of Object.entries(curPerf)) {
+    const prev = prevPerf[metric];
+    if (!prev || prev.val <= 0) continue;
+    const delta = Math.round((cur.val - prev.val) * 100) / 100;
+    const deltaPct = Math.round(((cur.val - prev.val) / prev.val) * 1000) / 10;
+    const limitPct = cur.maxPct ?? perfThresholdPct;
+    const regressed = delta > cur.minDelta && deltaPct > limitPct;
+    perfDeltas[metric] = { baseline: prev.val, current: cur.val, delta, deltaPct, regressed };
+    if (regressed) {
+      perfRegressions.push({ metric, baseline: prev.val, current: cur.val, delta, deltaPct, limitPct });
+    }
+  }
+
+  return {
+    baselineRuntime: baselineReport?.runtime || 'unknown',
+    baselineCommit: baselineReport?.commit || 'unknown',
+    baselineOverallScorePct: baselineReport?.summary?.overallScorePct ?? null,
+    currentOverallScorePct: currentReport.summary.overallScorePct,
+    scoreDeltaPct:
+      typeof baselineReport?.summary?.overallScorePct === 'number'
+        ? Math.round((currentReport.summary.overallScorePct - baselineReport.summary.overallScorePct) * 10) / 10
+        : null,
+    regressedCases,
+    improvedCases,
+    perfThresholdPct,
+    perfDeltas,
+    perfRegressions,
+    hasRegression: regressedCases.length > 0 || perfRegressions.length > 0
+  };
+}
 
 async function main() {
   const startedAt = performance.now();
@@ -144,6 +252,13 @@ async function main() {
     suites
   };
 
+  let comparison = null;
+  if (comparePath) {
+    const baselineRaw = await fs.readFile(comparePath, 'utf8');
+    comparison = compareAgainstBaseline(report, JSON.parse(baselineRaw), maxPerfRegressionPct);
+    report.comparison = comparison;
+  }
+
   if (!NO_WRITE) {
     await fs.mkdir(path.dirname(REPORT_JSON), { recursive: true });
     await fs.writeFile(REPORT_JSON, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
@@ -158,10 +273,12 @@ async function main() {
           runtime: report.runtime,
           commit: report.commit,
           mode: report.mode,
+          strictProbes: STRICT_PROBES,
           totalDurationMs: report.totalDurationMs,
           memory: report.memory,
           summary: report.summary,
           upgradeBacklog: report.upgradeBacklog,
+          ...(comparison ? { comparison } : {}),
           reportPath: NO_WRITE ? null : REPORT_JSON
         },
         null,
@@ -170,8 +287,11 @@ async function main() {
     );
   }
 
-  // Exit non-zero only if a BASELINE regression fails (probes are upgrade radar)
-  const exitCode = report.summary.baseline.failed > 0 ? 1 : 0;
+  // Exit non-zero on baseline failures, probe failures under --strict-probes, or comparison regressions
+  const failedBaseline = report.summary.baseline.failed > 0;
+  const failedStrictProbes = STRICT_PROBES && report.summary.upgradeProbes.gapsDetected > 0;
+  const failedCompare = Boolean(comparison?.hasRegression);
+  const exitCode = failedBaseline || failedStrictProbes || failedCompare ? 1 : 0;
   // Detect any lingering active handles (e.g. Chromium browsers leaked by S6.4 warm-pool race)
   const activeHandles = typeof process._getActiveHandles === 'function' ? process._getActiveHandles().length : 0;
   if (activeHandles > 2 && !JSON_ONLY) {
