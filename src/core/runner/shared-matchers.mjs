@@ -6,10 +6,312 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { sha256, stableJson, toCsv } from '../evidence.mjs';
+import { randomUUID } from 'node:crypto';
+import { sha256, stableJson, toCsv, serializeDiagnosticValue } from '../evidence.mjs';
 import { buildAiRunSummary } from '../ai-summary.mjs';
+import {
+  redactContractForEvidence,
+  redactForEvidence,
+  redactSensitiveData,
+  redactString
+} from '../redaction.mjs';
+import { resolveAffectedRoutesFromChangedFiles } from '../risk-router.mjs';
 
 export const TEARDOWN_NAV_REJECTION_RE = /navigateTo:fail\s+(?:target page was unloaded|runtime session closed)/i;
+export const MOCK_MISS_REJECTION_RE = /No request mock matched in headless runtime(?::\s*(.+))?/i;
+
+export function classifyRejectionKind(message) {
+  if (typeof message === 'string' && MOCK_MISS_REJECTION_RE.test(message)) {
+    return 'mock-miss';
+  }
+  return 'runtime';
+}
+
+export function extractMockMissUrl(message) {
+  if (typeof message !== 'string') return null;
+  const m = MOCK_MISS_REJECTION_RE.exec(message);
+  return m && m[1] ? m[1].trim() : null;
+}
+
+/**
+ * Formats any Promise rejection reason (Error, WeChat/HTTP response object, plain object,
+ * primitive) into a concise human-readable message — never falling back to "[object Object]".
+ */
+export function formatRejectionReason(reason, serialized = null) {
+  if (typeof serialized === 'object' && serialized !== null && typeof serialized.message === 'string' && serialized.message.trim()) {
+    const name = typeof serialized.name === 'string' && serialized.name.trim() ? serialized.name.trim() : 'Error';
+    return `${name}: ${serialized.message}`;
+  }
+  if (reason instanceof Error) {
+    return `${reason.name || 'Error'}: ${reason.message || ''}`.trim();
+  }
+  if (reason && typeof reason === 'object') {
+    const dataObj = reason.data && typeof reason.data === 'object' ? reason.data : null;
+    const primary =
+      (typeof dataObj?.msg === 'string' && dataObj.msg.trim()) ||
+      (typeof dataObj?.message === 'string' && dataObj.message.trim()) ||
+      (typeof dataObj?.errmsg === 'string' && dataObj.errmsg.trim()) ||
+      (typeof reason.message === 'string' && reason.message.trim()) ||
+      (typeof reason.msg === 'string' && reason.msg.trim()) ||
+      (typeof reason.errMsg === 'string' && reason.errMsg.trim()) ||
+      null;
+    const code = dataObj?.code ?? reason.code ?? reason.errCode;
+    const statusCode = reason.statusCode;
+    const url = (typeof dataObj?.url === 'string' && dataObj.url.trim()) || (typeof reason.url === 'string' && reason.url.trim()) || null;
+    if (primary) {
+      const codePrefix = code !== undefined && code !== null && code !== '' ? `[${code}] ` : '';
+      const meta = [];
+      if (statusCode !== undefined && statusCode !== null) meta.push(`statusCode=${statusCode}`);
+      if (url) meta.push(`url=${url}`);
+      return `${codePrefix}${primary}${meta.length > 0 ? ` (${meta.join(', ')})` : ''}`;
+    }
+    try {
+      const jsonStr = JSON.stringify(serialized !== null && serialized !== undefined ? serialized : reason);
+      if (jsonStr && jsonStr !== '{}') {
+        return jsonStr.length > 400 ? `${jsonStr.slice(0, 400)}…` : jsonStr;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const fallback = String(reason?.message ?? reason);
+  if (fallback === '[object Object]') {
+    try {
+      const jsonStr = JSON.stringify(serialized ?? reason);
+      if (jsonStr) return jsonStr.length > 400 ? `${jsonStr.slice(0, 400)}…` : jsonStr;
+    } catch {
+      // ignore
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Folds repeated mock-miss rejections inside a case result by normalized endpoint/message.
+ * Returns `true` if this is the first occurrence of that endpoint in the bucket.
+ */
+export function recordMockMissRejection(bucket, { message, url = null, at = null } = {}) {
+  if (!Array.isArray(bucket)) return false;
+  const keyUrl = url || extractMockMissUrl(message) || message;
+  const existing = bucket.find((item) => (item.url || item.message) === keyUrl);
+  if (existing) {
+    existing.count = (existing.count || 1) + 1;
+    if (at) existing.lastAt = at;
+    return false;
+  }
+  bucket.push({
+    kind: 'mock-miss',
+    url: url || extractMockMissUrl(message) || null,
+    message,
+    count: 1,
+    ...(at ? { firstAt: at, lastAt: at } : {})
+  });
+  return true;
+}
+
+/**
+ * Groups rejection entries by `(kind, message)` for concise MCP tool responses,
+ * sorting real runtime rejections before mock-miss noise and capping to `maxGroups`.
+ */
+export function summarizeRejectionsForMcp(list = [], { maxGroups = 10 } = {}) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const groups = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const kind = item.kind || classifyRejectionKind(item.message);
+    const msg = String(item.message || '');
+    const key = `${kind}|${msg}`;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.count += item.count || 1;
+      if (item.at) existing.at = item.at;
+    } else {
+      groups.set(key, {
+        kind,
+        message: msg,
+        count: item.count || 1,
+        ...(item.at ? { at: item.at } : {}),
+        ...(item.detail !== undefined ? { detail: item.detail } : {})
+      });
+    }
+  }
+  const sorted = [...groups.values()].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'runtime' ? -1 : 1;
+    return b.count - a.count;
+  });
+  return sorted.slice(0, maxGroups);
+}
+
+export function summarizeRunMockMissRejections(results = []) {
+  const endpointCounts = new Map();
+  let totalCount = 0;
+  let affectedCases = 0;
+  for (const r of Array.isArray(results) ? results : []) {
+    const list = Array.isArray(r?.mockMissRejections) ? r.mockMissRejections : [];
+    if (list.length > 0) affectedCases += 1;
+    for (const item of list) {
+      const key = item.url || item.message || 'unknown';
+      const count = item.count || 1;
+      totalCount += count;
+      endpointCounts.set(key, (endpointCounts.get(key) || 0) + count);
+    }
+  }
+  const endpoints = [...endpointCounts.entries()]
+    .map(([url, count]) => ({ url, count }))
+    .sort((a, b) => b.count - a.count);
+  return {
+    totalCount,
+    affectedCases,
+    uniqueEndpoints: endpoints.length,
+    endpoints: endpoints.slice(0, 50)
+  };
+}
+
+/**
+ * Shared unhandledRejection handler for both contract (`runner.mjs`) and programmatic
+ * (`test-runner.mjs`) runners: eliminates `[object Object]`, separates teardown cancel
+ * warnings, folds `mock-miss` rejections per endpoint, and preserves real business rejections.
+ */
+export function handleRunnerUnhandledRejection({
+  reason,
+  ctx = null,
+  globalEvents = [],
+  onTeardownWarning = null,
+  globalCaseId = null,
+  globalIteration = null
+}) {
+  const serialized = serializeDiagnosticValue(reason);
+  const rawMessage = formatRejectionReason(reason, serialized);
+  const kind = classifyRejectionKind(rawMessage);
+  const rawStack =
+    typeof serialized === 'object' && serialized !== null && serialized.stack
+      ? serialized.stack
+      : typeof reason?.stack === 'string'
+      ? reason.stack.split('\n').slice(0, 10).join('\n')
+      : null;
+  const safeMsg = redactString(rawMessage);
+  const safeStack = rawStack ? redactString(rawStack) : null;
+  const safeSerialized = redactSensitiveData(serialized, 0, { maxDepth: 8, maxStringLength: 1000 });
+  const isTeardownNavCancel =
+    TEARDOWN_NAV_REJECTION_RE.test(rawMessage) &&
+    (Boolean(ctx?.inTeardown) || /HeadlessSession\.close/.test(rawStack || ''));
+
+  if (ctx) {
+    const { caseResult: cr, tc, iteration, recordEvent: rec, inTeardown } = ctx;
+    if ((inTeardown && (!onTeardownWarning || TEARDOWN_NAV_REJECTION_RE.test(rawMessage) || ctx.treatAllTeardownAsWarning)) || isTeardownNavCancel) {
+      if (typeof onTeardownWarning === 'function') {
+        onTeardownWarning(ctx, { message: safeMsg, stack: safeStack });
+      }
+      return;
+    }
+    if (kind === 'mock-miss') {
+      if (!Array.isArray(cr.mockMissRejections)) cr.mockMissRejections = [];
+      const safeUrl = extractMockMissUrl(safeMsg);
+      const isFirst = recordMockMissRejection(cr.mockMissRejections, { message: safeMsg, url: safeUrl });
+      if (isFirst) {
+        rec({ caseId: tc.id, iteration, kind: 'mockMissRejection', url: safeUrl, message: safeMsg });
+      }
+      return;
+    }
+    cr.unhandledRejections.push({ kind: 'runtime', message: safeMsg, stack: safeStack, detail: safeSerialized });
+    rec({ caseId: tc.id, iteration, kind: 'unhandledRejection', message: safeMsg, stack: safeStack });
+    return;
+  }
+
+  if (isTeardownNavCancel) {
+    globalEvents.push({
+      id: randomUUID(),
+      at: new Date().toISOString(),
+      caseId: globalCaseId,
+      iteration: globalIteration,
+      kind: 'cleanupWarning',
+      source: 'teardownRejection',
+      message: safeMsg,
+      stack: safeStack
+    });
+    return;
+  }
+  if (kind === 'mock-miss') {
+    const safeUrl = extractMockMissUrl(safeMsg);
+    if (!globalEvents.some((e) => e.kind === 'mockMissRejection' && e.url === safeUrl)) {
+      globalEvents.push({
+        id: randomUUID(),
+        at: new Date().toISOString(),
+        caseId: globalCaseId,
+        iteration: globalIteration,
+        kind: 'mockMissRejection',
+        url: safeUrl,
+        message: safeMsg
+      });
+    }
+    return;
+  }
+  globalEvents.push({
+    id: randomUUID(),
+    at: new Date().toISOString(),
+    caseId: globalCaseId,
+    iteration: globalIteration,
+    kind: 'unhandledRejection',
+    message: safeMsg,
+    stack: safeStack
+  });
+}
+
+export async function resolveEffectiveRouteFilter({ artifactRoot, routeFilter = null, changedFiles = null } = {}) {
+  let effectiveRouteFilter = Array.isArray(routeFilter)
+    ? routeFilter.filter(Boolean)
+    : typeof routeFilter === 'string' && routeFilter.trim()
+    ? [routeFilter.trim()]
+    : [];
+  let changedResolution = null;
+  if (Array.isArray(changedFiles) && changedFiles.length > 0) {
+    changedResolution = await resolveAffectedRoutesFromChangedFiles(path.resolve(artifactRoot), changedFiles);
+    if (!changedResolution.globalChange) {
+      if (changedResolution.routes.length === 0) {
+        throw new Error(`--changed matched 0 declared routes in artifact (changed=${changedFiles.join(',')})`);
+      }
+      effectiveRouteFilter = [...new Set([...effectiveRouteFilter, ...changedResolution.routes])];
+    }
+  }
+  return { effectiveRouteFilter, changedResolution };
+}
+
+export function prepareRedactedEvidence({
+  contract,
+  results,
+  events,
+  assertionRows,
+  runSecretValues,
+  redaction = null,
+  manifest
+}) {
+  const redactionCfg = {
+    ...(contract?.redaction && typeof contract.redaction === 'object' ? contract.redaction : {}),
+    ...(redaction && typeof redaction === 'object' ? redaction : {})
+  };
+  const allowlist = Array.isArray(redactionCfg.allowlist) ? redactionCfg.allowlist : null;
+  const typedPlaceholders = Boolean(redactionCfg.typedPlaceholders);
+  const stats = { count: 0, paths: [] };
+  const safeContract = redactContractForEvidence(contract, {
+    extraSecretValues: runSecretValues,
+    allowlist,
+    typedPlaceholders,
+    stats
+  });
+  manifest.contractSha256 = sha256(stableJson(safeContract));
+  manifest.redactionCount = stats.count;
+  manifest.redactedPaths = stats.paths.slice(0, 100);
+  if (stats.paths.length > 100) {
+    manifest.redactedPathsTruncated = stats.paths.length - 100;
+  }
+  const redactOpts = { extraSecretValues: runSecretValues, allowlist, typedPlaceholders };
+  return {
+    safeContract,
+    safeResults: redactForEvidence(results, redactOpts),
+    safeEvents: redactForEvidence(events, redactOpts),
+    safeAssertionRows: redactForEvidence(assertionRows, redactOpts)
+  };
+}
 
 export function summarizeRunUx(results) {
   const audited = results.filter((r) => r.uxAudit && typeof r.uxAudit.score === 'number');

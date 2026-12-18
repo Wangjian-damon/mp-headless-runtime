@@ -154,6 +154,11 @@ export interface PresetConfig {
   beforeSteps?: ContractStep[];
 }
 
+export interface RedactionConfig {
+  allowlist?: string[];
+  typedPlaceholders?: boolean;
+}
+
 export interface Contract {
   schemaVersion: 1 | 2;
   name?: string;
@@ -164,6 +169,7 @@ export interface Contract {
   sharedMocks?: MocksConfig;
   beforeSteps?: ContractStep[];
   presets?: Record<string, PresetConfig>;
+  redaction?: RedactionConfig;
   strictMocks?: boolean;
   enforceRiskRouting?: boolean;
   cases: ContractCase[];
@@ -196,6 +202,9 @@ export interface ProjectConfig {
   requestCodec?: RequestCodec;
   ac?: string | string[];
   case?: string | string[];
+  routeFilter?: string | string[];
+  changedFiles?: string | string[];
+  redaction?: RedactionConfig;
   sharedStorage?: Record<string, unknown>;
   sharedMocks?: MocksConfig;
   beforeSteps?: ContractStep[];
@@ -739,3 +748,40 @@ export function renderParityDashboardHtml(
   diffReport: StructuredDiffReport,
   options?: { title?: string }
 ): string;
+
+export interface BuiltInWxShimCatalogEntry {
+  api: string;
+  kind: 'behavior-patch' | 'synthetic-shim' | 'noop-stub';
+  note: string;
+}
+
+export const BUILT_IN_WX_SHIM_CATALOG: BuiltInWxShimCatalogEntry[];
+
+export function matchesRoutePattern(route: string, patterns: string | RegExp | Array<string | RegExp>): boolean;
+
+export function resolveAffectedRoutesFromChangedFiles(
+  artifactRoot: string,
+  changedFiles: string[]
+): Promise<{ routes: string[]; globalChange: boolean; normalizedFiles: string[] }>;
+
+export function scanArtifactWxApiGaps(
+  artifactRoot: string,
+  supportedApiNames?: string[],
+  builtInShimCatalog?: BuiltInWxShimCatalogEntry[]
+): Promise<{
+  totalDetectedApis: number;
+  supportedCount: number;
+  missingCount: number;
+  missingApis: Array<{ api: string; count: number; files: string[] }>;
+  builtInShimsCount: number;
+  builtInShimsUsed: Array<{ api: string; kind: BuiltInWxShimCatalogEntry['kind']; count: number; files: string[]; note: string }>;
+  noopStubsCount: number;
+  noopStubsUsed: Array<{ api: string; kind: 'noop-stub'; count: number; files: string[]; note: string }>;
+}>;
+
+export function formatRejectionReason(reason: unknown, serialized?: unknown): string;
+
+export function summarizeRejectionsForMcp(
+  list: Array<Record<string, unknown>>,
+  options?: { maxGroups?: number }
+): Array<{ kind: 'runtime' | 'mock-miss'; message: string; count: number; at?: string; detail?: unknown }>;

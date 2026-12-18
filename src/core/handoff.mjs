@@ -84,6 +84,12 @@ function buildManualChecklist(category, reasons = [], route = null) {
       '发版前在官方工具或真机抽检真实底图瓦片、视频硬件解码与复杂 Canvas 字体渲染'
     ];
   }
+  if (category === 'complex-parser') {
+    return [
+      `无头运行时已执行 ${where} 中的复杂解析/动态渲染组件（${reasons.join('、')}）`,
+      '建议在微信开发者工具或真机抽检深层递归节点、富文本样式及自定义表单联动一致性'
+    ];
+  }
   return [
     `无头运行期间命中替代桩（${reasons.join('、')}），已返回合成默认成功态`,
     '上线前需在测试环境真机验证真实用户授权/系统配置与异常拒絶分支'
@@ -269,6 +275,17 @@ export function buildHandoffManifest({
           target: 'official-ide',
           route,
           reasons: bridgedReasons
+        });
+      }
+
+      const complexParserReasons = Array.isArray(rInfo?.complexParserReasons) ? rInfo.complexParserReasons : [];
+      if (complexParserReasons.length > 0) {
+        pushHandoff({
+          category: 'complex-parser',
+          severity: 'advisory',
+          target: 'official-ide',
+          route,
+          reasons: complexParserReasons
         });
       }
     }
@@ -467,11 +484,28 @@ export function buildRouteHandoffForMcp({
   const activeRouteCoveredByHeadless =
     !activeRouteRequiresHandoff &&
     Boolean(activeRoute && full.verifiedInHeadless.some((v) => v.route === activeRoute));
+  const rawRouteRisk =
+    activeRoute && routeRiskProfile?.routes && typeof routeRiskProfile.routes === 'object'
+      ? routeRiskProfile.routes[activeRoute] || null
+      : null;
+  const activeRouteRisk = rawRouteRisk
+    ? {
+        route: activeRoute,
+        riskLevel: rawRouteRisk.riskLevel || 'LOW',
+        requiresOfficialSmart: Boolean(rawRouteRisk.requiresOfficialSmart),
+        requiresOfficialStrict: Boolean(rawRouteRisk.requiresOfficialStrict),
+        skyline: Boolean(rawRouteRisk.skyline),
+        complexParsers: Array.isArray(rawRouteRisk.complexParsers) ? rawRouteRisk.complexParsers : [],
+        strictNativeReasons: Array.isArray(rawRouteRisk.strictNativeReasons) ? rawRouteRisk.strictNativeReasons : [],
+        bridgedComponents: Array.isArray(rawRouteRisk.bridgedComponents) ? rawRouteRisk.bridgedComponents : []
+      }
+    : null;
 
   return {
     activeRoute,
     activeRouteCoveredByHeadless,
     activeRouteRequiresHandoff,
+    activeRouteRisk,
     activeRouteItems,
     globalRequiredCount: full.summary.requiredCount,
     handoffRequired: full.handoffRequired.slice(0, 12),

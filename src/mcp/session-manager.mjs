@@ -10,7 +10,12 @@
  */
 
 import fs from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
 import { computeArtifactFingerprint } from '../core/artifact-fingerprint.mjs';
+
+function roundMs(ms) {
+  return Math.round(Math.max(0, Number(ms) || 0) * 10) / 10;
+}
 
 function parsePositiveInt(val, fallback) {
   const n = Number(val);
@@ -179,25 +184,36 @@ export function createMcpSessionManager({
     { skipRiskScan = false, providerOptions = null, forceRefresh = false } = {}
   ) {
     const now = Date.now();
+    const tFp0 = performance.now();
     const fp = await computeArtifactFingerprint(artifactRoot);
+    const fingerprintMs = roundMs(performance.now() - tFp0);
     const existing = warmProviders.get(key);
+    const runRiskScan = async () => {
+      const tRisk0 = performance.now();
+      const [rp, rrp] = await Promise.all([
+        analyzeArtifactRisk(artifactRoot),
+        typeof analyzeArtifactRiskByRoute === 'function'
+          ? analyzeArtifactRiskByRoute(artifactRoot, { fingerprint: fp.fingerprint })
+          : Promise.resolve(null)
+      ]);
+      return { riskProfile: rp, routeRiskProfile: rrp, riskScanMs: roundMs(performance.now() - tRisk0) };
+    };
     if (existing) {
       existing.lastUsedAt = now;
       const changed = forceRefresh || existing.fingerprint !== fp.fingerprint;
       if (changed) {
         totalArtifactInvalidations += 1;
         if (typeof existing.provider.refreshArtifact === 'function') {
+          const tBegin0 = performance.now();
           await existing.provider.refreshArtifact(artifactRoot, { forceRefresh });
+          const providerBeginMs = roundMs(performance.now() - tBegin0);
           existing.fingerprint = fp.fingerprint;
+          let riskScanMs = 0;
           if (!skipRiskScan) {
-            const [rp, rrp] = await Promise.all([
-              analyzeArtifactRisk(artifactRoot),
-              typeof analyzeArtifactRiskByRoute === 'function'
-                ? analyzeArtifactRiskByRoute(artifactRoot)
-                : Promise.resolve(null)
-            ]);
-            existing.riskProfile = rp;
-            existing.routeRiskProfile = rrp;
+            const scanned = await runRiskScan();
+            existing.riskProfile = scanned.riskProfile;
+            existing.routeRiskProfile = scanned.routeRiskProfile;
+            riskScanMs = scanned.riskScanMs;
           } else {
             existing.riskProfile = null;
             existing.routeRiskProfile = null;
@@ -209,7 +225,8 @@ export function createMcpSessionManager({
             warmPoolHit: true,
             artifactChanged: true,
             artifactFingerprint: fp.fingerprint,
-            warmKey: key
+            warmKey: key,
+            timings: { fingerprintMs, riskScanMs, providerBeginMs }
           };
         }
         if (isProviderInUse(existing.provider)) {
@@ -219,12 +236,20 @@ export function createMcpSessionManager({
           await disposeWarmEntry(key, existing);
         }
       } else {
+        let riskScanMs = 0;
         if (!skipRiskScan) {
+          const tRisk0 = performance.now();
+          let didScan = false;
           if (!existing.riskProfile) {
             existing.riskProfile = await analyzeArtifactRisk(artifactRoot);
+            didScan = true;
           }
           if (!existing.routeRiskProfile && typeof analyzeArtifactRiskByRoute === 'function') {
-            existing.routeRiskProfile = await analyzeArtifactRiskByRoute(artifactRoot);
+            existing.routeRiskProfile = await analyzeArtifactRiskByRoute(artifactRoot, { fingerprint: fp.fingerprint });
+            didScan = true;
+          }
+          if (didScan) {
+            riskScanMs = roundMs(performance.now() - tRisk0);
           }
         }
         return {
@@ -234,7 +259,8 @@ export function createMcpSessionManager({
           warmPoolHit: true,
           artifactChanged: false,
           artifactFingerprint: fp.fingerprint,
-          warmKey: key
+          warmKey: key,
+          timings: { fingerprintMs, riskScanMs, providerBeginMs: 0 }
         };
       }
     }
@@ -258,14 +284,22 @@ export function createMcpSessionManager({
     const provider = getProviderInstance(providerName, providerOptions);
     let riskProfile = null;
     let routeRiskProfile = null;
+    let riskScanMs = 0;
+    let providerBeginMs = 0;
     try {
-      [, riskProfile, routeRiskProfile] = await Promise.all([
-        typeof provider.beginRun === 'function' ? provider.beginRun(artifactRoot) : Promise.resolve(),
-        skipRiskScan ? Promise.resolve(null) : analyzeArtifactRisk(artifactRoot),
-        !skipRiskScan && typeof analyzeArtifactRiskByRoute === 'function'
-          ? analyzeArtifactRiskByRoute(artifactRoot)
-          : Promise.resolve(null)
-      ]);
+      const beginPromise = (async () => {
+        if (typeof provider.beginRun !== 'function') return;
+        const tB0 = performance.now();
+        await provider.beginRun(artifactRoot);
+        providerBeginMs = roundMs(performance.now() - tB0);
+      })();
+      const riskPromise = skipRiskScan ? Promise.resolve(null) : runRiskScan();
+      const [, scanned] = await Promise.all([beginPromise, riskPromise]);
+      if (scanned) {
+        riskProfile = scanned.riskProfile;
+        routeRiskProfile = scanned.routeRiskProfile;
+        riskScanMs = scanned.riskScanMs;
+      }
     } catch (err) {
       if (typeof provider?.dispose === 'function') {
         await provider.dispose().catch(() => {});
@@ -299,7 +333,8 @@ export function createMcpSessionManager({
       warmPoolHit: false,
       artifactChanged: existing ? true : false,
       artifactFingerprint: fp.fingerprint,
-      warmKey: key
+      warmKey: key,
+      timings: { fingerprintMs, riskScanMs, providerBeginMs }
     };
   }
 

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveMiniprogramRootReadOnly } from './artifact-resolver.mjs';
 import { parseJsonLenient } from './json-lenient.mjs';
+import { BUILT_IN_WX_SHIM_CATALOG } from './shims/runtime-wx-shims.mjs';
 
 export const NATIVE_COMPONENT_TAGS = [
   'map',
@@ -209,8 +210,7 @@ function sanitizeJsForStaticScan(jsSource) {
   return { commentFree, scanCode };
 }
 
-export function detectNativeApisInJs(jsSource) {
-  const { scanCode } = sanitizeJsForStaticScan(jsSource);
+function detectNativeApisFromScanCode(scanCode) {
   if (!scanCode) return [];
   const found = new Set();
 
@@ -238,9 +238,8 @@ export function detectNativeApisInJs(jsSource) {
   return [...found];
 }
 
-export function extractLocalJsImports(jsSource) {
-  if (typeof jsSource !== 'string' || !jsSource) return [];
-  const { commentFree } = sanitizeJsForStaticScan(jsSource);
+function extractLocalJsImportsFromCommentFree(commentFree) {
+  if (!commentFree) return [];
   const specs = new Set();
   const patterns = [
     /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
@@ -255,6 +254,28 @@ export function extractLocalJsImports(jsSource) {
     }
   }
   return [...specs];
+}
+
+function analyzeJsSourceOnce(jsSource) {
+  if (typeof jsSource !== 'string' || !jsSource) {
+    return { apis: [], imports: [] };
+  }
+  const { commentFree, scanCode } = sanitizeJsForStaticScan(jsSource);
+  return {
+    apis: detectNativeApisFromScanCode(scanCode),
+    imports: extractLocalJsImportsFromCommentFree(commentFree)
+  };
+}
+
+export function detectNativeApisInJs(jsSource) {
+  const { scanCode } = sanitizeJsForStaticScan(jsSource);
+  return detectNativeApisFromScanCode(scanCode);
+}
+
+export function extractLocalJsImports(jsSource) {
+  if (typeof jsSource !== 'string' || !jsSource) return [];
+  const { commentFree } = sanitizeJsForStaticScan(jsSource);
+  return extractLocalJsImportsFromCommentFree(commentFree);
 }
 
 async function resolveMpRoot(artifactRoot) {
@@ -389,11 +410,15 @@ export async function analyzeArtifactRisk(artifactRoot) {
 
 /**
  * Scans compiled `.js` files in the artifact for `wx.<api>(...)` calls and compares them
- * against the live set of supported `wx` functions from the runtime + fidelity shims.
+ * against the live set of supported `wx` functions from the runtime + fidelity shims,
+ * also disclosing which detected APIs are served by built-in shims or no-op stubs.
  */
-export async function scanArtifactWxApiGaps(artifactRoot, supportedApiNames) {
+export async function scanArtifactWxApiGaps(artifactRoot, supportedApiNames, builtInShimCatalog = BUILT_IN_WX_SHIM_CATALOG) {
   const mpRoot = await resolveMpRoot(path.resolve(artifactRoot));
   const supportedSet = new Set(supportedApiNames || []);
+  const shimMap = new Map(
+    (Array.isArray(builtInShimCatalog) ? builtInShimCatalog : []).map((entry) => [entry.api, entry])
+  );
   const apiHits = new Map();
   const selfDefinedOnWx = new Set();
 
@@ -438,74 +463,87 @@ export async function scanArtifactWxApiGaps(artifactRoot, supportedApiNames) {
   const supportedApis = allDetected
     .filter((item) => supportedSet.has(item.api))
     .map((item) => item.api);
+  const builtInShimsUsed = allDetected
+    .filter((item) => shimMap.has(item.api) && !selfDefinedOnWx.has(item.api))
+    .map((item) => {
+      const meta = shimMap.get(item.api);
+      return {
+        api: item.api,
+        kind: meta.kind,
+        count: item.count,
+        files: [...item.files],
+        note: meta.note
+      };
+    });
+  const noopStubsUsed = builtInShimsUsed.filter((item) => item.kind === 'noop-stub');
 
   return {
     totalDetectedApis: allDetected.length,
     supportedCount: supportedApis.length,
     missingCount: missingApis.length,
-    missingApis
+    missingApis,
+    builtInShimsCount: builtInShimsUsed.length,
+    builtInShimsUsed,
+    noopStubsCount: noopStubsUsed.length,
+    noopStubsUsed
   };
 }
 
-/**
- * Per-route risk classification used by `--provider hybrid` to route only strict
- * native/Skyline/hardware/payment routes to `official-ide` while keeping standard
- * business & headless-bridged (canvas/map/video) routes on fast local headless execution.
- */
-export async function analyzeArtifactRiskByRoute(artifactRoot) {
-  const mpRoot = await resolveMpRoot(path.resolve(artifactRoot));
-  const readTextSafe = async (relPath) => {
-    try {
-      return await fs.readFile(path.join(mpRoot, relPath), 'utf8');
-    } catch {
-      return null;
-    }
-  };
-  const readJsonSafe = async (relPath) => {
-    const raw = await readTextSafe(relPath);
-    if (!raw) return null;
-    try {
-      return parseJsonLenient(raw);
-    } catch {
-      return null;
-    }
-  };
+const NATIVE_COMPONENT_TAG_REGEXES = NATIVE_COMPONENT_TAGS.map((tag) => ({
+  tag,
+  re: new RegExp(`<${tag}(?:\\s|>|/)`, 'i')
+}));
 
-  const appJson = (await readJsonSafe('app.json')) || {};
-  const globalSkyline = String(appJson.renderer || '').toLowerCase() === 'skyline';
-  const globalUsing = appJson.usingComponents && typeof appJson.usingComponents === 'object' ? appJson.usingComponents : {};
+const ROUTE_RISK_FINGERPRINT_CACHE = new Map();
+const MAX_ROUTE_RISK_CACHE_ENTRIES = 8;
 
-  const routePaths = new Set();
-  for (const p of Array.isArray(appJson.pages) ? appJson.pages : []) {
-    if (typeof p === 'string' && p.trim()) routePaths.add(p.trim().replace(/^\/+/, ''));
+function createArtifactGraphContext(mpRoot) {
+  const textCache = new Map();
+  const jsonCache = new Map();
+  const jsLocalCache = new Map();
+  const unitLocalCache = new Map();
+
+  async function readTextSafe(relPath) {
+    if (textCache.has(relPath)) return textCache.get(relPath);
+    let content = null;
+    try {
+      content = await fs.readFile(path.join(mpRoot, relPath), 'utf8');
+    } catch {
+      content = null;
+    }
+    textCache.set(relPath, content);
+    return content;
   }
-  for (const sp of [...(appJson.subpackages || []), ...(appJson.subPackages || [])]) {
-    const root = String(sp?.root || '').replace(/^\/+|\/+$/g, '');
-    for (const p of Array.isArray(sp?.pages) ? sp.pages : []) {
-      if (typeof p === 'string' && p.trim()) {
-        routePaths.add(`${root ? `${root}/` : ''}${p.trim().replace(/^\/+/, '')}`);
+
+  async function readJsonSafe(relPath) {
+    if (jsonCache.has(relPath)) return jsonCache.get(relPath);
+    const raw = await readTextSafe(relPath);
+    let parsed = null;
+    if (raw) {
+      try {
+        parsed = parseJsonLenient(raw);
+      } catch {
+        parsed = null;
       }
     }
+    jsonCache.set(relPath, parsed);
+    return parsed;
   }
 
-  async function scanJsModuleGraph(relJsPath, visitedJs = new Set(), depth = 0) {
-    const cleanRel = String(relJsPath || '').replace(/^\/+/, '');
-    if (!cleanRel || depth > MAX_JS_GRAPH_DEPTH) return [];
-    if (SKIP_BUNDLE_JS_FILES.has(cleanRel) || cleanRel.startsWith('miniprogram_npm/')) return [];
-    if (visitedJs.has(cleanRel)) return [];
-    visitedJs.add(cleanRel);
-
+  async function inspectJsFileLocal(cleanRel) {
+    if (jsLocalCache.has(cleanRel)) return jsLocalCache.get(cleanRel);
     const js = await readTextSafe(cleanRel);
-    if (!js) return [];
-
-    const hits = [];
-    for (const api of detectNativeApisInJs(js)) {
-      hits.push({ api, file: cleanRel });
+    if (!js) {
+      const empty = { exists: false, hits: [], deps: [] };
+      jsLocalCache.set(cleanRel, empty);
+      return empty;
     }
-
+    const { apis, imports } = analyzeJsSourceOnce(js);
+    const hits = apis.map((api) => ({ api, file: cleanRel }));
+    const deps = [];
+    const seenDeps = new Set();
     const baseDir = path.posix.dirname(cleanRel);
-    const specs = extractLocalJsImports(js);
-    for (const spec of specs) {
+    for (const spec of imports) {
       if (spec.startsWith('plugin://')) continue;
       const candidateBases = [];
       if (spec.startsWith('/')) {
@@ -513,7 +551,6 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       } else if (spec.startsWith('./') || spec.startsWith('../')) {
         candidateBases.push(path.posix.normalize(path.posix.join(baseDir, spec)));
       } else {
-        // WeChat bare local path (e.g. require('utils/pay'))
         candidateBases.push(path.posix.normalize(path.posix.join(baseDir, spec)));
         candidateBases.push(path.posix.normalize(spec));
       }
@@ -533,52 +570,58 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
           }
         }
         if (matchedChild) {
-          const subHits = await scanJsModuleGraph(matchedChild, visitedJs, depth + 1);
-          hits.push(...subHits);
+          if (!seenDeps.has(matchedChild)) {
+            seenDeps.add(matchedChild);
+            deps.push(matchedChild);
+          }
           break;
         }
       }
     }
-    return hits;
+    const info = { exists: true, hits, deps };
+    jsLocalCache.set(cleanRel, info);
+    return info;
   }
 
-  async function scanUnit(baseRelPath, visited = new Set(), visitedJs = new Set()) {
-    const cleanBase = String(baseRelPath || '').replace(/^\/+/, '').replace(/\.(wxml|js|json|wxss)$/i, '');
-    if (!cleanBase || visited.has(cleanBase)) {
-      return {
-        skyline: false,
-        strictComponents: [],
-        bridgedComponents: [],
-        nativeApis: [],
-        nativeApiDetails: [],
-        plugins: [],
-        complexParsers: []
-      };
-    }
-    visited.add(cleanBase);
+  async function collectDeclaredRoutes() {
+    const appJson = (await readJsonSafe('app.json')) || {};
+    const globalSkyline = String(appJson.renderer || '').toLowerCase() === 'skyline';
+    const globalUsing =
+      appJson.usingComponents && typeof appJson.usingComponents === 'object' ? appJson.usingComponents : {};
 
-    const strictComponents = new Set();
-    const bridgedComponents = new Set();
-    const nativeApis = new Set();
-    const nativeApiDetailMap = new Map();
-    const plugins = new Set();
-    const complexParsers = new Set();
+    const routePaths = new Set();
+    for (const p of Array.isArray(appJson.pages) ? appJson.pages : []) {
+      if (typeof p === 'string' && p.trim()) routePaths.add(p.trim().replace(/^\/+/, ''));
+    }
+    for (const sp of [...(appJson.subpackages || []), ...(appJson.subPackages || [])]) {
+      const root = String(sp?.root || '').replace(/^\/+|\/+$/g, '');
+      for (const p of Array.isArray(sp?.pages) ? sp.pages : []) {
+        if (typeof p === 'string' && p.trim()) {
+          routePaths.add(`${root ? `${root}/` : ''}${p.trim().replace(/^\/+/, '')}`);
+        }
+      }
+    }
+    return { appJson, globalSkyline, globalUsing, routePaths };
+  }
+
+  async function inspectUnitLocal(cleanBase, globalUsing) {
+    if (unitLocalCache.has(cleanBase)) return unitLocalCache.get(cleanBase);
+
+    const strictComponents = [];
+    const bridgedComponents = [];
+    const plugins = [];
+    const complexParsers = [];
+    const childUnits = [];
     let skyline = false;
 
     const wxml = await readTextSafe(`${cleanBase}.wxml`);
     if (wxml) {
-      for (const tag of NATIVE_COMPONENT_TAGS) {
-        if (new RegExp(`<${tag}(?:\\s|>|/)`, 'i').test(wxml)) {
-          if (STRICT_NATIVE_COMPONENTS.has(tag)) strictComponents.add(tag);
-          else if (HEADLESS_BRIDGED_COMPONENTS.has(tag)) bridgedComponents.add(tag);
+      for (const { tag, re } of NATIVE_COMPONENT_TAG_REGEXES) {
+        if (re.test(wxml)) {
+          if (STRICT_NATIVE_COMPONENTS.has(tag)) strictComponents.push(tag);
+          else if (HEADLESS_BRIDGED_COMPONENTS.has(tag)) bridgedComponents.push(tag);
         }
       }
-    }
-
-    const jsHits = await scanJsModuleGraph(`${cleanBase}.js`, visitedJs, 0);
-    for (const h of jsHits) {
-      nativeApis.add(h.api);
-      nativeApiDetailMap.set(`${h.api}|${h.file}`, h);
     }
 
     const cfg = await readJsonSafe(`${cleanBase}.json`);
@@ -589,16 +632,175 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
       for (const [alias, target] of Object.entries(mergedUsing)) {
         if (typeof target !== 'string') continue;
         if (target.startsWith('plugin://')) {
-          plugins.add(target);
+          plugins.push(target);
           continue;
         }
         if (COMPLEX_PARSER_COMPONENT_RE.test(alias) || COMPLEX_PARSER_COMPONENT_RE.test(target)) {
-          complexParsers.add(alias);
+          complexParsers.push(alias);
         }
         const compRel = target.startsWith('/')
           ? target.slice(1)
           : path.posix.normalize(path.posix.join(baseDir, target));
-        const sub = await scanUnit(compRel, visited, visitedJs);
+        const normalizedComp = compRel.replace(/^\/+/, '').replace(/\.(wxml|js|json|wxss)$/i, '');
+        if (normalizedComp && !childUnits.includes(normalizedComp)) {
+          childUnits.push(normalizedComp);
+        }
+      }
+    }
+
+    const local = {
+      skyline,
+      strictComponents,
+      bridgedComponents,
+      plugins,
+      complexParsers,
+      childUnits
+    };
+    unitLocalCache.set(cleanBase, local);
+    return local;
+  }
+
+  return {
+    readTextSafe,
+    readJsonSafe,
+    inspectJsFileLocal,
+    inspectUnitLocal,
+    collectDeclaredRoutes
+  };
+}
+
+/**
+ * Per-route risk classification used by `--provider hybrid` to route only strict
+ * native/Skyline/hardware/payment routes to `official-ide` while keeping standard
+ * business & headless-bridged (canvas/map/video) routes on fast local headless execution.
+ *
+ * Uses cross-route file/JS/unit memoization to keep cold scans fast on 300+ route artifacts,
+ * and supports optional selective `routes` filtering and `fingerprint`-keyed caching.
+ */
+export async function analyzeArtifactRiskByRoute(artifactRoot, { routes: onlyRoutes = null, fingerprint = null } = {}) {
+  const mpRoot = await resolveMpRoot(path.resolve(artifactRoot));
+  const hasRouteFilter = Array.isArray(onlyRoutes) && onlyRoutes.length > 0;
+  const cacheKey = !hasRouteFilter && fingerprint ? `${mpRoot}::${fingerprint}` : null;
+  if (cacheKey && ROUTE_RISK_FINGERPRINT_CACHE.has(cacheKey)) {
+    return ROUTE_RISK_FINGERPRINT_CACHE.get(cacheKey);
+  }
+
+  const ctx = createArtifactGraphContext(mpRoot);
+  const { globalSkyline, globalUsing, routePaths } = await ctx.collectDeclaredRoutes();
+
+  const targetRouteSet = hasRouteFilter
+    ? new Set(
+        onlyRoutes
+          .map((r) => String(r || '').split('?')[0].split('#')[0].trim().replace(/^\/+/, ''))
+          .filter(Boolean)
+      )
+    : null;
+  const routesToScan = targetRouteSet
+    ? [...targetRouteSet]
+    : [...routePaths];
+
+  const jsGraphClosureCache = new Map();
+  const unitClosureCache = new Map();
+
+  async function scanJsModuleGraph(relJsPath, stackSet = new Set(), depth = 0) {
+    const cleanRel = String(relJsPath || '').replace(/^\/+/, '');
+    if (!cleanRel || depth > MAX_JS_GRAPH_DEPTH) return { hits: [], cyclic: false };
+    if (SKIP_BUNDLE_JS_FILES.has(cleanRel) || cleanRel.startsWith('miniprogram_npm/')) {
+      return { hits: [], cyclic: false };
+    }
+    if (stackSet.has(cleanRel)) return { hits: [], cyclic: true };
+
+    const memoKey = `${cleanRel}@${depth}`;
+    if (jsGraphClosureCache.has(memoKey)) {
+      return { hits: jsGraphClosureCache.get(memoKey), cyclic: false };
+    }
+
+    stackSet.add(cleanRel);
+    try {
+      const local = await ctx.inspectJsFileLocal(cleanRel);
+      if (!local.exists) {
+        jsGraphClosureCache.set(memoKey, []);
+        return { hits: [], cyclic: false };
+      }
+
+      const hitMap = new Map();
+      for (const h of local.hits) hitMap.set(`${h.api}|${h.file}`, h);
+      let sawCycle = false;
+
+      if (depth < MAX_JS_GRAPH_DEPTH) {
+        for (const child of local.deps) {
+          const sub = await scanJsModuleGraph(child, stackSet, depth + 1);
+          if (sub.cyclic) sawCycle = true;
+          for (const h of sub.hits) hitMap.set(`${h.api}|${h.file}`, h);
+        }
+      }
+
+      const hits = [...hitMap.values()];
+      if (!sawCycle) {
+        jsGraphClosureCache.set(memoKey, hits);
+      }
+      return { hits, cyclic: sawCycle };
+    } finally {
+      stackSet.delete(cleanRel);
+    }
+  }
+
+  async function scanUnit(baseRelPath, unitStack = new Set()) {
+    const cleanBase = String(baseRelPath || '').replace(/^\/+/, '').replace(/\.(wxml|js|json|wxss)$/i, '');
+    if (!cleanBase) {
+      return {
+        info: {
+          skyline: false,
+          strictComponents: [],
+          bridgedComponents: [],
+          nativeApis: [],
+          nativeApiDetails: [],
+          plugins: [],
+          complexParsers: []
+        },
+        cyclic: false
+      };
+    }
+    if (unitStack.has(cleanBase)) {
+      return {
+        info: {
+          skyline: false,
+          strictComponents: [],
+          bridgedComponents: [],
+          nativeApis: [],
+          nativeApiDetails: [],
+          plugins: [],
+          complexParsers: []
+        },
+        cyclic: true
+      };
+    }
+    if (unitClosureCache.has(cleanBase)) {
+      return { info: unitClosureCache.get(cleanBase), cyclic: false };
+    }
+
+    unitStack.add(cleanBase);
+    try {
+      const local = await ctx.inspectUnitLocal(cleanBase, globalUsing);
+      const strictComponents = new Set(local.strictComponents);
+      const bridgedComponents = new Set(local.bridgedComponents);
+      const nativeApis = new Set();
+      const nativeApiDetailMap = new Map();
+      const plugins = new Set(local.plugins);
+      const complexParsers = new Set(local.complexParsers);
+      let skyline = local.skyline;
+      let sawCycle = false;
+
+      const jsRes = await scanJsModuleGraph(`${cleanBase}.js`, new Set(), 0);
+      for (const h of jsRes.hits) {
+        nativeApis.add(h.api);
+        nativeApiDetailMap.set(`${h.api}|${h.file}`, h);
+      }
+
+      for (const compRel of local.childUnits) {
+        const subRes = await scanUnit(compRel, unitStack);
+        if (subRes.cyclic) sawCycle = true;
+        const sub = subRes.info;
         if (sub.skyline) skyline = true;
         for (const c of sub.strictComponents) strictComponents.add(c);
         for (const c of sub.bridgedComponents) bridgedComponents.add(c);
@@ -609,17 +811,23 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
         for (const pl of sub.plugins) plugins.add(pl);
         for (const cp of sub.complexParsers || []) complexParsers.add(cp);
       }
-    }
 
-    return {
-      skyline,
-      strictComponents: [...strictComponents],
-      bridgedComponents: [...bridgedComponents],
-      nativeApis: [...nativeApis],
-      nativeApiDetails: [...nativeApiDetailMap.values()],
-      plugins: [...plugins],
-      complexParsers: [...complexParsers]
-    };
+      const info = {
+        skyline,
+        strictComponents: [...strictComponents],
+        bridgedComponents: [...bridgedComponents],
+        nativeApis: [...nativeApis],
+        nativeApiDetails: [...nativeApiDetailMap.values()],
+        plugins: [...plugins],
+        complexParsers: [...complexParsers]
+      };
+      if (!sawCycle) {
+        unitClosureCache.set(cleanBase, info);
+      }
+      return { info, cyclic: sawCycle };
+    } finally {
+      unitStack.delete(cleanBase);
+    }
   }
 
   const routes = {};
@@ -627,8 +835,8 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
   let bridgedRoutes = 0;
   let cleanRoutes = 0;
 
-  for (const r of routePaths) {
-    const info = await scanUnit(r, new Set(), new Set());
+  for (const r of routesToScan) {
+    const { info } = await scanUnit(r, new Set());
     const strictReasons = [
       ...(globalSkyline || info.skyline ? ['renderer:skyline'] : []),
       ...info.strictComponents.map((c) => `component:<${c}>`),
@@ -660,14 +868,171 @@ export async function analyzeArtifactRiskByRoute(artifactRoot) {
     };
   }
 
-  return {
+  const result = {
     globalSkyline,
     routes,
     summary: {
-      totalRoutes: routePaths.size,
+      totalRoutes: routesToScan.length,
+      totalDeclaredRoutes: routePaths.size,
       strictOfficialRoutes,
       bridgedRoutes,
       cleanRoutes
     }
+  };
+
+  if (cacheKey) {
+    if (ROUTE_RISK_FINGERPRINT_CACHE.size >= MAX_ROUTE_RISK_CACHE_ENTRIES) {
+      const oldestKey = ROUTE_RISK_FINGERPRINT_CACHE.keys().next().value;
+      ROUTE_RISK_FINGERPRINT_CACHE.delete(oldestKey);
+    }
+    ROUTE_RISK_FINGERPRINT_CACHE.set(cacheKey, result);
+  }
+
+  return result;
+}
+
+/**
+ * Matches a mini-program route against one or more exact or glob patterns
+ * (e.g. `/packageAllowance/**`, `/pages/profile/*`, `*allowance*`).
+ */
+export function matchesRoutePattern(route, patterns = []) {
+  if (!route || typeof route !== 'string') return false;
+  const clean = route.split('?')[0].split('#')[0].trim().replace(/^\/+/, '');
+  if (!clean) return false;
+  const norm = `/${clean}`;
+  const list = Array.isArray(patterns) ? patterns : [patterns];
+  for (const raw of list) {
+    if (!raw) continue;
+    if (raw instanceof RegExp) {
+      if (raw.test(norm)) return true;
+      continue;
+    }
+    const pat = String(raw).trim();
+    if (!pat) continue;
+    const normPat = pat.startsWith('/') || pat.startsWith('*') ? pat : `/${pat}`;
+    if (normPat === norm) return true;
+    if (normPat.includes('*')) {
+      const escaped = normPat
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\/\*\*$/g, '__MP_TRAILING_GLOBSTAR__')
+        .replace(/\*\*/g, '__MP_GLOBSTAR__')
+        .replace(/\*/g, '[^/]*')
+        .replace(/__MP_TRAILING_GLOBSTAR__/g, '(?:/.*)?')
+        .replace(/__MP_GLOBSTAR__/g, '.*');
+      if (new RegExp(`^${escaped}$`).test(norm)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Maps a list of changed file paths (relative to project/artifact root or absolute)
+ * to the set of declared Mini Program routes affected directly or via component/JS imports.
+ */
+export async function resolveAffectedRoutesFromChangedFiles(artifactRoot, changedFiles = []) {
+  const list = Array.isArray(changedFiles) ? changedFiles.filter((f) => typeof f === 'string' && f.trim()) : [];
+  if (list.length === 0) {
+    return { routes: [], globalChange: false, normalizedFiles: [] };
+  }
+
+  const mpRoot = await resolveMpRoot(path.resolve(artifactRoot));
+  const ctx = createArtifactGraphContext(mpRoot);
+  const { globalUsing, routePaths } = await ctx.collectDeclaredRoutes();
+
+  const normalizedFiles = [];
+  const changedBases = new Set();
+  const changedJsFiles = new Set();
+  let globalChange = false;
+
+  for (const raw of list) {
+    let rel = raw.trim().replace(/\\/g, '/');
+    if (path.isAbsolute(raw)) {
+      const maybeRel = path.relative(mpRoot, raw).replace(/\\/g, '/');
+      if (!maybeRel.startsWith('..')) rel = maybeRel;
+    }
+    rel = rel
+      .replace(/^\.\//, '')
+      .replace(/^(?:dist\/weapp|dist\/build\/mp-weixin|src)\//i, '')
+      .replace(/^\/+/, '');
+    if (!rel) continue;
+    normalizedFiles.push(rel);
+
+    if (
+      rel === 'app.js' ||
+      rel === 'app.ts' ||
+      rel === 'app.json' ||
+      rel === 'app.wxss' ||
+      rel === 'base.wxml' ||
+      rel === 'project.config.json'
+    ) {
+      globalChange = true;
+    }
+    const base = rel.replace(/\.(?:wxml|wxss|js|ts|mjs|cjs|json|vue|jsx|tsx|scss|less|css)$/i, '');
+    if (base) changedBases.add(base);
+    if (/\.(?:js|ts|mjs|cjs)$/i.test(rel)) {
+      changedJsFiles.add(rel.replace(/\.(?:ts|mjs|cjs)$/i, '.js'));
+    } else if (base) {
+      changedJsFiles.add(`${base}.js`);
+    }
+  }
+
+  if (globalChange) {
+    return {
+      routes: [...routePaths].map((r) => `/${r}`),
+      globalChange: true,
+      normalizedFiles
+    };
+  }
+
+  const affectedRoutes = new Set();
+  // Direct page match first
+  for (const r of routePaths) {
+    const base = r.replace(/\.(?:wxml|js|json|wxss)$/i, '');
+    if (changedBases.has(base)) {
+      affectedRoutes.add(`/${r}`);
+    }
+  }
+
+  // Reverse dependency traversal for changed components / shared JS modules
+  async function collectJsDeps(relJs, visited = new Set(), depth = 0) {
+    const cleanRel = String(relJs || '').replace(/^\/+/, '');
+    if (!cleanRel || depth > MAX_JS_GRAPH_DEPTH || visited.has(cleanRel)) return false;
+    if (SKIP_BUNDLE_JS_FILES.has(cleanRel) || cleanRel.startsWith('miniprogram_npm/')) return false;
+    visited.add(cleanRel);
+    if (changedJsFiles.has(cleanRel) || changedBases.has(cleanRel.replace(/\.js$/i, ''))) {
+      return true;
+    }
+    const local = await ctx.inspectJsFileLocal(cleanRel);
+    if (!local.exists) return false;
+    for (const dep of local.deps) {
+      if (await collectJsDeps(dep, visited, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  async function unitDependsOnChanged(cleanBase, visitedUnits = new Set(), visitedJs = new Set()) {
+    if (!cleanBase || visitedUnits.has(cleanBase)) return false;
+    visitedUnits.add(cleanBase);
+    if (changedBases.has(cleanBase)) return true;
+    if (await collectJsDeps(`${cleanBase}.js`, visitedJs, 0)) return true;
+    const local = await ctx.inspectUnitLocal(cleanBase, globalUsing);
+    for (const child of local.childUnits) {
+      if (await unitDependsOnChanged(child, visitedUnits, visitedJs)) return true;
+    }
+    return false;
+  }
+
+  for (const r of routePaths) {
+    const routeKey = `/${r}`;
+    if (affectedRoutes.has(routeKey)) continue;
+    if (await unitDependsOnChanged(r, new Set(), new Set())) {
+      affectedRoutes.add(routeKey);
+    }
+  }
+
+  return {
+    routes: [...affectedRoutes],
+    globalChange: false,
+    normalizedFiles
   };
 }

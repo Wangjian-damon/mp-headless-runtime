@@ -21,6 +21,11 @@ import { getRuntimeMetadata } from '../core/runtime-meta.mjs';
 import { stableJson, serializeDiagnosticValue } from '../core/evidence.mjs';
 import { redactForEvidence, redactNetworkLogs, redactSensitiveData, redactString, sanitizeStateForTrace } from '../core/redaction.mjs';
 import { buildMissingMockSuggestions } from '../core/network-mocks.mjs';
+import {
+  classifyRejectionKind,
+  formatRejectionReason,
+  summarizeRejectionsForMcp
+} from '../core/runner/shared-matchers.mjs';
 import { validateContract } from '../core/contract.mjs';
 import { buildAiRunSummary } from '../core/ai-summary.mjs';
 import { buildSemanticSnapshot, diffSemanticSnapshots } from './snapshot.mjs';
@@ -38,6 +43,23 @@ import {
 } from './tool-helpers.mjs';
 
 export { MCP_TOOL_DEFINITIONS };
+
+const TOOL_ALLOWED_ARGS_MAP = new Map(
+  MCP_TOOL_DEFINITIONS.map((def) => [def.name, new Set(Object.keys(def.inputSchema?.properties || {}))])
+);
+
+function assertKnownToolArgs(toolName, args) {
+  const allowed = TOOL_ALLOWED_ARGS_MAP.get(toolName);
+  if (!allowed) return;
+  const unknown = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.has(k));
+  if (unknown.length > 0) {
+    const err = new Error(
+      `Unknown argument(s) for ${toolName}: ${JSON.stringify(unknown)}. Allowed arguments: ${[...allowed].join(', ')}.`
+    );
+    err.code = 'UNKNOWN_TOOL_ARGUMENT';
+    throw err;
+  }
+}
 
 function getProviderInstance(name = 'headless-logic', opts = null) {
   const o = opts || {};
@@ -95,17 +117,16 @@ export function createMcpToolset(options = {}) {
   const onUnhandledRejection = (reason) => {
     const entry = activeSessionStorage.getStore();
     if (!entry) return;
-    const serialized = redactSensitiveData(serializeDiagnosticValue(reason), 0, { maxDepth: 8, maxStringLength: 1000 });
-    const message = redactString(
-      typeof serialized === 'object' && serialized !== null && serialized.message
-        ? `${serialized.name || 'Error'}: ${serialized.message}`
-        : String(reason?.message || reason)
-    );
+    const rawSerialized = serializeDiagnosticValue(reason);
+    const rawMsg = formatRejectionReason(reason, rawSerialized);
+    const kind = classifyRejectionKind(rawMsg);
+    const serialized = redactSensitiveData(rawSerialized, 0, { maxDepth: 8, maxStringLength: 1000 });
+    const message = redactString(rawMsg);
     if (entry.inTeardown) {
-      entry.cleanupWarnings.push({ at: new Date().toISOString(), message, detail: serialized });
+      entry.cleanupWarnings.push({ at: new Date().toISOString(), kind, message, detail: serialized });
       return;
     }
-    entry.unhandledRejections.push({ at: new Date().toISOString(), message, detail: serialized });
+    entry.unhandledRejections.push({ at: new Date().toISOString(), kind, message, detail: serialized });
   };
   process.on('unhandledRejection', onUnhandledRejection);
 
@@ -216,6 +237,8 @@ export function createMcpToolset(options = {}) {
   }
 
   async function handleLaunch(args) {
+    const tLaunch0 = performance.now();
+    const roundMs = (ms) => Math.round(Math.max(0, Number(ms) || 0) * 10) / 10;
     if (!args?.artifact) throw new Error('mp_launch requires "artifact"');
     if (args.buildCommand !== undefined && args.buildCommand !== null) {
       parseSafeBuildCommand(args.buildCommand);
@@ -238,7 +261,7 @@ export function createMcpToolset(options = {}) {
 
     const skipRiskScan = Boolean(args.skipRiskScan);
     const skipInitialSnapshot = Boolean(args.skipInitialSnapshot);
-    const [{ provider, riskProfile, routeRiskProfile, warmPoolHit, artifactChanged, artifactFingerprint, warmKey }, runtimeMeta] =
+    const [{ provider, riskProfile, routeRiskProfile, warmPoolHit, artifactChanged, artifactFingerprint, warmKey, timings: acquireTimings }, runtimeMeta] =
       await Promise.all([
         acquireWarmProvider(providerName, artifactRoot, { skipRiskScan, providerOptions }),
         getRuntimeMetadata()
@@ -295,6 +318,7 @@ export function createMcpToolset(options = {}) {
       ...(systemInfo ? { systemInfo } : {})
     };
 
+    const tOpen0 = performance.now();
     await activeSessionStorage.run(entry, async () => {
       entry.session = await provider.open(artifactRoot, testCase, {
         networkMode,
@@ -302,11 +326,13 @@ export function createMcpToolset(options = {}) {
         lazySync: true
       });
     });
+    const providerOpenMs = roundMs(performance.now() - tOpen0);
 
     sessionManager.registerSession(sessionId, entry);
     let routeInfo;
     let sem = null;
     let secretSet = null;
+    const tSnap0 = performance.now();
     if (skipInitialSnapshot) {
       const rawRoute = await entry.session.routeInfo();
       secretSet = await collectMcpSessionSecretValues(entry, rawRoute);
@@ -314,6 +340,7 @@ export function createMcpToolset(options = {}) {
     } else {
       ({ routeInfo, sem, secretSet } = await captureSessionSnapshot(entry));
     }
+    const snapshotMs = roundMs(performance.now() - tSnap0);
     const [netLogs, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
       entry.session.requestLog(),
       typeof entry.session.usedWxStubs === 'function' ? entry.session.usedWxStubs().catch(() => []) : Promise.resolve([]),
@@ -336,6 +363,15 @@ export function createMcpToolset(options = {}) {
       routingMeta
     });
 
+    const totalMs = roundMs(performance.now() - tLaunch0);
+    const timings = {
+      riskScanMs: roundMs(acquireTimings?.riskScanMs ?? 0),
+      providerBeginMs: roundMs(acquireTimings?.providerBeginMs ?? 0),
+      providerOpenMs,
+      snapshotMs,
+      totalMs
+    };
+
     return textResult({
       sessionId,
       provider: providerName,
@@ -344,6 +380,7 @@ export function createMcpToolset(options = {}) {
       warmPoolHit,
       artifactChanged,
       artifactFingerprint,
+      timings,
       ...(routingMeta ? { routing: routingMeta } : {}),
       ...(entry.buildCommand ? { buildCommand: entry.buildCommand } : {}),
       ...(evictedSessionIds.length ? { evictedSessionIds } : {}),
@@ -369,7 +406,8 @@ export function createMcpToolset(options = {}) {
       networkRequestCount: netLogs.length,
       consoleLogs: redactForEvidence(allConsoleLogs.slice(-30), { extraSecretValues: secretSet }),
       consoleErrorCount,
-      unhandledRejections: entry.unhandledRejections
+      unhandledRejections: summarizeRejectionsForMcp(entry.unhandledRejections, { maxGroups: 10 }),
+      unhandledRejectionsTotal: entry.unhandledRejections.length
     });
   }
 
@@ -382,15 +420,19 @@ export function createMcpToolset(options = {}) {
     const preserveStorage = args.preserveStorage !== false;
     const snapshotMode = args.snapshotMode || 'diff';
 
+    const roundMs = (ms) => Math.round(Math.max(0, Number(ms) || 0) * 10) / 10;
     const rawBuildCmd = args.buildCommand !== undefined ? args.buildCommand : args.runBuild ? entry.buildCommand : undefined;
     let buildResult = null;
+    let buildMs = 0;
     if (args.runBuild !== false && rawBuildCmd !== undefined && rawBuildCmd !== null) {
+      const tBuild0 = performance.now();
       buildResult = await runSafeBuildCommand({
         command: rawBuildCmd,
         cwd: args.buildCwd ?? entry.buildCwd,
         projectRoot: entry.artifactRoot,
         timeoutMs: args.buildTimeoutMs ?? entry.buildTimeoutMs
       });
+      buildMs = roundMs(performance.now() - tBuild0);
       if (!buildResult.ok) {
         return textResult(
           {
@@ -448,7 +490,8 @@ export function createMcpToolset(options = {}) {
       warmPoolHit,
       artifactChanged,
       artifactFingerprint,
-      warmKey
+      warmKey,
+      timings: acquireTimings
     } = await acquireWarmProvider(entry.providerName, entry.artifactRoot, {
       skipRiskScan: false,
       providerOptions: entry.providerOptions,
@@ -477,6 +520,7 @@ export function createMcpToolset(options = {}) {
       ...(entry.systemInfo ? { systemInfo: entry.systemInfo } : {})
     };
 
+    const tOpen0 = performance.now();
     await activeSessionStorage.run(entry, async () => {
       entry.session = await provider.open(entry.artifactRoot, testCase, {
         networkMode: entry.networkMode || 'mock',
@@ -484,12 +528,14 @@ export function createMcpToolset(options = {}) {
         lazySync: true
       });
     });
+    const providerOpenMs = roundMs(performance.now() - tOpen0);
     entry.lastActiveAt = Date.now();
 
     let routeInfo;
     let sem = null;
     let snapshotDiff = null;
     let secretSet = null;
+    const tSnap0 = performance.now();
     if (snapshotMode === 'none') {
       const rawRoute = await entry.session.routeInfo();
       secretSet = await collectMcpSessionSecretValues(entry, rawRoute);
@@ -500,6 +546,7 @@ export function createMcpToolset(options = {}) {
         snapshotDiff = diffSemanticSnapshots(prevSnapshotTree, sem.tree);
       }
     }
+    const snapshotMs = roundMs(performance.now() - tSnap0);
 
     const [allLogs, diagnostics, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
       entry.session.requestLog(),
@@ -519,6 +566,13 @@ export function createMcpToolset(options = {}) {
     }
     const unmatchedRequests = buildMissingMockSuggestions(allLogs);
     const reloadMs = Math.round((performance.now() - t0) * 100) / 100;
+    const timings = {
+      buildMs,
+      riskScanMs: roundMs(acquireTimings?.riskScanMs ?? 0),
+      providerOpenMs,
+      snapshotMs,
+      totalMs: roundMs(reloadMs)
+    };
     const routingMeta = entry.session.__routingMeta || null;
     const handoff = args.includeHandoff
       ? buildRouteHandoffForMcp({
@@ -541,6 +595,7 @@ export function createMcpToolset(options = {}) {
       query: routeInfo.query,
       stackDepth: routeInfo.stackDepth,
       reloadMs,
+      timings,
       warmPoolHit,
       artifactChanged,
       artifactFingerprint,
@@ -563,7 +618,8 @@ export function createMcpToolset(options = {}) {
       diagnosticsCount: diagnostics.length,
       consoleLogs: redactForEvidence(allConsoleLogs.slice(-30), { extraSecretValues: secretSet }),
       consoleErrorCount,
-      unhandledRejections: entry.unhandledRejections,
+      unhandledRejections: summarizeRejectionsForMcp(entry.unhandledRejections, { maxGroups: 10 }),
+      unhandledRejectionsTotal: entry.unhandledRejections.length,
       ...(uxAuditSummary ? { uxAudit: uxAuditSummary } : {}),
       ...(handoff ? { handoff } : {})
     };
@@ -720,7 +776,8 @@ export function createMcpToolset(options = {}) {
         : { snapshot: null, snapshotMode: 'none', snapshotSkipped: true }),
       newRequests,
       newConsoleLogs,
-      newUnhandledRejections: newRejections
+      newUnhandledRejections: summarizeRejectionsForMcp(newRejections, { maxGroups: 10 }),
+      newUnhandledRejectionsTotal: newRejections.length
     });
   }
 
@@ -752,7 +809,8 @@ export function createMcpToolset(options = {}) {
       components,
       diagnostics,
       consoleLogs,
-      unhandledRejections: entry.unhandledRejections,
+      unhandledRejections: summarizeRejectionsForMcp(entry.unhandledRejections, { maxGroups: 10 }),
+      unhandledRejectionsTotal: entry.unhandledRejections.length,
       ...(rawWxml !== undefined ? { rawWxml } : {})
     });
   }
@@ -787,10 +845,19 @@ export function createMcpToolset(options = {}) {
         true
       );
     }
-    const outPath = args.outPath
-      ? path.resolve(args.outPath)
+    if (args.outPath && args.path && path.resolve(args.outPath) !== path.resolve(args.path)) {
+      const err = new Error('mp_screenshot received both "outPath" and "path" with different values; pass only one.');
+      err.code = 'CONFLICTING_ARGUMENTS';
+      throw err;
+    }
+    const requestedOutPath = args.outPath ?? args.path;
+    const outPath = requestedOutPath
+      ? path.resolve(requestedOutPath)
       : path.join(os.tmpdir(), `mp-mcp-${entry.sessionId}-${Date.now()}-${randomUUID().slice(0, 6)}.png`);
-    if (!args.outPath && entry.tempFiles instanceof Set) {
+    if (requestedOutPath) {
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+    }
+    if (!requestedOutPath && entry.tempFiles instanceof Set) {
       while (entry.tempFiles.size >= 20) {
         const oldest = entry.tempFiles.values().next().value;
         entry.tempFiles.delete(oldest);
@@ -813,6 +880,7 @@ export function createMcpToolset(options = {}) {
           {
             sessionId: entry.sessionId,
             path: outPath,
+            outPath,
             bytes: meta.bytes,
             viewport: meta.viewport,
             deviceScaleFactor: meta.deviceScaleFactor,
@@ -952,6 +1020,9 @@ export function createMcpToolset(options = {}) {
           caseTimeoutMs: args.caseTimeoutMs ?? 0,
           trace: args.trace ?? (providerName === 'browser-visual' || providerName === 'hybrid' ? 'retain-on-failure' : 'off'),
           acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
+          routeFilter: Array.isArray(args.routes) && args.routes.length ? args.routes : null,
+          changedFiles: Array.isArray(args.changedFiles) && args.changedFiles.length ? args.changedFiles : null,
+          redaction: args.redaction && typeof args.redaction === 'object' ? args.redaction : null,
           strictMocks: Boolean(args.strictMocks),
           uxAudit: Boolean(args.uxAudit),
           cpuProfile: Boolean(args.cpuProfile)
@@ -967,6 +1038,9 @@ export function createMcpToolset(options = {}) {
           trace: args.trace ?? (providerName === 'browser-visual' || providerName === 'hybrid' ? 'retain-on-failure' : 'off'),
           acFilter: Array.isArray(args.ac) && args.ac.length ? args.ac : null,
           caseFilter: Array.isArray(args.cases) && args.cases.length ? args.cases : null,
+          routeFilter: Array.isArray(args.routes) && args.routes.length ? args.routes : null,
+          changedFiles: Array.isArray(args.changedFiles) && args.changedFiles.length ? args.changedFiles : null,
+          redaction: args.redaction && typeof args.redaction === 'object' ? args.redaction : null,
           strictMocks: Boolean(args.strictMocks),
           uxAudit: Boolean(args.uxAudit),
           cpuProfile: Boolean(args.cpuProfile)
@@ -1201,11 +1275,12 @@ export function createMcpToolset(options = {}) {
         nextAction: 'Provide temporary stubs via mp_launch(wxApiMocks) or add built-in defaults in fidelity-shims.mjs.'
       });
     }
-    if (entry.unhandledRejections.length > 0) {
+    const runtimeRejections = entry.unhandledRejections.filter((r) => (r.kind || classifyRejectionKind(r.message)) !== 'mock-miss');
+    if (runtimeRejections.length > 0) {
       findings.push({
         severity: 'HIGH',
         category: 'UNHANDLED_REJECTIONS',
-        summary: `${entry.unhandledRejections.length} unhandled Promise rejection(s) observed (latest: ${entry.unhandledRejections[entry.unhandledRejections.length - 1].message}).`,
+        summary: `${runtimeRejections.length} unhandled Promise rejection(s) observed (latest: ${runtimeRejections[runtimeRejections.length - 1].message}).`,
         nextAction: 'Inspect error details and fix underlying async logic or missing mocks.'
       });
     }
@@ -1243,7 +1318,8 @@ export function createMcpToolset(options = {}) {
       recentDiagnostics: redactSensitiveData(diagnostics.slice(-10), 0, { maxDepth: 8, maxStringLength: 1000 }),
       consoleLogs: allConsoleLogs.slice(-30),
       consoleErrorCount,
-      unhandledRejections: entry.unhandledRejections,
+      unhandledRejections: summarizeRejectionsForMcp(entry.unhandledRejections, { maxGroups: 10 }),
+      unhandledRejectionsTotal: entry.unhandledRejections.length,
       cleanupWarnings: entry.cleanupWarnings
     });
   }
@@ -1372,6 +1448,7 @@ export function createMcpToolset(options = {}) {
   async function callTool(name, rawArgs = {}) {
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
     try {
+      assertKnownToolArgs(name, args);
       const lockedHandler = LOCKED_SESSION_HANDLERS[name];
       if (lockedHandler) {
         return await withSessionLock(args.sessionId, (entry) => lockedHandler(args, entry));

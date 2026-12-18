@@ -8,7 +8,15 @@ import { createHeadlessLogicProvider } from './providers/headless-logic.mjs';
 import { createBrowserVisualProvider } from './providers/browser-visual.mjs';
 import { createOfficialIdeProvider, probeWeChatDevTools } from './providers/official-ide.mjs';
 import { createHybridProvider, matchOfficialRoutePattern, assessHeadlessRenderHealth } from './providers/hybrid.mjs';
-import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './core/risk-router.mjs';
+import {
+  analyzeArtifactRisk,
+  analyzeArtifactRiskByRoute,
+  matchesRoutePattern,
+  resolveAffectedRoutesFromChangedFiles,
+  scanArtifactWxApiGaps
+} from './core/risk-router.mjs';
+import { BUILT_IN_WX_SHIM_CATALOG } from './core/shims/runtime-wx-shims.mjs';
+import { formatRejectionReason, summarizeRejectionsForMcp } from './core/runner/shared-matchers.mjs';
 import { buildHandoffManifest } from './core/handoff.mjs';
 import { exportHandoffPackage, mergeHandoffRun } from './core/handoff-workflow.mjs';
 import { computeArtifactFingerprint } from './core/artifact-fingerprint.mjs';
@@ -65,6 +73,12 @@ export {
   assessHeadlessRenderHealth,
   analyzeArtifactRisk,
   analyzeArtifactRiskByRoute,
+  matchesRoutePattern,
+  resolveAffectedRoutesFromChangedFiles,
+  scanArtifactWxApiGaps,
+  BUILT_IN_WX_SHIM_CATALOG,
+  formatRejectionReason,
+  summarizeRejectionsForMcp,
   buildHandoffManifest,
   exportHandoffPackage,
   mergeHandoffRun,

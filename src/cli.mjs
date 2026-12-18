@@ -547,6 +547,8 @@ async function main() {
       const expectedNonce = opts['expected-nonce'] || cfg.expectedNonce || null;
       const acFilter = parseList(opts.ac) || (Array.isArray(cfg.ac) ? cfg.ac : parseList(cfg.ac));
       const caseFilter = parseList(opts.case) || (Array.isArray(cfg.case) ? cfg.case : parseList(cfg.case));
+      const routeFilter = parseList(opts.route) || (Array.isArray(cfg.routeFilter) ? cfg.routeFilter : parseList(cfg.routeFilter));
+      const changedFiles = parseList(opts.changed) || (Array.isArray(cfg.changedFiles) ? cfg.changedFiles : parseList(cfg.changedFiles));
       const trace = opts['no-trace']
         ? 'off'
         : opts.trace !== undefined
@@ -628,6 +630,8 @@ async function main() {
         trace,
         acFilter,
         caseFilter,
+        routeFilter,
+        changedFiles,
         strictMocks,
         failFastUnsupported,
         updateBaselines,
@@ -639,6 +643,7 @@ async function main() {
         uxAudit,
         cpuProfile,
         bootMode,
+        redaction: cfg.redaction || null,
         requestCodec: cfg.requestCodec || null,
         configPath: cfg.configPath || null,
         projectName: cfg.projectName || null,
@@ -714,6 +719,8 @@ async function main() {
       const shard = opts.shard || cfg.shard || null;
       const grep = opts.grep || cfg.grep || null;
       const acFilter = parseList(opts.ac) || cfg.acFilter || null;
+      const routeFilter = parseList(opts.route) || (Array.isArray(cfg.routeFilter) ? cfg.routeFilter : parseList(cfg.routeFilter));
+      const changedFiles = parseList(opts.changed) || (Array.isArray(cfg.changedFiles) ? cfg.changedFiles : parseList(cfg.changedFiles));
       const trace = opts.trace !== undefined ? opts.trace : cfg.trace;
       const strictMocks = Boolean(opts['strict-mocks'] ?? cfg.strictMocks);
       const failOnFlaky = Boolean(opts['fail-on-flaky'] ?? cfg.failOnFlaky);
@@ -777,6 +784,8 @@ async function main() {
         shard,
         grep,
         acFilter,
+        routeFilter,
+        changedFiles,
         trace,
         strictMocks,
         updateBaselines,
@@ -787,6 +796,7 @@ async function main() {
         uxAudit,
         cpuProfile,
         bootMode,
+        redaction: cfg.redaction || null,
         requestCodec: cfg.requestCodec || null,
         sharedDefaults: loadedCfg
           ? {
@@ -1162,7 +1172,7 @@ async function main() {
       throw new Error(`unknown handoff action: ${action} (expected export | merge)`);
     }
 
-    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--out DIR] | handoff [export] --run DIR [--out DIR] | handoff merge --headless DIR --official DIR [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
+    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--out DIR] | handoff [export] --run DIR [--out DIR] | handoff merge --headless DIR --official DIR [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
   } catch (err) {
     console.error(`BLOCKED: ${err.message}`);
     process.exitCode = 2;

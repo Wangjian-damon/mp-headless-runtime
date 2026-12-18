@@ -182,6 +182,10 @@ export const MCP_TOOL_DEFINITIONS = [
           description:
             'Preferred element ref from the latest mp_snapshot (e.g. "e2"). Resolves directly by live data-sim-node identity across arbitrarily nested custom components.'
         },
+        nodeId: {
+          type: 'string',
+          description: 'Optional direct data-sim-node ID locator.'
+        },
         selector: {
           type: 'string',
           description:
@@ -256,6 +260,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         sessionId: { type: 'string' },
         outPath: { type: 'string', description: 'Optional PNG destination path (defaults to temp file).' },
+        path: { type: 'string', description: 'Alias for outPath: optional PNG destination path (defaults to temp file).' },
         returnImage: { type: 'boolean', description: 'Include base64 PNG image content block in tool response (default: true).' },
         layoutCheck: {
           type: 'string',
@@ -327,14 +332,21 @@ export const MCP_TOOL_DEFINITIONS = [
         testDir: { type: 'string', description: 'Directory containing *.spec.{ts,mjs} test files (alternative to contract).' },
         provider: { type: 'string', enum: ['headless-logic', 'browser-visual', 'hybrid'] },
         device: { type: 'string', description: 'Optional device preset (e.g. "iphone-15-pro", "wechat-dark").' },
+        viewport: { type: 'object', description: 'Optional custom viewport { width, height }.' },
+        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'Optional color scheme override.' },
         officialRoutes: { type: 'array', items: { type: 'string' }, description: 'Route globs pinned to official-ide when provider="hybrid".' },
         hybridFallback: { type: 'boolean', description: 'Fall back to headless if official-ide is unavailable in hybrid mode.' },
+        autoEscalate: { type: 'boolean', description: 'Auto-escalate blank complex pages in hybrid mode.' },
+        wechatChrome: { type: 'boolean', description: 'Render WeChat status bar + navigation bar chrome in screenshots.' },
         outDir: { type: 'string', description: 'Run output directory (defaults to temporary directory).' },
         concurrency: { type: 'integer' },
         retries: { type: 'integer' },
         trace: { type: 'string', enum: ['on', 'off', 'retain-on-failure', 'on-first-retry'] },
         ac: { type: 'array', items: { type: 'string' } },
         cases: { type: 'array', items: { type: 'string' } },
+        routes: { type: 'array', items: { type: 'string' }, description: 'Optional route glob patterns to filter cases (e.g. ["/packageAllowance/**"]).' },
+        changedFiles: { type: 'array', items: { type: 'string' }, description: 'Optional changed file paths to auto-select affected routes.' },
+        redaction: { type: 'object', description: 'Optional redaction config { allowlist?: string[], typedPlaceholders?: boolean }.' },
         strictMocks: { type: 'boolean' },
         failOnFlaky: { type: 'boolean' },
         enforceRiskRouting: { type: 'boolean' },

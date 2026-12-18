@@ -241,11 +241,11 @@ npx mp-headless-runtime test \
 > 零外网 / 离线内网环境请改为指向本地安装路径：`"command": "node", "args": ["/path/to/mp-headless-runtime/src/mcp/index.mjs"]`。
 
 典型 AI 自主验证闭环：
-1. `mp_launch({ artifact: "./dist/weapp", provider: "browser-visual", device: "iphone-15-pro", buildCommand: "npm run build:weapp", mocks: [...] })` → 返回 `sessionId`、`handoff`（自动标明需交接路由）与带 `[ref=e1]` 标识的语义快照。
+1. `mp_launch({ artifact: "./dist/weapp", provider: "browser-visual", device: "iphone-15-pro", buildCommand: "npm run build:weapp", mocks: [...] })` → 返回 `sessionId`、分阶段耗时 `timings`（`riskScanMs`/`providerOpenMs`/`snapshotMs`/`totalMs`）、路由级 `handoff.activeRouteRisk` 与带 `[ref=e1]` 标识的语义快照。
 2. AI 修改源码后：调用 **`mp_reload({ sessionId, runBuild: true, snapshotMode: "diff", includeUxAudit: true })`**（或先自行构建后省略 `runBuild`）→ 安全无 Shell 注入执行构建（失败则保留现存会话不丢失现场）、零陈旧指纹自动失效重载、保持 Chromium 温热并保留已有 Mock 与 Storage，返回最小语义 Diff 与控制台日志。
 3. `mp_act({ sessionId, action: "tap", ref: "e4" })` → 返回增量快照与新触发的 `wx.request`。
-4. `mp_diagnose({ sessionId })` → 一键定位白屏、未匹配 Mock、异常报错根因与当前页 `handoff` 交接要求。
-5. `mp_screenshot({ sessionId, layoutCheck: "noHorizontalOverflow" })` → 返回实拍 PNG 与布局结论。
+4. `mp_diagnose({ sessionId })` → 一键定位白屏、未匹配 Mock、异常报错根因与当前页 `handoff.activeRouteRisk` 交接要求。
+5. `mp_screenshot({ sessionId, outPath: "./screenshots/page.png", layoutCheck: "noHorizontalOverflow" })` → 返回实拍 PNG（同时兼容 `path` 别名，返回对齐的 `outPath`/`path` 字段）与布局结论。
 6. `mp_export_contract({ sessionId, outPath: "./tests/flow.json" })` → 将探索轨迹直接固化为回归契约。
 7. `mp_verify_gate({ artifact: "./dist/weapp", contractPath: "./tests/flow.json", strictMocks: true })`（或传 `specPath` 直跑 `.spec.ts`）→ 产出 `seal.json`、`ai-summary.json`（含全量 `handoff` 清单）与 `report.html`。
 

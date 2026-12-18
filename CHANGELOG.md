@@ -2,6 +2,27 @@
 
 All notable changes to `mp-headless-runtime` are documented in this file.
 
+## [1.5.1] - 2026-12-18
+
+### Improved (v1.5.0 Field Feedback Optimizations)
+- **Precision Value-Shape Redaction & Dual Contract SHA Provenance (`src/core/redaction.mjs`, `src/core/runner.mjs`, `src/core/test-runner.mjs`)**:
+  - Eliminated false-positive redaction of non-secret business fields while keeping real PII/secrets redacted: preserves booleans (`is_allow_modify_phone`), small counters/enums (`uin_counter: 0`, `pay_pwd_check_type: "0"`), regex patterns (`^1[3-9]...`), pre-masked values (`6230********2487`), and recursively redacts container config objects (`auth_config`, `mobile_homepage_config`) instead of collapsing them to `"[REDACTED]"`.
+  - Added configurable `redaction: { allowlist, typedPlaceholders }` (supporting semantic markers like `[REDACTED:phone]` / `[REDACTED:card]` / `[REDACTED:idcard]` / `[REDACTED:token]` / `[REDACTED:account]` / `[REDACTED:identity]` / `[REDACTED:secret]` when `typedPlaceholders: true`).
+  - Preserved `manifest.contractSourceSha256` (pre-redaction source SHA) alongside `manifest.contractSha256` (sealed `contract.json` SHA) and added `manifest.redactionCount` / `manifest.redactedPaths` summary.
+- **Memoized Per-Route Risk Scan, `mp_launch` Stage Timings & CLI `--route` / `--changed` Filtering (`src/core/risk-router.mjs`, `src/mcp/session-manager.mjs`, `src/mcp/tools.mjs`, `src/cli.mjs`, `src/core/runner.mjs`, `src/core/test-runner.mjs`)**:
+  - Rewrote `analyzeArtifactRiskByRoute()` with single-pass JS sanitization, cross-route file/JSON/JS/unit memoization, optional selective `{ routes }` scanning, and artifact-fingerprint caching — eliminating redundant disk reads on 300+ route artifacts.
+  - Added structured stage `timings` (`riskScanMs`, `providerBeginMs`, `providerOpenMs`, `snapshotMs`, `totalMs`) to `mp_launch` and `mp_reload`.
+  - Added `--route <glob[,glob2]>` and `--changed <file1,file2>` (reverse component/JS dependency lookup via `resolveAffectedRoutesFromChangedFiles()`) to `run`, `test`, and `mp_verify_gate`.
+- **`unhandledRejections` Noise Reduction & Object Rejection Formatting (`src/core/runner/shared-matchers.mjs`, `src/core/runner.mjs`, `src/core/test-runner.mjs`, `src/mcp/tools.mjs`)**:
+  - Added `formatRejectionReason()` to extract `data.msg` / `errMsg` / `code` / `statusCode` / `url` or truncated JSON instead of displaying `"[object Object]"`.
+  - Classified `No request mock matched in headless runtime` rejections as `kind: 'mock-miss'`, folded them per endpoint into `caseResult.mockMissRejections` & `manifest.mockMissRejectionsSummary` (instead of flooding `unhandledRejections` and `events.jsonl`), and grouped MCP `unhandledRejections` / `newUnhandledRejections` top-N with real `runtime` rejections prioritized first.
+- **`mp_screenshot` Parameter Alignment & Strict Unknown-Argument Guard (`src/mcp/tool-schemas.mjs`, `src/mcp/tools.mjs`, `README.md`)**:
+  - Accepted `path` as an alias for `outPath` in `mp_screenshot`, aligned response fields (`path` + `outPath`), auto-created parent directories, and added `UNKNOWN_TOOL_ARGUMENT` validation across MCP tools so misspelled parameters are never silently ignored.
+- **Route-Level Risk Visibility, Built-In `wx.*` Shim Transparency & Deep Recursive Parser Regression Test (`src/core/handoff.mjs`, `src/core/shims/runtime-wx-shims.mjs`, `src/core/risk-router.mjs`, `tests/v151-feedback-optimizations.test.mjs`)**:
+  - Surfaced `handoff.activeRouteRisk` (`riskLevel`, `requiresOfficialStrict`, `requiresOfficialSmart`, `complexParsers`, `strictNativeReasons`, `bridgedComponents`) and `complex-parser` advisory items in `mp_launch`, `mp_reload`, and `mp_diagnose`.
+  - Exported `BUILT_IN_WX_SHIM_CATALOG` (explicitly documenting P1 built-in shims including `SDKVersion: '3.5.8'`, `wx.getStorageSync` returning `""` on missing keys, `wx.getUpdateManager`, and `wx.getRealtimeLogManager` no-op) and included `builtInShimsUsed` / `noopStubsUsed` inside `scanArtifactWxApiGaps()` (`inspect` & `mp_inspect_artifact`).
+  - Added a dedicated unit regression test covering a 110+ nested-scope Taro + Vue3 recursive `<parser>` + `<trees>` page in `tests/v151-feedback-optimizations.test.mjs`.
+
 ## [1.5.0] - 2026-12-18
 
 ### Added (Ecosystem Fidelity, Official-IDE Parity Scorecard & Benchmark v3)

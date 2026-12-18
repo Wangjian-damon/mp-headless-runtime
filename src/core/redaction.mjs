@@ -221,6 +221,281 @@ const ATTR_KV_RE = /(^|[\s<;,])([A-Za-z_][A-Za-z0-9_.-]{1,40})=(["'])([^"'<>\r\n
 const QUERY_KV_RE = /(^|[?&#\s;,])([A-Za-z0-9_.-]{1,40})=([^&#\s"',;<>]+)/g;
 const URL_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@?#\s]*):([^/@?#\s]+)@/;
 
+const NON_SECRET_META_PREFIXES = new Set([
+  'is',
+  'has',
+  'can',
+  'allow',
+  'enable',
+  'enabled',
+  'show',
+  'hide',
+  'need',
+  'use',
+  'check',
+  'support',
+  'require',
+  'required'
+]);
+
+const NON_SECRET_META_SUFFIXES = new Set([
+  'type',
+  'mode',
+  'flag',
+  'status',
+  'state',
+  'count',
+  'counter',
+  'config',
+  'cfg',
+  'configs',
+  'setting',
+  'settings',
+  'option',
+  'options',
+  'regex',
+  'regexp',
+  'regexps',
+  'pattern',
+  'patterns',
+  'rule',
+  'rules',
+  'switch',
+  'desc',
+  'description',
+  'remark',
+  'remarks',
+  'label',
+  'labels',
+  'title',
+  'tip',
+  'tips',
+  'hint',
+  'placeholder',
+  'len',
+  'length',
+  'limit',
+  'max',
+  'min',
+  'size',
+  'format',
+  'style',
+  'class',
+  'enabled',
+  'allowed',
+  'required',
+  'disabled',
+  'readonly',
+  'visible',
+  'hidden',
+  'modify',
+  'editable',
+  'timeout',
+  'interval',
+  'version',
+  'url',
+  'path',
+  'icon',
+  'img',
+  'image'
+]);
+
+const HIGH_RISK_SHORT_NUMBER_SEGMENTS = new Set(['cvv', 'cvv2', 'pin', 'passcode']);
+const REDACTED_PLACEHOLDER_RE = /^\[REDACTED(?::[a-z0-9_-]+)?\]$|^\[REDACTED_JWT\]$/;
+const PRE_MASKED_VALUE_RE = /\*{3,}/;
+const REGEX_LITERAL_RE = /^\/(?:\\.|[^/\\\r\n])+\/[gimsuydv]*$/;
+const REGEX_ANCHORED_META_RE = /[\[\]\\(){}|+*?$]/;
+
+export function isAlreadyRedactedOrMasked(str) {
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (!trimmed) return false;
+  if (REDACTED_PLACEHOLDER_RE.test(trimmed)) return true;
+  if (
+    PRE_MASKED_VALUE_RE.test(trimmed) &&
+    !BEARER_RE.test(trimmed) &&
+    !JWT_RE.test(trimmed)
+  ) {
+    BEARER_RE.lastIndex = 0;
+    JWT_RE.lastIndex = 0;
+    return true;
+  }
+  BEARER_RE.lastIndex = 0;
+  JWT_RE.lastIndex = 0;
+  return false;
+}
+
+export function isRegexPatternString(str) {
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (trimmed.length < 3 || trimmed.length > 512) return false;
+  if (trimmed.startsWith('^') && REGEX_ANCHORED_META_RE.test(trimmed.slice(1))) {
+    return true;
+  }
+  if (REGEX_LITERAL_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function isNonSecretMetaKey(key) {
+  const segs = splitKeySegments(key);
+  if (segs.length < 2) return false;
+  return NON_SECRET_META_PREFIXES.has(segs[0]) || NON_SECRET_META_SUFFIXES.has(segs[segs.length - 1]);
+}
+
+function isHighRiskShortNumberKey(key) {
+  const segs = splitKeySegments(key);
+  return segs.some((seg) => HIGH_RISK_SHORT_NUMBER_SEGMENTS.has(seg));
+}
+
+function looksLikeConcreteSecretString(str) {
+  const trimmed = str.trim();
+  if (trimmed.length < 8) return false;
+  if (/^\+?\d{11,19}$/.test(trimmed)) return true;
+  if (/^\d{15,17}[\dxX]$/.test(trimmed)) return true;
+  if (/\b(?:Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/i.test(trimmed)) return true;
+  if (/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/.test(trimmed)) return true;
+  return false;
+}
+
+export function getRedactionCategory(key) {
+  const segs = splitKeySegments(key);
+  const joined = segs.join('_');
+  if (
+    segs.some((s) =>
+      ['phone', 'mobile', 'cellphone', 'telephone', 'tel', 'userphone', 'phonenumber', 'phoneno', 'mobileno', 'mobilephone', 'telno'].includes(s)
+    ) ||
+    segs.some((s) => s.length >= 8 && !NON_SENSITIVE_COMPOUND_WORDS.has(s) && s.endsWith('phone'))
+  ) {
+    return 'phone';
+  }
+  if (
+    segs.some((s) => ['idcard', 'idcardno', 'idno', 'idnum', 'idnumber', 'certno', 'certid', 'certnum', 'ssn', 'passport'].includes(s)) ||
+    joined.includes('id_card') ||
+    joined.includes('id_no') ||
+    joined.includes('cert_no')
+  ) {
+    return 'idcard';
+  }
+  if (
+    segs.some((s) => ['bankcard', 'bankcardno', 'cardno', 'cvv', 'cvv2'].includes(s)) ||
+    joined.includes('bank_card') ||
+    joined.includes('card_no') ||
+    joined.includes('card_number')
+  ) {
+    return 'card';
+  }
+  if (
+    segs.some((s) =>
+      ['token', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'csrftoken', 'xcsrftoken', 'bearertoken', 'sessiontoken', 'xauthtoken', 'xaccesstoken', 'authorization', 'cookie', 'setcookie'].includes(s)
+    ) ||
+    segs.some((s) => s.length >= 8 && s.endsWith('token'))
+  ) {
+    return 'token';
+  }
+  if (
+    segs.some((s) =>
+      ['acctno', 'acctid', 'accountno', 'accountid', 'bankacct', 'bankaccount', 'custno', 'custid', 'customerno', 'customerid', 'cifno', 'cifid', 'ecifno', 'ecifid', 'operno', 'operid', 'operatorno', 'operatorid', 'staffno', 'staffid', 'empno', 'empid', 'employeeno', 'employeeid', 'tellerno', 'tellerid', 'clerkno', 'clerkid'].includes(s)
+    ) ||
+    /(?:acct|account|cust|customer|cif|ecif|oper|operator|staff|emp|employee|teller|clerk)_(?:no|id)/.test(joined)
+  ) {
+    return 'account';
+  }
+  if (
+    segs.some((s) => ['openid', 'unionid', 'uin', 'wxid', 'wechatid', 'wxopenid', 'session', 'sessionid', 'sessionkey', 'realname'].includes(s)) ||
+    joined.includes('open_id') ||
+    joined.includes('union_id') ||
+    joined.includes('session_id') ||
+    joined.includes('session_key')
+  ) {
+    return 'identity';
+  }
+  return 'secret';
+}
+
+export function getRedactionPlaceholder(key, { typedPlaceholders = false } = {}) {
+  if (!typedPlaceholders) return '[REDACTED]';
+  return `[REDACTED:${getRedactionCategory(key)}]`;
+}
+
+function compileAllowlistMatcher(allowlist) {
+  if (!allowlist) return null;
+  if (typeof allowlist === 'function') return allowlist;
+  const items = Array.isArray(allowlist) ? allowlist : [...allowlist];
+  if (items.length === 0) return null;
+  const exactKeys = new Set();
+  const pathRegexes = [];
+  for (const raw of items) {
+    if (typeof raw !== 'string') continue;
+    const item = raw.trim();
+    if (!item) continue;
+    if (!item.includes('.') && !item.includes('*')) {
+      exactKeys.add(item);
+      exactKeys.add(item.toLowerCase());
+    } else {
+      const escaped = item
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\\\.\\\*|\*/g, (m) => (m === '*' ? '[^.]*' : '.*'));
+      pathRegexes.push(new RegExp(`^${escaped}$`, 'i'));
+    }
+  }
+  return (key, fullPath) => {
+    if (exactKeys.has(key) || exactKeys.has(String(key).toLowerCase())) return true;
+    if (fullPath) {
+      const normalized = fullPath.replace(/\[\d+\]/g, '');
+      for (const re of pathRegexes) {
+        if (re.test(fullPath) || re.test(normalized)) return true;
+      }
+    }
+    return false;
+  };
+}
+
+function recordRedaction(stats, fieldPath) {
+  if (!stats || typeof stats !== 'object') return;
+  stats.count = (stats.count || 0) + 1;
+  if (fieldPath) {
+    if (!stats._pathSet) {
+      stats._pathSet = new Set(Array.isArray(stats.paths) ? stats.paths : []);
+    }
+    if (!Array.isArray(stats.paths)) {
+      stats.paths = [];
+    }
+    if (!stats._pathSet.has(fieldPath)) {
+      stats._pathSet.add(fieldPath);
+      stats.paths.push(fieldPath);
+    }
+  }
+}
+
+function redactSensitiveScalarValue(key, value, { typedPlaceholders = false, stats = null, fieldPath = '', stringOpts = null } = {}) {
+  if (value === null || value === undefined || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return value;
+    const digitLen = String(Math.abs(Math.trunc(value))).length;
+    if (isHighRiskShortNumberKey(key) || (digitLen >= 6 && !isNonSecretMetaKey(key))) {
+      recordRedaction(stats, fieldPath);
+      return getRedactionPlaceholder(key, { typedPlaceholders });
+    }
+    return value;
+  }
+  if (typeof value === 'string') {
+    if (!value) return value;
+    if (isAlreadyRedactedOrMasked(value) || isRegexPatternString(value)) {
+      return value;
+    }
+    if (isNonSecretMetaKey(key) && !looksLikeConcreteSecretString(value)) {
+      return redactStringValue(value, stringOpts || {});
+    }
+    recordRedaction(stats, fieldPath);
+    return getRedactionPlaceholder(key, { typedPlaceholders });
+  }
+  return value;
+}
+
 const SENSITIVE_KEY_CACHE = new Map();
 const MAX_SENSITIVE_KEY_CACHE = 4096;
 
@@ -415,9 +690,10 @@ function redactInlineSensitivePatterns(str) {
   return val;
 }
 
-function maybeCollectSecretScalar(val, outSet, maxValues) {
+function maybeCollectSecretScalar(val, outSet, maxValues, key = '') {
   if (outSet.size >= maxValues) return;
   if (typeof val === 'number' && Number.isFinite(val)) {
+    if (isNonSecretMetaKey(key)) return;
     const s = String(val);
     if (s.length >= 6) outSet.add(s);
     return;
@@ -425,7 +701,8 @@ function maybeCollectSecretScalar(val, outSet, maxValues) {
   if (typeof val !== 'string') return;
   const trimmed = val.trim();
   if (trimmed.length < 6 || trimmed.length > 256) return;
-  if (trimmed === '[REDACTED]' || trimmed === '[REDACTED_JWT]') return;
+  if (isAlreadyRedactedOrMasked(trimmed) || isRegexPatternString(trimmed)) return;
+  if (isNonSecretMetaKey(key) && !looksLikeConcreteSecretString(trimmed)) return;
   if (/^https?:\/\//i.test(trimmed)) return;
   // Extract token portion from "Bearer <tok>" / "Basic <tok>"
   const bearerMatch = /^(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/]+=*)$/i.exec(trimmed);
@@ -444,8 +721,13 @@ function maybeCollectSecretScalar(val, outSet, maxValues) {
  * so value-based taint scrubbing catches secrets copied into minified/anonymous keys
  * (such as Taro virtual DOM `cn/v` nodes, `oid`, or console logs).
  */
-export function collectSensitiveValues(value, outSet = new Set(), { maxDepth = 12, maxValues = 200, depth = 0, jsonDepth = 0, seen = new WeakSet() } = {}) {
+export function collectSensitiveValues(
+  value,
+  outSet = new Set(),
+  { maxDepth = 12, maxValues = 200, depth = 0, jsonDepth = 0, allowlist = null, currentPath = '', seen = new WeakSet() } = {}
+) {
   if (value === null || value === undefined || outSet.size >= maxValues) return outSet;
+  const allowMatcher = compileAllowlistMatcher(allowlist);
   if (typeof value === 'string') {
     // Also inspect URL query params and embedded JSON strings for sensitive keys
     if (value.includes('?')) {
@@ -459,7 +741,9 @@ export function collectSensitiveValues(value, outSet = new Set(), { maxDepth = 1
           let v = pair.slice(eqIdx + 1);
           try { k = decodeURIComponent(k); } catch {}
           try { v = decodeURIComponent(v); } catch {}
-          if (isSensitiveKey(k)) maybeCollectSecretScalar(v, outSet, maxValues);
+          if (isSensitiveKey(k) && !(allowMatcher && allowMatcher(k, currentPath ? `${currentPath}.${k}` : k))) {
+            maybeCollectSecretScalar(v, outSet, maxValues, k);
+          }
         }
       }
     }
@@ -468,7 +752,7 @@ export function collectSensitiveValues(value, outSet = new Set(), { maxDepth = 1
       if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
         try {
           const parsed = JSON.parse(trimmed);
-          collectSensitiveValues(parsed, outSet, { maxDepth, maxValues, depth: 0, jsonDepth: jsonDepth + 1 });
+          collectSensitiveValues(parsed, outSet, { maxDepth, maxValues, depth: 0, jsonDepth: jsonDepth + 1, allowlist: allowMatcher, currentPath });
         } catch {
           // ignore non-JSON
         }
@@ -482,20 +766,23 @@ export function collectSensitiveValues(value, outSet = new Set(), { maxDepth = 1
   try {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length && outSet.size < maxValues; i += 1) {
-        collectSensitiveValues(value[i], outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, seen });
+        const itemPath = currentPath ? `${currentPath}[${i}]` : `[${i}]`;
+        collectSensitiveValues(value[i], outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, allowlist: allowMatcher, currentPath: itemPath, seen });
       }
       return outSet;
     }
     for (const [k, v] of Object.entries(value)) {
       if (outSet.size >= maxValues) break;
-      if (isSensitiveKey(k)) {
+      const fieldPath = currentPath ? `${currentPath}.${k}` : k;
+      const isAllowed = allowMatcher ? allowMatcher(k, fieldPath) : false;
+      if (!isAllowed && isSensitiveKey(k)) {
         if (typeof v === 'string' || typeof v === 'number') {
-          maybeCollectSecretScalar(v, outSet, maxValues);
+          maybeCollectSecretScalar(v, outSet, maxValues, k);
         } else if (v && typeof v === 'object') {
-          collectSensitiveValues(v, outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, seen });
+          collectSensitiveValues(v, outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, allowlist: allowMatcher, currentPath: fieldPath, seen });
         }
       } else {
-        collectSensitiveValues(v, outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, seen });
+        collectSensitiveValues(v, outSet, { maxDepth, maxValues, depth: depth + 1, jsonDepth, allowlist: allowMatcher, currentPath: fieldPath, seen });
       }
     }
   } finally {
@@ -563,12 +850,21 @@ export function redactSensitiveData(
     redactEmbeddedJson = true,
     jsonDepth = 0,
     secretValuesRe = null,
+    allowlist = null,
+    typedPlaceholders = false,
+    stats = null,
+    currentPath = '',
     seen = new WeakSet()
   } = {}
 ) {
   if (value === null || value === undefined) return value;
+  const allowMatcher = compileAllowlistMatcher(allowlist);
   if (typeof value === 'string') {
-    return redactStringValue(value, { maxStringLength, redactEmbeddedJson, jsonDepth, maxDepth, secretValuesRe });
+    const cleaned = redactStringValue(value, { maxStringLength, redactEmbeddedJson, jsonDepth, maxDepth, secretValuesRe });
+    if (stats && cleaned !== value) {
+      recordRedaction(stats, currentPath);
+    }
+    return cleaned;
   }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (typeof value !== 'object') return String(value);
@@ -579,7 +875,7 @@ export function redactSensitiveData(
   seen.add(value);
 
   try {
-    const nextOpts = {
+    const baseOpts = {
       maxDepth,
       maxStringLength,
       maxArrayLength,
@@ -587,13 +883,17 @@ export function redactSensitiveData(
       redactEmbeddedJson,
       jsonDepth,
       secretValuesRe,
+      allowlist: allowMatcher,
+      typedPlaceholders,
+      stats,
       seen
     };
     if (Array.isArray(value)) {
       const limit = maxArrayLength > 0 ? Math.min(value.length, maxArrayLength) : value.length;
       const out = [];
       for (let i = 0; i < limit; i += 1) {
-        out.push(redactSensitiveData(value[i], depth + 1, nextOpts));
+        const itemPath = currentPath ? `${currentPath}[${i}]` : `[${i}]`;
+        out.push(redactSensitiveData(value[i], depth + 1, { ...baseOpts, currentPath: itemPath }));
       }
       if (maxArrayLength > 0 && value.length > maxArrayLength) {
         out.push(`...(${value.length - maxArrayLength} more items)`);
@@ -606,12 +906,49 @@ export function redactSensitiveData(
     const limit = maxObjectKeys > 0 ? Math.min(entries.length, maxObjectKeys) : entries.length;
     for (let i = 0; i < limit; i += 1) {
       const [k, v] = entries[i];
-      if (isSensitiveKey(k)) {
-        out[k] = '[REDACTED]';
+      const fieldPath = currentPath ? `${currentPath}.${k}` : k;
+      const isAllowed = allowMatcher ? allowMatcher(k, fieldPath) : false;
+      if (!isAllowed && isSensitiveKey(k)) {
+        if (v === null || v === undefined || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+          out[k] = redactSensitiveScalarValue(k, v, {
+            typedPlaceholders,
+            stats,
+            fieldPath,
+            stringOpts: { maxStringLength, redactEmbeddedJson, jsonDepth, maxDepth, secretValuesRe }
+          });
+        } else if (Array.isArray(v)) {
+          const arrLimit = maxArrayLength > 0 ? Math.min(v.length, maxArrayLength) : v.length;
+          const redactedArr = [];
+          for (let j = 0; j < arrLimit; j += 1) {
+            const elem = v[j];
+            const elemPath = `${fieldPath}[${j}]`;
+            if (elem !== null && typeof elem === 'object') {
+              redactedArr.push(redactSensitiveData(elem, depth + 1, { ...baseOpts, currentPath: elemPath }));
+            } else {
+              redactedArr.push(
+                redactSensitiveScalarValue(k, elem, {
+                  typedPlaceholders,
+                  stats,
+                  fieldPath: elemPath,
+                  stringOpts: { maxStringLength, redactEmbeddedJson, jsonDepth, maxDepth, secretValuesRe }
+                })
+              );
+            }
+          }
+          if (maxArrayLength > 0 && v.length > maxArrayLength) {
+            redactedArr.push(`...(${v.length - maxArrayLength} more items)`);
+          }
+          out[k] = redactedArr;
+        } else {
+          // Preserve config/container object shape and recursively redact sensitive leaves inside
+          out[k] = redactSensitiveData(v, depth + 1, { ...baseOpts, currentPath: fieldPath });
+        }
       } else if (STRUCTURAL_EVIDENCE_KEYS.has(k) && typeof v === 'string') {
         out[k] = v;
+      } else if (isAllowed && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined)) {
+        out[k] = v;
       } else {
-        out[k] = redactSensitiveData(v, depth + 1, nextOpts);
+        out[k] = redactSensitiveData(v, depth + 1, { ...baseOpts, currentPath: fieldPath });
       }
     }
     if (maxObjectKeys > 0 && entries.length > maxObjectKeys) {
@@ -628,7 +965,10 @@ export function redactSensitiveData(
  * writing sealed evidence files (`results.json`, `traces/*.json`, `events.jsonl`,
  * `assertions.csv`, `manifest.unmatchedRequestsSummary`) and rendering `report.html`.
  */
-export function redactForEvidence(value, { extraSecretValues = null } = {}) {
+export function redactForEvidence(
+  value,
+  { extraSecretValues = null, allowlist = null, typedPlaceholders = false, stats = null, currentPath = '' } = {}
+) {
   const secretValuesRe = extraSecretValues instanceof RegExp ? extraSecretValues : buildSecretValuesRegex(extraSecretValues);
   return redactSensitiveData(value, 0, {
     maxDepth: 16,
@@ -636,7 +976,11 @@ export function redactForEvidence(value, { extraSecretValues = null } = {}) {
     maxArrayLength: 0,
     maxObjectKeys: 0,
     redactEmbeddedJson: true,
-    secretValuesRe
+    secretValuesRe,
+    allowlist,
+    typedPlaceholders,
+    stats,
+    currentPath
   });
 }
 
@@ -667,7 +1011,10 @@ export function redactNetworkLogEntry(entry) {
           : redactSensitiveData(c, 0, { maxDepth: 8, maxStringLength: 1000 })
       );
     } else if (isSensitiveKey(k)) {
-      out[k] = '[REDACTED]';
+      out[k] =
+        v !== null && typeof v === 'object'
+          ? redactSensitiveData(v, 0, { maxDepth: 10, maxStringLength: 2000 })
+          : redactSensitiveScalarValue(k, v);
     } else {
       out[k] = redactSensitiveData(v, 0, { maxDepth: 10, maxStringLength: 2000 });
     }
@@ -732,25 +1079,42 @@ function redactRouteString(route, secretValuesRe) {
   return `${pathPart}${suffixPart}`;
 }
 
-function redactContractStep(step, secretValuesRe) {
+function redactContractStep(step, secretValuesRe, { allowlist = null, typedPlaceholders = false, stats = null, currentPath = '' } = {}) {
   if (!step || typeof step !== 'object') return step;
+  const allowMatcher = compileAllowlistMatcher(allowlist);
   const out = {};
-  const isSensitiveStorageAssert = step.op === 'storageAssert' && typeof step.key === 'string' && isSensitiveKey(step.key);
+  const isSensitiveStorageAssert =
+    step.op === 'storageAssert' &&
+    typeof step.key === 'string' &&
+    isSensitiveKey(step.key) &&
+    !(allowMatcher && allowMatcher(step.key, `${currentPath}.storage.${step.key}`));
   for (const [k, v] of Object.entries(step)) {
+    const fieldPath = currentPath ? `${currentPath}.${k}` : k;
+    const isAllowed = allowMatcher ? allowMatcher(k, fieldPath) : false;
     if (CONTRACT_STRUCTURAL_STEP_KEYS.has(k)) {
       out[k] = v;
     } else if (k === 'route' && typeof v === 'string') {
-      out[k] = redactRouteString(v, secretValuesRe);
+      const nextRoute = redactRouteString(v, secretValuesRe);
+      if (stats && nextRoute !== v) recordRedaction(stats, fieldPath);
+      out[k] = nextRoute;
     } else if (k === 'urlIncludes' && typeof v === 'string') {
-      out[k] = redactRouteString(v, secretValuesRe);
+      const nextUrl = redactRouteString(v, secretValuesRe);
+      if (stats && nextUrl !== v) recordRedaction(stats, fieldPath);
+      out[k] = nextUrl;
     } else if (isSensitiveStorageAssert && (k === 'expected' || k === 'expectedValue')) {
-      out[k] = '[REDACTED]';
+      out[k] = redactSensitiveScalarValue(step.key, v, { typedPlaceholders, stats, fieldPath });
     } else if (k === 'expected' && typeof v === 'number') {
       out[k] = v;
-    } else if (isSensitiveKey(k)) {
-      out[k] = '[REDACTED]';
+    } else if (!isAllowed && isSensitiveKey(k)) {
+      if (v !== null && typeof v === 'object') {
+        out[k] = redactForEvidence(v, { extraSecretValues: secretValuesRe, allowlist: allowMatcher, typedPlaceholders, stats, currentPath: fieldPath });
+      } else {
+        out[k] = redactSensitiveScalarValue(k, v, { typedPlaceholders, stats, fieldPath });
+      }
+    } else if (isAllowed && (v === null || typeof v !== 'object')) {
+      out[k] = v;
     } else {
-      out[k] = redactForEvidence(v, { extraSecretValues: secretValuesRe });
+      out[k] = redactForEvidence(v, { extraSecretValues: secretValuesRe, allowlist: allowMatcher, typedPlaceholders, stats, currentPath: fieldPath });
     }
   }
   return out;
@@ -760,59 +1124,92 @@ function redactContractStep(step, secretValuesRe) {
  * Redacts sensitive secrets from a contract before sealing it into `contract.json`
  * while preserving all structural fields required by `validateContract()` and `evaluateGate()`.
  */
-export function redactContractForEvidence(contract, { extraSecretValues = null } = {}) {
+export function redactContractForEvidence(
+  contract,
+  { extraSecretValues = null, allowlist = null, typedPlaceholders = undefined, stats = null } = {}
+) {
   if (!contract || typeof contract !== 'object') return contract;
+  const contractRedactionCfg = contract.redaction && typeof contract.redaction === 'object' ? contract.redaction : null;
+  const effectiveAllowlist = [
+    ...(Array.isArray(contractRedactionCfg?.allowlist) ? contractRedactionCfg.allowlist : []),
+    ...(Array.isArray(allowlist) ? allowlist : [])
+  ];
+  const allowMatcher = compileAllowlistMatcher(
+    typeof allowlist === 'function' ? allowlist : effectiveAllowlist.length > 0 ? effectiveAllowlist : null
+  );
+  const effectiveTyped =
+    typedPlaceholders !== undefined ? Boolean(typedPlaceholders) : Boolean(contractRedactionCfg?.typedPlaceholders);
+
   const combinedSecrets = new Set();
   if (extraSecretValues && !(extraSecretValues instanceof RegExp)) {
     for (const s of extraSecretValues) combinedSecrets.add(s);
   }
-  collectSensitiveValues(contract.storage, combinedSecrets);
-  collectSensitiveValues(contract.sharedStorage, combinedSecrets);
-  collectSensitiveValues(contract.mocks, combinedSecrets);
-  collectSensitiveValues(contract.sharedMocks, combinedSecrets);
-  collectSensitiveValues(contract.presets, combinedSecrets);
-  collectSensitiveValues(contract.systemInfo, combinedSecrets);
-  for (const tc of contract.cases || []) {
+  const collectOpts = allowMatcher ? { allowlist: allowMatcher } : {};
+  collectSensitiveValues(contract.storage, combinedSecrets, { ...collectOpts, currentPath: 'storage' });
+  collectSensitiveValues(contract.sharedStorage, combinedSecrets, { ...collectOpts, currentPath: 'sharedStorage' });
+  collectSensitiveValues(contract.mocks, combinedSecrets, { ...collectOpts, currentPath: 'mocks' });
+  collectSensitiveValues(contract.sharedMocks, combinedSecrets, { ...collectOpts, currentPath: 'sharedMocks' });
+  collectSensitiveValues(contract.presets, combinedSecrets, { ...collectOpts, currentPath: 'presets' });
+  collectSensitiveValues(contract.systemInfo, combinedSecrets, { ...collectOpts, currentPath: 'systemInfo' });
+  for (const [cIdx, tc] of (contract.cases || []).entries()) {
     if (!tc || typeof tc !== 'object') continue;
-    collectSensitiveValues(tc.route, combinedSecrets);
-    collectSensitiveValues(tc.storage, combinedSecrets);
-    collectSensitiveValues(tc.mocks, combinedSecrets);
-    collectSensitiveValues(tc.systemInfo, combinedSecrets);
+    collectSensitiveValues(tc.route, combinedSecrets, { ...collectOpts, currentPath: `cases[${cIdx}].route` });
+    collectSensitiveValues(tc.storage, combinedSecrets, { ...collectOpts, currentPath: `cases[${cIdx}].storage` });
+    collectSensitiveValues(tc.mocks, combinedSecrets, { ...collectOpts, currentPath: `cases[${cIdx}].mocks` });
+    collectSensitiveValues(tc.systemInfo, combinedSecrets, { ...collectOpts, currentPath: `cases[${cIdx}].systemInfo` });
   }
   const secretValuesRe =
     extraSecretValues instanceof RegExp ? extraSecretValues : buildSecretValuesRegex(combinedSecrets);
 
+  const commonOpts = {
+    extraSecretValues: secretValuesRe,
+    allowlist: allowMatcher,
+    typedPlaceholders: effectiveTyped,
+    stats
+  };
+
   const out = { ...contract };
   for (const field of ['storage', 'sharedStorage', 'mocks', 'sharedMocks', 'presets', 'systemInfo']) {
     if (out[field] !== undefined) {
-      out[field] = redactForEvidence(out[field], { extraSecretValues: secretValuesRe });
+      out[field] = redactForEvidence(out[field], { ...commonOpts, currentPath: field });
     }
   }
   for (const stepListField of ['beforeSteps', 'afterSteps']) {
     if (Array.isArray(out[stepListField])) {
-      out[stepListField] = out[stepListField].map((st) => redactContractStep(st, secretValuesRe));
+      out[stepListField] = out[stepListField].map((st, idx) =>
+        redactContractStep(st, secretValuesRe, { ...commonOpts, currentPath: `${stepListField}[${idx}]` })
+      );
     }
   }
   if (Array.isArray(contract.cases)) {
-    out.cases = contract.cases.map((tc) => {
+    out.cases = contract.cases.map((tc, cIdx) => {
       if (!tc || typeof tc !== 'object') return tc;
+      const casePrefix = `cases[${cIdx}]`;
       const safeTc = { ...tc };
       if (typeof safeTc.route === 'string') {
-        safeTc.route = redactRouteString(safeTc.route, secretValuesRe);
+        const nextRoute = redactRouteString(safeTc.route, secretValuesRe);
+        if (stats && nextRoute !== safeTc.route) recordRedaction(stats, `${casePrefix}.route`);
+        safeTc.route = nextRoute;
       }
       if (typeof safeTc.title === 'string') {
-        safeTc.title = redactString(safeTc.title, { secretValuesRe });
+        const nextTitle = redactStringValue(safeTc.title, { maxStringLength: 0, redactEmbeddedJson: true, jsonDepth: 0, maxDepth: 12, secretValuesRe });
+        if (stats && nextTitle !== safeTc.title) recordRedaction(stats, `${casePrefix}.title`);
+        safeTc.title = nextTitle;
       }
       if (typeof safeTc.summary === 'string') {
-        safeTc.summary = redactString(safeTc.summary, { secretValuesRe });
+        const nextSummary = redactStringValue(safeTc.summary, { maxStringLength: 0, redactEmbeddedJson: true, jsonDepth: 0, maxDepth: 12, secretValuesRe });
+        if (stats && nextSummary !== safeTc.summary) recordRedaction(stats, `${casePrefix}.summary`);
+        safeTc.summary = nextSummary;
       }
       for (const field of ['storage', 'mocks', 'systemInfo']) {
         if (safeTc[field] !== undefined) {
-          safeTc[field] = redactForEvidence(safeTc[field], { extraSecretValues: secretValuesRe });
+          safeTc[field] = redactForEvidence(safeTc[field], { ...commonOpts, currentPath: `${casePrefix}.${field}` });
         }
       }
       if (Array.isArray(safeTc.steps)) {
-        safeTc.steps = safeTc.steps.map((st) => redactContractStep(st, secretValuesRe));
+        safeTc.steps = safeTc.steps.map((st, sIdx) =>
+          redactContractStep(st, secretValuesRe, { ...commonOpts, currentPath: `${casePrefix}.steps[${sIdx}]` })
+        );
       }
       return safeTc;
     });

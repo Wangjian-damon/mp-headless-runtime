@@ -8,13 +8,16 @@ import * as nodeModule from 'node:module';
 import { digestTree, sha256, stableJson, toCsv, serializeDiagnosticValue } from './evidence.mjs';
 import { validateContract, requiredCapabilityForOp, analyzeContractCapabilities } from './contract.mjs';
 import { normalizeTraceMode, parseShardSpec } from './config.mjs';
-import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './risk-router.mjs';
+import {
+  analyzeArtifactRisk,
+  analyzeArtifactRiskByRoute,
+  matchesRoutePattern
+} from './risk-router.mjs';
 import { buildHandoffManifest } from './handoff.mjs';
 import { buildMissingMockSuggestions, loadReplayMocks } from './network-mocks.mjs';
 import {
   collectSensitiveValues,
   isSensitiveKey,
-  redactContractForEvidence,
   redactForEvidence,
   redactNetworkLogs,
   redactSensitiveData,
@@ -31,7 +34,10 @@ import { createHybridProvider } from '../providers/hybrid.mjs';
 import { computeStateDiff } from './ux-audit.mjs';
 import { startCpuProfiler, recordRouteTransitionIfChanged, finalizeCaseObservability, finalizeRunObservability } from './observability.mjs';
 import {
-  TEARDOWN_NAV_REJECTION_RE,
+  handleRunnerUnhandledRejection,
+  prepareRedactedEvidence,
+  resolveEffectiveRouteFilter,
+  summarizeRunMockMissRejections,
   summarizeRunUx,
   normalizeExpectedFail,
   isExpectedFailExpired,
@@ -338,6 +344,8 @@ export async function runProgrammaticTests({
   shard = null,
   grep = null,
   acFilter = null,
+  routeFilter = null,
+  changedFiles = null,
   trace = undefined,
   strictMocks = false,
   updateBaselines = false,
@@ -350,7 +358,8 @@ export async function runProgrammaticTests({
   defaultRoute = null,
   uxAudit = false,
   bootMode = 'entry-navigate',
-  cpuProfile = false
+  cpuProfile = false,
+  redaction = null
 }) {
   if (bootMode !== 'entry-navigate' && bootMode !== 'direct') {
     throw new Error(`invalid bootMode: ${bootMode} (expected entry-navigate | direct)`);
@@ -432,7 +441,7 @@ async function importSpecFile(absPath, stamp) {
     throw new Error('No programmatic tests were registered.');
   }
 
-  // Filter: .only, --grep, --ac, --shard
+  // Filter: .only, --grep, --ac, --route, --changed, --shard
   let selectedTests = registry.tests.slice();
   const hasOnly = selectedTests.some((t) => t.only);
   if (hasOnly) {
@@ -446,7 +455,15 @@ async function importSpecFile(absPath, stamp) {
   if (acSet) {
     selectedTests = selectedTests.filter((t) => acSet.has(t.ac));
   }
-  const filtered = Boolean(hasOnly || grepRe || acSet);
+  const { effectiveRouteFilter } = await resolveEffectiveRouteFilter({
+    artifactRoot: root,
+    routeFilter,
+    changedFiles
+  });
+  if (effectiveRouteFilter.length > 0) {
+    selectedTests = selectedTests.filter((t) => matchesRoutePattern(t.route || fallbackRoute, effectiveRouteFilter));
+  }
+  const filtered = Boolean(hasOnly || grepRe || acSet || effectiveRouteFilter.length > 0);
   const preShardTotal = selectedTests.length;
   const fullSuiteSha256 = sha256(
     stableJson({
@@ -467,7 +484,9 @@ async function importSpecFile(absPath, stamp) {
     };
   }
   if (selectedTests.length === 0) {
-    throw new Error(`No programmatic tests matched filters (grep=${grep || ''}, ac=${acFilter?.join(',') || ''}, shard=${shard || ''}).`);
+    throw new Error(
+      `No programmatic tests matched filters (grep=${grep || ''}, ac=${acFilter?.join(',') || ''}, route=${effectiveRouteFilter.join(',')}, shard=${shard || ''}).`
+    );
   }
 
   let replayMocks = [];
@@ -506,44 +525,26 @@ async function importSpecFile(absPath, stamp) {
 
   const globalEvents = [];
   const onUnhandledRejection = (reason) => {
-    const ctx = activeContextStorage.getStore();
-    const rawMessage = reason instanceof Error ? reason.message : String(reason);
-    const message = redactString(rawMessage);
-    const stack = reason instanceof Error && reason.stack ? redactString(reason.stack) : null;
-    if (ctx && ctx.inTeardown && TEARDOWN_NAV_REJECTION_RE.test(rawMessage)) {
-      const warning = { source: 'close.unhandledRejection', message, stack };
-      if (!ctx.caseResult.cleanupWarning) ctx.caseResult.cleanupWarning = warning;
-      ctx.recordEvent({
-        caseId: ctx.tc.id,
-        iteration: ctx.iteration,
-        kind: 'cleanupWarning',
-        source: warning.source,
-        previousStatus: ctx.caseResult.status,
-        message,
-        stack
-      });
-      return;
-    }
-    if (ctx) {
-      ctx.caseResult.unhandledRejections.push({ message, stack });
-      ctx.recordEvent({
-        caseId: ctx.tc.id,
-        iteration: ctx.iteration,
-        kind: 'unhandledRejection',
-        message,
-        stack
-      });
-    } else {
-      globalEvents.push({
-        id: randomUUID(),
-        at: new Date().toISOString(),
-        caseId: '__GLOBAL__',
-        iteration: 0,
-        kind: 'unhandledRejection',
-        message,
-        stack
-      });
-    }
+    handleRunnerUnhandledRejection({
+      reason,
+      ctx: activeContextStorage.getStore(),
+      globalEvents,
+      globalCaseId: '__GLOBAL__',
+      globalIteration: 0,
+      onTeardownWarning: (ctx, { message, stack }) => {
+        const warning = { source: 'close.unhandledRejection', message, stack };
+        if (!ctx.caseResult.cleanupWarning) ctx.caseResult.cleanupWarning = warning;
+        ctx.recordEvent({
+          caseId: ctx.tc.id,
+          iteration: ctx.iteration,
+          kind: 'cleanupWarning',
+          source: warning.source,
+          previousStatus: ctx.caseResult.status,
+          message,
+          stack
+        });
+      }
+    });
   };
 
   process.on('unhandledRejection', onUnhandledRejection);
@@ -597,6 +598,7 @@ async function importSpecFile(absPath, stamp) {
           tracePath: null,
           diagnostics: [],
           unhandledRejections: [],
+          mockMissRejections: [],
           cleanupWarning: null,
           errorMessage: skipReason,
           errorStack: null,
@@ -637,6 +639,7 @@ async function importSpecFile(absPath, stamp) {
           tracePath: null,
           diagnostics: [],
           unhandledRejections: [],
+          mockMissRejections: [],
           cleanupWarning: null,
           errorMessage: `GLOBAL_TIMEOUT: exceeded ${globalTimeoutMs}ms`,
           errorStack: null,
@@ -692,6 +695,7 @@ async function importSpecFile(absPath, stamp) {
           tracePath: null,
           diagnostics: [],
           unhandledRejections: [],
+          mockMissRejections: [],
           cleanupWarning: null,
           errorMessage: null,
           errorStack: null,
@@ -1398,6 +1402,7 @@ async function importSpecFile(absPath, stamp) {
   const uniqueNonces = [...new Set(runtimeIdentities.map((r) => r.buildNonce).filter(Boolean))];
   const uniqueSentinels = [...new Set(runtimeIdentities.map((r) => r.sentinel).filter(Boolean))];
   const unmatchedRequestsSummary = buildMissingMockSuggestions(results);
+  const mockMissRejectionsSummary = summarizeRunMockMissRejections(results);
   const capabilityPreflight = analyzeContractCapabilities(materializedContract, activeProvider.name, caps);
   const runtimeMeta = await getRuntimeMetadata();
 
@@ -1414,6 +1419,7 @@ async function importSpecFile(absPath, stamp) {
     concurrency: { requested: 1, effective: 1 },
     parallelExecution: { mode: 'serial', workerProcesses: 0 },
     unmatchedRequestsSummary,
+    mockMissRejectionsSummary,
     retries,
     caseTimeoutMs,
     globalTimeoutMs,
@@ -1448,7 +1454,10 @@ async function importSpecFile(absPath, stamp) {
     },
     artifactBefore: { files: artifactBefore.files, sha256: artifactBefore.sha256 },
     artifactAfter: { files: artifactAfter.files, sha256: artifactAfter.sha256 },
+    contractSourceSha256: sha256(stableJson(materializedContract)),
     contractSha256: sha256(stableJson(materializedContract)),
+    redactionCount: 0,
+    redactedPaths: [],
     repeat: 1,
     timings: {
       totalMs,
@@ -1459,11 +1468,15 @@ async function importSpecFile(absPath, stamp) {
     }
   };
 
-  const safeContract = redactContractForEvidence(materializedContract, { extraSecretValues: runSecretValues });
-  manifest.contractSha256 = sha256(stableJson(safeContract));
-  const safeResults = redactForEvidence(results, { extraSecretValues: runSecretValues });
-  const safeEvents = redactForEvidence(events, { extraSecretValues: runSecretValues });
-  const safeAssertionRows = redactForEvidence(assertionRows, { extraSecretValues: runSecretValues });
+  const { safeContract, safeResults, safeEvents, safeAssertionRows } = prepareRedactedEvidence({
+    contract: materializedContract,
+    results,
+    events,
+    assertionRows,
+    runSecretValues,
+    redaction,
+    manifest
+  });
 
   await writeSealedEvidenceBundle({
     dir,

@@ -23,6 +23,56 @@ const DEFAULT_SYSTEM_INFO_BASELINE = {
 };
 
 /**
+ * Transparent catalog of built-in `wx.*` fidelity patches, synthetic shims, and no-op stubs
+ * installed by `installRuntimeFidelityShims()`. Used by `scanArtifactWxApiGaps()` and
+ * `mp_inspect_artifact` / `inspect` so callers know exactly which detected wx APIs are
+ * behavior-patched, synthetically shimmed, or no-op stubbed.
+ */
+export const BUILT_IN_WX_SHIM_CATALOG = [
+  { api: 'getStorageSync', kind: 'behavior-patch', note: 'Returns "" instead of undefined for missing keys (real-device WeChat behavior).' },
+  { api: 'getSystemInfoSync', kind: 'behavior-patch', note: `Supplies realistic baseline (SDKVersion="${DEFAULT_SYSTEM_INFO_BASELINE.SDKVersion}", version="${DEFAULT_SYSTEM_INFO_BASELINE.version}").` },
+  { api: 'getAppBaseInfoSync', kind: 'behavior-patch', note: `Supplies realistic SDKVersion="${DEFAULT_SYSTEM_INFO_BASELINE.SDKVersion}" baseline.` },
+  { api: 'getMenuButtonBoundingClientRect', kind: 'behavior-patch', note: 'Aligns capsule geometry with active device profile statusBarHeight and windowWidth.' },
+  { api: 'getUpdateManager', kind: 'synthetic-shim', note: 'Triggers onCheckForUpdate({ hasUpdate: false }) asynchronously; applyUpdate/onUpdateReady/onUpdateFailed are no-ops.' },
+  { api: 'getRealtimeLogManager', kind: 'noop-stub', note: 'Built-in no-op realtime logger (info/warn/error/setFilterMsg/addFilterMsg/in/tag).' },
+  { api: 'getScreenBrightness', kind: 'synthetic-shim', note: 'Returns in-memory screen brightness (default 0.8).' },
+  { api: 'setScreenBrightness', kind: 'synthetic-shim', note: 'Stores brightness value in memory and resolves ok.' },
+  { api: 'setKeepScreenOn', kind: 'noop-stub', note: 'Resolves ok without controlling hardware screen state.' },
+  { api: 'getBatteryInfo', kind: 'synthetic-shim', note: 'Returns synthetic { level: 100, isCharging: false }.' },
+  { api: 'getBatteryInfoSync', kind: 'synthetic-shim', note: 'Returns synthetic { level: 100, isCharging: false }.' },
+  { api: 'vibrateShort', kind: 'noop-stub', note: 'No-op haptic feedback resolving ok.' },
+  { api: 'vibrateLong', kind: 'noop-stub', note: 'No-op haptic feedback resolving ok.' },
+  { api: 'hideHomeButton', kind: 'noop-stub', note: 'No-op UI chrome API resolving ok.' },
+  { api: 'setEnableDebug', kind: 'noop-stub', note: 'No-op debug toggle resolving ok.' },
+  { api: 'authorize', kind: 'synthetic-shim', note: 'Synthetic auth grant resolving ok (handoff-relevant).' },
+  { api: 'checkSession', kind: 'synthetic-shim', note: 'Synthetic valid session resolving ok (handoff-relevant).' },
+  { api: 'requirePrivacyAuthorize', kind: 'synthetic-shim', note: 'Synthetic privacy approval resolving ok (handoff-relevant).' },
+  { api: 'hideKeyboard', kind: 'noop-stub', note: 'No-op keyboard dismissal resolving ok.' },
+  { api: 'makePhoneCall', kind: 'noop-stub', note: 'No-op dialer stub resolving ok (handoff-relevant).' },
+  { api: 'preloadAssets', kind: 'noop-stub', note: 'No-op asset preload resolving ok.' },
+  { api: 'previewMedia', kind: 'noop-stub', note: 'No-op media preview resolving ok (handoff-relevant).' },
+  { api: 'setTabBarStyle', kind: 'noop-stub', note: 'No-op tabBar style API resolving ok.' },
+  { api: 'setTabBarItem', kind: 'noop-stub', note: 'No-op tabBar item API resolving ok.' },
+  { api: 'showTabBar', kind: 'noop-stub', note: 'No-op tabBar visibility API resolving ok.' },
+  { api: 'hideTabBar', kind: 'noop-stub', note: 'No-op tabBar visibility API resolving ok.' },
+  { api: 'setTabBarBadge', kind: 'noop-stub', note: 'No-op tabBar badge API resolving ok.' },
+  { api: 'removeTabBarBadge', kind: 'noop-stub', note: 'No-op tabBar badge API resolving ok.' },
+  { api: 'showTabBarRedDot', kind: 'noop-stub', note: 'No-op tabBar red-dot API resolving ok.' },
+  { api: 'hideTabBarRedDot', kind: 'noop-stub', note: 'No-op tabBar red-dot API resolving ok.' },
+  { api: 'showShareMenu', kind: 'noop-stub', note: 'No-op share menu API resolving ok.' },
+  { api: 'hideShareMenu', kind: 'noop-stub', note: 'No-op share menu API resolving ok.' },
+  { api: 'updateShareMenu', kind: 'noop-stub', note: 'No-op share menu API resolving ok.' },
+  { api: 'getExtConfigSync', kind: 'synthetic-shim', note: 'Returns empty {} extConfig (handoff-relevant).' },
+  { api: 'getExtConfig', kind: 'synthetic-shim', note: 'Returns { extConfig: {} } (handoff-relevant).' },
+  { api: 'getAccountInfoSync', kind: 'synthetic-shim', note: 'Returns project appId with envVersion="develop".' },
+  { api: 'getNetworkType', kind: 'synthetic-shim', note: 'Returns synthetic { networkType: "wifi", signalStrength: -40 } (handoff-relevant).' },
+  { api: 'getUserInfo', kind: 'synthetic-shim', note: 'Returns synthetic placeholder WeChat userInfo (handoff-relevant).' },
+  { api: 'getUserProfile', kind: 'synthetic-shim', note: 'Returns synthetic placeholder WeChat userProfile (handoff-relevant).' },
+  { api: 'createInnerAudioContext', kind: 'synthetic-shim', note: 'In-memory audio context stub without real audio output.' },
+  { api: 'createIntersectionObserver', kind: 'synthetic-shim', note: 'Immediately emits synthetic visible intersection ratio=1.' }
+];
+
+/**
  * Installs built-in WeChat runtime API & event fidelity shims on a HeadlessSession
  * BEFORE user `wxApiMocks` are applied (so custom mocks can always override defaults):
  *  - UniApp VM globals (`global = globalThis`, `Component`-as-`Page` `triggerEvent`/`groupSetData`)

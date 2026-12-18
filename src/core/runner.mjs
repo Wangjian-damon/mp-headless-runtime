@@ -6,13 +6,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { digestTree, sha256, stableJson, toCsv, serializeDiagnosticValue } from './evidence.mjs';
 import { validateContract, resolveContractDefaults, requiredCapabilityForOp, analyzeContractCapabilities } from './contract.mjs';
 import { normalizeTraceMode, parseShardSpec } from './config.mjs';
-import { analyzeArtifactRisk, analyzeArtifactRiskByRoute } from './risk-router.mjs';
+import {
+  analyzeArtifactRisk,
+  analyzeArtifactRiskByRoute,
+  matchesRoutePattern
+} from './risk-router.mjs';
 import { buildHandoffManifest } from './handoff.mjs';
 import { buildRecordedMocksFixture, buildMissingMockSuggestions, loadReplayMocks } from './network-mocks.mjs';
 import {
   collectSensitiveValues,
   isSensitiveKey,
-  redactContractForEvidence,
   redactForEvidence,
   redactNetworkLogs,
   redactSensitiveData,
@@ -31,7 +34,10 @@ import {
   finalizeRunObservability
 } from './observability.mjs';
 import {
-  TEARDOWN_NAV_REJECTION_RE,
+  handleRunnerUnhandledRejection,
+  prepareRedactedEvidence,
+  resolveEffectiveRouteFilter,
+  summarizeRunMockMissRejections,
   summarizeRunUx,
   interpolateVars,
   normalizeExpectedFail,
@@ -69,16 +75,26 @@ function recordCleanupWarning(caseResult, tc, effectiveContract, iteration, reco
   }
 }
 
-export function filterContractCases(contract, { acFilter = null, caseFilter = null, shard = null } = {}) {
+export function filterContractCases(
+  contract,
+  { acFilter = null, caseFilter = null, routeFilter = null, shard = null } = {}
+) {
   const acSet = acFilter && acFilter.length ? new Set(acFilter) : null;
   const caseSet = caseFilter && caseFilter.length ? new Set(caseFilter) : null;
+  const routePatterns = Array.isArray(routeFilter)
+    ? routeFilter.filter(Boolean)
+    : typeof routeFilter === 'string' && routeFilter.trim()
+    ? [routeFilter.trim()]
+    : null;
+  const hasRouteFilter = Boolean(routePatterns && routePatterns.length > 0);
   const parsedShard = parseShardSpec(shard);
-  if (!acSet && !caseSet && !parsedShard) {
+  if (!acSet && !caseSet && !hasRouteFilter && !parsedShard) {
     return { effectiveContract: contract, filtered: false, filterSummary: null, shardInfo: null };
   }
   let cases = contract.cases.filter((tc) => {
     if (acSet && !acSet.has(tc.ac)) return false;
     if (caseSet && !caseSet.has(tc.id)) return false;
+    if (hasRouteFilter && !matchesRoutePattern(tc.route, routePatterns)) return false;
     return true;
   });
   const preShardTotal = cases.length;
@@ -96,11 +112,11 @@ export function filterContractCases(contract, { acFilter = null, caseFilter = nu
   }
   if (cases.length === 0) {
     throw new Error(
-      `case selection matched 0 cases (ac=${acFilter?.join(',') || ''}, case=${caseFilter?.join(',') || ''}, shard=${parsedShard ? `${parsedShard.index}/${parsedShard.total}` : ''})`
+      `case selection matched 0 cases (ac=${acFilter?.join(',') || ''}, case=${caseFilter?.join(',') || ''}, route=${routePatterns?.join(',') || ''}, shard=${parsedShard ? `${parsedShard.index}/${parsedShard.total}` : ''})`
     );
   }
   const requirements = [...new Set(cases.map((c) => c.ac))];
-  const filtered = Boolean(acSet || caseSet);
+  const filtered = Boolean(acSet || caseSet || hasRouteFilter);
   return {
     effectiveContract: { ...contract, requirements, cases },
     filtered,
@@ -108,6 +124,7 @@ export function filterContractCases(contract, { acFilter = null, caseFilter = nu
       ? {
           acFilter: acFilter || [],
           caseFilter: caseFilter || [],
+          routeFilter: routePatterns || [],
           selectedCases: cases.length,
           totalCases: contract.cases.length
         }
@@ -168,64 +185,19 @@ export function createTaskExecutor({
   // raised inside mini-program async code to the exact owning case even under concurrency > 1.
   const caseCtxStorage = new AsyncLocalStorage();
   const onUnhandledRejection = (reason) => {
-    const serialized = serializeDiagnosticValue(reason);
-    const msg =
-      typeof serialized === 'object' && serialized !== null && serialized.message
-        ? `${serialized.name || 'Error'}: ${serialized.message}`
-        : String(reason?.message || reason);
-    const stack =
-      typeof serialized === 'object' && serialized !== null && serialized.stack
-        ? serialized.stack
-        : typeof reason?.stack === 'string'
-        ? reason.stack.split('\n').slice(0, 10).join('\n')
-        : null;
-    const safeMsg = redactString(msg);
-    const safeStack = stack ? redactString(stack) : null;
-    const safeSerialized = redactSensitiveData(serialized, 0, { maxDepth: 8, maxStringLength: 1000 });
     const activeCaseCtx = caseCtxStorage.getStore();
-    const isTeardownNavCancel =
-      TEARDOWN_NAV_REJECTION_RE.test(msg) &&
-      (Boolean(activeCaseCtx?.inTeardown) || /HeadlessSession\.close/.test(stack || ''));
-    if (activeCaseCtx) {
-      const { caseResult: cr, tc: activeTc, iteration: activeIter, recordEvent: rec, inTeardown } = activeCaseCtx;
-      if (inTeardown || isTeardownNavCancel) {
-        recordCleanupWarning(cr, activeTc, effectiveContract, activeIter, rec, {
+    handleRunnerUnhandledRejection({
+      reason,
+      ctx: activeCaseCtx ? { ...activeCaseCtx, treatAllTeardownAsWarning: true } : null,
+      globalEvents,
+      onTeardownWarning: (ctx, { message, stack }) => {
+        recordCleanupWarning(ctx.caseResult, ctx.tc, effectiveContract, ctx.iteration, ctx.recordEvent, {
           source: 'teardownRejection',
-          message: safeMsg,
-          stack: safeStack
-        });
-      } else {
-        cr.unhandledRejections.push({ message: safeMsg, stack: safeStack, detail: safeSerialized });
-        rec({
-          caseId: activeTc.id,
-          iteration: activeIter,
-          kind: 'unhandledRejection',
-          message: safeMsg,
-          stack: safeStack
+          message,
+          stack
         });
       }
-    } else if (isTeardownNavCancel) {
-      globalEvents.push({
-        id: randomUUID(),
-        at: new Date().toISOString(),
-        caseId: null,
-        iteration: null,
-        kind: 'cleanupWarning',
-        source: 'teardownRejection',
-        message: safeMsg,
-        stack: safeStack
-      });
-    } else {
-      globalEvents.push({
-        id: randomUUID(),
-        at: new Date().toISOString(),
-        caseId: null,
-        iteration: null,
-        kind: 'unhandledRejection',
-        message: safeMsg,
-        stack: safeStack
-      });
-    }
+    });
   };
 
   async function executeSingleAttempt({ iteration, tc, attempt, shouldTrace }) {
@@ -360,6 +332,7 @@ export function createTaskExecutor({
       tracePath: null,
       diagnostics: [],
       unhandledRejections: [],
+      mockMissRejections: [],
       cleanupWarning: null,
       errorMessage: null,
       errorStack: null,
@@ -1028,6 +1001,8 @@ export async function runContract({
   trace = undefined,
   acFilter = null,
   caseFilter = null,
+  routeFilter = null,
+  changedFiles = null,
   strictMocks = false,
   failFastUnsupported = false,
   updateBaselines = false,
@@ -1042,7 +1017,8 @@ export async function runContract({
   projectName = null,
   uxAudit = false,
   bootMode = null,
-  cpuProfile = false
+  cpuProfile = false,
+  redaction = null
 }) {
   const composedContract = resolveContractDefaults(contract, sharedDefaults);
   validateContract(composedContract);
@@ -1050,11 +1026,21 @@ export async function runContract({
   if (effectiveBootMode !== 'entry-navigate' && effectiveBootMode !== 'direct') {
     throw new Error(`invalid bootMode: ${effectiveBootMode} (expected entry-navigate | direct)`);
   }
+  const { effectiveRouteFilter, changedResolution } = await resolveEffectiveRouteFilter({
+    artifactRoot: artifact,
+    routeFilter,
+    changedFiles
+  });
   const { effectiveContract, filtered, filterSummary, shardInfo } = filterContractCases(composedContract, {
     acFilter,
     caseFilter,
+    routeFilter: effectiveRouteFilter.length > 0 ? effectiveRouteFilter : null,
     shard
   });
+  if (filterSummary && changedResolution) {
+    filterSummary.changedFiles = changedResolution.normalizedFiles;
+    filterSummary.changedGlobalFallback = changedResolution.globalChange;
+  }
   validateContract(effectiveContract);
 
   let replayMocks = [];
@@ -1308,6 +1294,7 @@ export async function runContract({
     hybridSummary
   });
   const unmatchedRequestsSummary = buildMissingMockSuggestions(results);
+  const mockMissRejectionsSummary = summarizeRunMockMissRejections(results);
   let recordedMocksOutput = null;
   if (recordMocksPath) {
     const fixture = buildRecordedMocksFixture(rawResultsForRecording, { redact: true });
@@ -1336,6 +1323,7 @@ export async function runContract({
       workerProcesses: workerPids.length
     },
     unmatchedRequestsSummary,
+    mockMissRejectionsSummary,
     retries,
     caseTimeoutMs,
     globalTimeoutMs,
@@ -1370,7 +1358,10 @@ export async function runContract({
     },
     artifactBefore: { files: artifactBefore.files, sha256: artifactBefore.sha256 },
     artifactAfter: { files: artifactAfter.files, sha256: artifactAfter.sha256 },
+    contractSourceSha256: sha256(stableJson(effectiveContract)),
     contractSha256: sha256(stableJson(effectiveContract)),
+    redactionCount: 0,
+    redactedPaths: [],
     repeat,
     timings: {
       totalMs,
@@ -1381,30 +1372,37 @@ export async function runContract({
     }
   };
 
+  const redactionAllowlist = Array.isArray(redaction?.allowlist)
+    ? redaction.allowlist
+    : Array.isArray(effectiveContract.redaction?.allowlist)
+    ? effectiveContract.redaction.allowlist
+    : null;
+  const collectOpts = redactionAllowlist ? { allowlist: redactionAllowlist } : {};
   const runSecretValues = new Set();
-  collectSensitiveValues(replayMocks, runSecretValues);
-  collectSensitiveValues(effectiveContract.mocks, runSecretValues);
-  collectSensitiveValues(effectiveContract.storage, runSecretValues);
-  collectSensitiveValues(effectiveContract.sharedMocks, runSecretValues);
-  collectSensitiveValues(effectiveContract.sharedStorage, runSecretValues);
-  collectSensitiveValues(effectiveContract.presets, runSecretValues);
+  for (const src of [replayMocks, effectiveContract.mocks, effectiveContract.storage, effectiveContract.sharedMocks, effectiveContract.sharedStorage, effectiveContract.presets]) {
+    collectSensitiveValues(src, runSecretValues, collectOpts);
+  }
   for (const tc of effectiveContract.cases || []) {
-    collectSensitiveValues(tc.route, runSecretValues);
-    collectSensitiveValues(tc.storage, runSecretValues);
-    collectSensitiveValues(tc.mocks, runSecretValues);
+    collectSensitiveValues(tc.route, runSecretValues, collectOpts);
+    collectSensitiveValues(tc.storage, runSecretValues, collectOpts);
+    collectSensitiveValues(tc.mocks, runSecretValues, collectOpts);
   }
   for (const out of taskOutputs) {
     if (!out) continue;
-    collectSensitiveValues(out.rawNetworkLogs, runSecretValues);
+    collectSensitiveValues(out.rawNetworkLogs, runSecretValues, collectOpts);
     if (Array.isArray(out.caseSecretValues)) {
       for (const s of out.caseSecretValues) runSecretValues.add(s);
     }
   }
-  const safeContract = redactContractForEvidence(effectiveContract, { extraSecretValues: runSecretValues });
-  manifest.contractSha256 = sha256(stableJson(safeContract));
-  const safeResults = redactForEvidence(results, { extraSecretValues: runSecretValues });
-  const safeEvents = redactForEvidence(events, { extraSecretValues: runSecretValues });
-  const safeAssertionRows = redactForEvidence(assertionRows, { extraSecretValues: runSecretValues });
+  const { safeContract, safeResults, safeEvents, safeAssertionRows } = prepareRedactedEvidence({
+    contract: effectiveContract,
+    results,
+    events,
+    assertionRows,
+    runSecretValues,
+    redaction,
+    manifest
+  });
 
   await writeSealedEvidenceBundle({
     dir,
