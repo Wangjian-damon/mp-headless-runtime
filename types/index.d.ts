@@ -89,6 +89,7 @@ export interface ContractStep extends Partial<LocatorSpec> {
     | 'navTitleAssert'
     | 'runtimeIdentityAssert'
     | 'screenshot'
+    | 'setKeyboardHeight'
     | 'visualDiff'
     | 'layoutAssert'
     | 'wait';
@@ -124,6 +125,9 @@ export interface ContractStep extends Partial<LocatorSpec> {
   check?: 'noHorizontalOverflow' | 'noOverlap' | 'noTextTruncation' | 'elementBounds';
   tolerancePx?: number;
   settleMs?: number;
+  height?: number;
+  fullPage?: boolean;
+  includeWeChatChrome?: boolean;
   [extra: string]: unknown;
 }
 
@@ -140,6 +144,9 @@ export interface ContractCase {
   strictCleanup?: boolean;
   allowUnhandledRejections?: boolean;
   initialSettleMs?: number;
+  settleStrategy?: 'auto' | 'adaptive' | 'fixed';
+  maxSettleMs?: number;
+  quietWindowMs?: number;
   retries?: number;
   timeoutMs?: number;
   expectedFail?: boolean | string | ExpectedFailSpec;
@@ -222,6 +229,11 @@ export interface ProjectConfig {
   minUxScore?: number;
   maxUxErrors?: number;
   failOnPerfWarnings?: boolean;
+  maxFastRendererFallbacks?: number;
+  maxSingleRenderMs?: number;
+  failOnDeadMocks?: boolean;
+  maxUnmatchedEndpoints?: number;
+  unmatchedAllowlist?: Array<string | RegExp>;
 }
 
 export interface MpTestConfig extends Omit<ProjectConfig, 'name'> {
@@ -239,6 +251,11 @@ export interface GateOptions {
   minUxScore?: number;
   maxUxErrors?: number;
   failOnPerfWarnings?: boolean;
+  maxFastRendererFallbacks?: number;
+  maxSingleRenderMs?: number;
+  failOnDeadMocks?: boolean;
+  maxUnmatchedEndpoints?: number;
+  unmatchedAllowlist?: Array<string | RegExp>;
 }
 
 export interface GateResult {
@@ -351,7 +368,19 @@ export function evaluateGate(runDir: string, options?: GateOptions): Promise<Gat
 export function mergeShardRuns(opts: { shardDirs: string[]; outDir: string; gateOptions?: GateOptions }): Promise<{ dir: string; runId: string; manifest: Record<string, unknown>; results: unknown[]; gate: GateResult }>;
 export { test, expect, runProgrammaticTests, discoverTestFiles } from './test.js';
 export function createHeadlessLogicProvider(): unknown;
-export function createBrowserVisualProvider(opts?: { device?: string | Record<string, unknown>; viewport?: { width: number; height: number }; deviceScaleFactor?: number; colorScheme?: 'light' | 'dark'; fontScale?: number; playwrightTrace?: boolean }): unknown;
+export function createBrowserVisualProvider(opts?: {
+  device?: string | Record<string, unknown>;
+  viewport?: { width: number; height: number };
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark';
+  fontScale?: number;
+  statusBarHeight?: number;
+  safeAreaBottom?: number;
+  navBarHeight?: number;
+  safeAreaInsets?: { top?: number; bottom?: number; left?: number; right?: number };
+  wechatChrome?: boolean;
+  playwrightTrace?: boolean;
+}): unknown;
 export function createOfficialIdeProvider(opts?: {
   cliPath?: string;
   wsEndpoint?: string;
@@ -390,6 +419,10 @@ export function createHybridProvider(opts?: {
   deviceScaleFactor?: number;
   colorScheme?: 'light' | 'dark';
   fontScale?: number;
+  statusBarHeight?: number;
+  safeAreaBottom?: number;
+  navBarHeight?: number;
+  wechatChrome?: boolean;
   playwrightTrace?: boolean;
 }): unknown;
 export function matchOfficialRoutePattern(route: string, patterns?: Array<string | RegExp>): string | null;
@@ -507,8 +540,39 @@ export function listDevicePresets(): string[];
 export function resolveDeviceProfile(device: string | Record<string, unknown>): Record<string, unknown>;
 export function runDeviceMatrix(opts: Record<string, unknown>): Promise<{ dir: string; htmlReport: string; summary: Record<string, unknown> }>;
 export function generateDeviceMatrixHtml(summary: Record<string, unknown>, opts?: Record<string, unknown>): Promise<string>;
+export interface UxAuditCoverage {
+  mode: string;
+  supportedRules: string[];
+  unsupportedRules: string[];
+}
+
+export interface UxScorecard {
+  pass: boolean;
+  score: number;
+  grade: 'A' | 'B' | 'C' | 'D';
+  errorCount: number;
+  warningCount: number;
+  byCategory?: Record<string, { errors: number; warnings: number }>;
+  thresholds?: { minScore: number; maxErrors: number; maxWarnings: number | null };
+  checked?: { interactive: number; textNodes: number; images: number };
+  viewport?: { width: number; height: number } | null;
+  telemetry: Record<string, number>;
+  auditCoverage?: UxAuditCoverage;
+  issues: Array<{
+    rule: string;
+    category: string;
+    severity: 'error' | 'warning';
+    selector: string;
+    text: string;
+    rect: { x: number; y: number; width: number; height: number } | null;
+    message: string;
+    suggestion?: string;
+    metrics?: Record<string, unknown>;
+  }>;
+}
+
 export function auditBrowserDomUx(browserPage: unknown, opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
-export function buildUxScorecard(auditResult: Record<string, unknown>, opts?: Record<string, unknown>): Record<string, unknown>;
+export function buildUxScorecard(auditResult: Record<string, unknown>, opts?: Record<string, unknown>): UxScorecard;
 export function computeStateDiff(before: unknown, after: unknown): Array<Record<string, unknown>>;
 export function buildAiRunSummary(opts?: {
   manifest?: Record<string, unknown>;
@@ -682,9 +746,14 @@ export interface PngPixelDiffResult {
 
 export interface ParityScorecard {
   grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'BLOCKED' | 'N/A';
+  logicGrade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'BLOCKED' | 'N/A';
+  visualGrade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'BLOCKED' | 'INCOMPARABLE' | 'N/A';
+  uxGrade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'N/A';
+  parityWarnings: string[];
   overallParityPct: number | null;
   logicParityPct: number | null;
   visualParityPct: number | null;
+  rawVisualParityPct?: number | null;
   comparableCases: number;
   divergedCases: number;
   uxParity: {
@@ -698,10 +767,15 @@ export interface ParityScorecard {
     ruleRecallPct: number | null;
   };
   screenshotParity: {
+    visualMode?: 'same-engine-strict' | 'cross-engine-structural';
     comparedCount: number;
     matchedCount: number;
+    rawMatchedCount?: number;
     sizeMismatchCount: number;
     avgPixelSimilarityPct: number | null;
+    avgContentAaSimilarityPct?: number | null;
+    avgStructuralSsimPct?: number | null;
+    maxTileNonAaDiffPct?: number | null;
     pairs: Array<Record<string, any>>;
   };
   ecosystemMatrix?: Array<Record<string, any>>;

@@ -164,6 +164,7 @@ export async function runDeviceMatrix({
   trace = 'on',
   uxAudit = false,
   playwrightTrace = false,
+  noReport = false,
   gateOptions = {},
   ...restOpts
 }) {
@@ -247,9 +248,12 @@ export async function runDeviceMatrix({
   };
 
   await fs.writeFile(path.join(matrixDir, 'matrix-summary.json'), stableJson(summary));
-  const html = await generateDeviceMatrixHtml(matrixDir, summary);
-  const htmlPath = path.join(matrixDir, 'matrix-report.html');
-  await fs.writeFile(htmlPath, html);
+  let htmlPath = null;
+  if (!noReport) {
+    const html = await generateDeviceMatrixHtml(matrixDir, summary);
+    htmlPath = path.join(matrixDir, 'matrix-report.html');
+    await fs.writeFile(htmlPath, html);
+  }
 
   return {
     dir: matrixDir,

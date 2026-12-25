@@ -847,6 +847,7 @@ async function importSpecFile(absPath, stamp) {
               networkMode,
               allowHosts,
               replayMocks,
+              sharedMockPrefixCount: sharedDefaults?.sharedMocks?.request?.length || 0,
               wxApiMocks: Object.keys(ctx.pendingMocks.wxApi).length ? ctx.pendingMocks.wxApi : null,
               systemInfo: tc.systemInfo || null,
               bootMode: tc.bootMode || bootMode,
@@ -897,16 +898,13 @@ async function importSpecFile(absPath, stamp) {
             const stepIdx = ctx.nextStepIndex();
             recordedSteps.push({ op, ...stepPayload });
             const isTap = op === 'tap';
-            let beforeRoute = null;
-            let beforeSetData = 0;
-            let beforeReq = 0;
-            let beforeModal = 0;
-            let beforeToast = 'null';
+            let beforeRoute = null, beforeSetData = 0, beforeReq = 0, beforeModal = 0, beforeWxCalls = 0, beforeToast = 'null';
             if (isTap) {
               beforeRoute = (await session.routeInfo().catch(() => null))?.route || null;
               beforeSetData = typeof session.setDataTelemetry === 'function' ? (await session.setDataTelemetry()).length : 0;
               beforeReq = (await session.requestLog().catch(() => [])).length;
               beforeModal = (await session.modalLogs().catch(() => [])).length;
+              beforeWxCalls = session.session?.getWx?.()?.__mpWxApiCallCount || 0;
               beforeToast = JSON.stringify(await session.toastInfo().catch(() => null));
             }
             const beforeShotPath = ctx.prevFrameShot || null;
@@ -923,12 +921,14 @@ async function importSpecFile(absPath, stamp) {
               const afterSetData = typeof session.setDataTelemetry === 'function' ? (await session.setDataTelemetry()).length : 0;
               const afterReq = (await session.requestLog().catch(() => [])).length;
               const afterModal = (await session.modalLogs().catch(() => [])).length;
+              const afterWxCalls = session.session?.getWx?.()?.__mpWxApiCallCount || 0;
               const afterToast = JSON.stringify(await session.toastInfo().catch(() => null));
               const deadTap =
                 beforeRoute === afterRoute &&
                 beforeSetData === afterSetData &&
                 beforeReq === afterReq &&
                 beforeModal === afterModal &&
+                beforeWxCalls === afterWxCalls &&
                 beforeToast === afterToast;
               ctx.interactionMetrics.push({
                 op: 'tap',
@@ -1137,7 +1137,7 @@ async function importSpecFile(absPath, stamp) {
               }
               try {
                 caseResult.diagnostics = redactSensitiveData(
-                  (await ctx.session.diagnostics()).map(serializeDiagnosticValue),
+                  (await ctx.session.diagnostics()).map((d) => serializeDiagnosticValue(d)),
                   0,
                   { maxDepth: 10, maxStringLength: 2000 }
                 );
@@ -1145,8 +1145,12 @@ async function importSpecFile(absPath, stamp) {
                 // ignore
               }
               try {
+                caseResult.consoleLogs = typeof ctx.session.consoleLogs === 'function' ? redactSensitiveData(await ctx.session.consoleLogs().catch(() => []), 0, { maxDepth: 6, maxStringLength: 1000 }) : [];
                 caseResult.wxApiStubsUsed = (await ctx.session.usedWxStubs?.().catch(() => [])) ?? [];
                 caseResult.builtInStubsUsed = (await ctx.session.usedBuiltInStubs?.().catch(() => [])) ?? [];
+                caseResult.renderTelemetry = (await ctx.session.renderTelemetry?.().catch(() => null)) ?? null;
+                caseResult.deadMockRules = (await ctx.session.deadMockRules?.().catch(() => [])) ?? [];
+                caseResult._sharedMockUsage = (await ctx.session.sharedMockRuleUsage?.().catch(() => [])) ?? [];
               } catch {}
               if (caseResult.status !== 'PASS') {
                 try {

@@ -46,12 +46,123 @@ export function matchesExplicitRule(rule, option) {
     return new RegExp(rule.urlRegex).test(url);
   }
   if (rule.url instanceof RegExp) {
+    rule.url.lastIndex = 0;
     return rule.url.test(url);
   }
   if (typeof rule.url === 'string') {
     return url === rule.url || url.includes(rule.url);
   }
   return false;
+}
+
+function createMockRecorderManager(mockSpec, recordHit) {
+  const spec = mockSpec && typeof mockSpec === 'object' ? mockSpec : {};
+  const listeners = {
+    start: null,
+    pause: null,
+    resume: null,
+    stop: null,
+    frameRecorded: null,
+    error: null,
+    interruptionBegin: null,
+    interruptionEnd: null
+  };
+  let startedAt = 0;
+  let format = 'mp3';
+  const emit = (name, payload) => {
+    const fn = listeners[name];
+    if (typeof fn !== 'function') return;
+    try {
+      fn(payload);
+    } catch {
+      // isolate listener errors
+    }
+  };
+  return {
+    start(opts = {}) {
+      recordHit();
+      format = opts?.format || 'mp3';
+      if (spec.__fail) {
+        emit('error', { errMsg: `operateRecorder:fail ${spec.__fail}` });
+        return;
+      }
+      startedAt = Date.now();
+      emit('start', {});
+    },
+    pause() {
+      emit('pause', {});
+    },
+    resume() {
+      emit('resume', {});
+    },
+    stop() {
+      recordHit();
+      const duration = typeof spec.duration === 'number'
+        ? spec.duration
+        : (startedAt > 0 ? Math.max(100, Date.now() - startedAt) : 1000);
+      startedAt = 0;
+      emit('stop', {
+        tempFilePath: spec.tempFilePath || `wxfile://tmp_recorder_mock_${Date.now()}.${format}`,
+        duration,
+        fileSize: typeof spec.fileSize === 'number' ? spec.fileSize : 4096
+      });
+    },
+    onStart(cb) { listeners.start = typeof cb === 'function' ? cb : null; },
+    onPause(cb) { listeners.pause = typeof cb === 'function' ? cb : null; },
+    onResume(cb) { listeners.resume = typeof cb === 'function' ? cb : null; },
+    onStop(cb) { listeners.stop = typeof cb === 'function' ? cb : null; },
+    onFrameRecorded(cb) { listeners.frameRecorded = typeof cb === 'function' ? cb : null; },
+    onError(cb) { listeners.error = typeof cb === 'function' ? cb : null; },
+    onInterruptionBegin(cb) { listeners.interruptionBegin = typeof cb === 'function' ? cb : null; },
+    onInterruptionEnd(cb) { listeners.interruptionEnd = typeof cb === 'function' ? cb : null; }
+  };
+}
+
+export function installSingleWxApiMock(wx, apiName, mockSpec, usedWxStubs = wx?.__mpUsedWxStubs) {
+  if (!wx || !apiName || apiName === 'request') return;
+  const recordHit = () => {
+    wx.__mpWxApiCallCount = (wx.__mpWxApiCallCount || 0) + 1;
+    if (Array.isArray(usedWxStubs) && !usedWxStubs.includes(apiName)) {
+      usedWxStubs.push(apiName);
+    }
+  };
+  if (typeof mockSpec === 'function') {
+    wx[apiName] = (...args) => {
+      recordHit();
+      return mockSpec(...args);
+    };
+    return;
+  }
+  if (apiName === 'getRecorderManager') {
+    const manager = createMockRecorderManager(mockSpec, recordHit);
+    wx[apiName] = () => {
+      recordHit();
+      return manager;
+    };
+    return;
+  }
+  const isSync = apiName.endsWith('Sync');
+  wx[apiName] = (option = {}) => {
+    recordHit();
+    if (mockSpec && mockSpec.__fail) {
+      const err = { errMsg: `${apiName}:fail ${mockSpec.__fail}` };
+      if (isSync) throw new Error(err.errMsg);
+      queueMicrotask(() => {
+        option?.fail?.(err);
+        option?.complete?.(err);
+      });
+      return undefined;
+    }
+    const payload = (mockSpec && typeof mockSpec === 'object' && !Array.isArray(mockSpec))
+      ? { errMsg: `${apiName}:ok`, ...mockSpec }
+      : mockSpec;
+    if (isSync) return payload;
+    queueMicrotask(() => {
+      option?.success?.(payload);
+      option?.complete?.(payload);
+    });
+    return payload;
+  };
 }
 
 /**
@@ -64,6 +175,8 @@ export function installSessionInterceptors(session, {
   networkMode = 'mock',
   allowHosts = [],
   explicitRules = [],
+  caseMockCount = null,
+  ruleScopes = null,
   passthroughLogs = [],
   mockRequestTimings = [],
   wxApiMocks = null,
@@ -72,42 +185,100 @@ export function installSessionInterceptors(session, {
   const wx = typeof session.getWx === 'function' ? session.getWx() : session.moduleLoader?.wx;
   if (!wx) return;
 
-  // 1. Optional wxApiMocks (e.g. getLocation, scanCode, enterprise SDK hooks)
+  // Track in-flight wx.request calls for Adaptive Quiescence and per-rule hits for Dead Mock detection
+  let inFlightRequests = 0;
+  const trackedCaseRuleCount =
+    typeof caseMockCount === 'number' && caseMockCount >= 0
+      ? Math.min(caseMockCount, explicitRules.length)
+      : explicitRules.length;
+  const resolveScope = (idx) => {
+    if (Array.isArray(ruleScopes) && typeof ruleScopes[idx] === 'string') return ruleScopes[idx];
+    return idx < trackedCaseRuleCount ? 'case' : 'replay';
+  };
+  const explicitRuleHits = new Array(explicitRules.length).fill(0);
+  const recordExplicitRuleHit = (option) => {
+    const idx = explicitRules.findIndex((r) => matchesExplicitRule(r, option));
+    if (idx >= 0) {
+      explicitRuleHits[idx] += 1;
+      return explicitRules[idx];
+    }
+    return null;
+  };
+  const describeRedactedRule = (r, scope) => {
+    const rawPattern =
+      typeof r.urlRegex === 'string' && r.urlRegex
+        ? r.urlRegex
+        : r.url instanceof RegExp
+        ? r.url.source
+        : typeof r.url === 'string'
+        ? r.url
+        : '';
+    const safeUrl = typeof r.url === 'string' ? redactUrl(r.url) : null;
+    const safeUrlRegex = typeof r.urlRegex === 'string' ? redactUrl(r.urlRegex) : null;
+    const safePattern = rawPattern ? redactUrl(rawPattern) : '';
+    return {
+      scope,
+      pattern: safePattern,
+      urlRegex: safeUrlRegex,
+      url: safeUrl,
+      method: r.method ? normalizeMethod(r.method) : 'ANY'
+    };
+  };
+  session.__getInFlightRequestCount = () => inFlightRequests;
+  session.__getDeadMockRules = () => {
+    const dead = [];
+    for (let i = 0; i < explicitRules.length; i += 1) {
+      const scope = resolveScope(i);
+      if (scope !== 'case') continue;
+      if (explicitRuleHits[i] > 0) continue;
+      const r = explicitRules[i];
+      if (!r || typeof r !== 'object') continue;
+      dead.push(describeRedactedRule(r, 'case'));
+    }
+    return dead;
+  };
+  session.__getSharedMockRuleUsage = () => {
+    const shared = [];
+    for (let i = 0; i < explicitRules.length; i += 1) {
+      if (resolveScope(i) !== 'shared') continue;
+      const r = explicitRules[i];
+      if (!r || typeof r !== 'object') continue;
+      shared.push({
+        ...describeRedactedRule(r, 'shared'),
+        hits: explicitRuleHits[i]
+      });
+    }
+    return shared;
+  };
+
+  // 1. Optional wxApiMocks (e.g. getLocation, scanCode, chooseMedia, getRecorderManager, enterprise SDK hooks)
+  wx.__mpUsedWxStubs = usedWxStubs;
   if (wxApiMocks && typeof wxApiMocks === 'object') {
     for (const [apiName, mockSpec] of Object.entries(wxApiMocks)) {
-      if (!apiName || apiName === 'request') continue;
-      const isSync = apiName.endsWith('Sync');
-      wx[apiName] = (option = {}) => {
-        if (!usedWxStubs.includes(apiName)) usedWxStubs.push(apiName);
-        if (mockSpec && mockSpec.__fail) {
-          const err = { errMsg: `${apiName}:fail ${mockSpec.__fail}` };
-          if (isSync) throw new Error(err.errMsg);
-          option?.fail?.(err);
-          option?.complete?.(err);
-          return undefined;
-        }
-        const payload = (mockSpec && typeof mockSpec === 'object' && !Array.isArray(mockSpec))
-          ? { errMsg: `${apiName}:ok`, ...mockSpec }
-          : mockSpec;
-        if (isSync) return payload;
-        queueMicrotask(() => {
-          option?.success?.(payload);
-          option?.complete?.(payload);
-        });
-        return payload;
-      };
+      installSingleWxApiMock(wx, apiName, mockSpec, usedWxStubs);
     }
   }
 
-  // 2. Wrap wx.request for timing telemetry (mock + passthrough) and optional real HTTP passthrough
+  // 2. Wrap wx.request for timing telemetry (mock + passthrough), in-flight quiescence tracking,
+  //    dead-mock hit accounting, and optional real HTTP passthrough
   if (typeof wx.request === 'function') {
     const originalRequest = wx.request.bind(wx);
-    const invokeTimedOriginal = (option = {}) => {
+    const invokeTimedOriginal = (option = {}, preMatchedExplicit = undefined) => {
       const url = String(option.url || '');
       const method = normalizeMethod(option.method);
       const startedAt = Date.now();
       const t0 = performance.now();
-      const matchedExplicit = explicitRules.find((r) => matchesExplicitRule(r, option));
+      const matchedExplicit =
+        preMatchedExplicit !== undefined ? preMatchedExplicit : recordExplicitRuleHit(option);
+
+      let inFlightDone = false;
+      inFlightRequests += 1;
+      const finishInFlight = () => {
+        if (inFlightDone) return;
+        inFlightDone = true;
+        inFlightRequests = Math.max(0, inFlightRequests - 1);
+      };
+
       if (matchedExplicit && matchedExplicit.error && !option.enableChunked) {
         const errText =
           typeof matchedExplicit.error === 'string'
@@ -131,19 +302,45 @@ export function installSessionInterceptors(session, {
           durationMs: 0
         };
         passthroughLogs.push(logEntry);
+        let settled = false;
+        let delayHandle = null;
         const deliver = () => {
+          if (settled) return;
+          settled = true;
+          delayHandle = null;
           logEntry.endedAt = Date.now();
           logEntry.durationMs = Math.round((performance.now() - t0) * 10) / 10;
-          option.fail?.(errObj);
-          option.complete?.(errObj);
+          try {
+            option.fail?.(errObj);
+            option.complete?.(errObj);
+          } finally {
+            finishInFlight();
+          }
         };
         if (delayMs > 0) {
-          setTimeout(deliver, delayMs);
+          delayHandle = setTimeout(deliver, delayMs);
         } else {
           queueMicrotask(deliver);
         }
         return {
-          abort() {},
+          abort() {
+            if (settled) return;
+            settled = true;
+            if (delayHandle !== null) {
+              clearTimeout(delayHandle);
+              delayHandle = null;
+            }
+            const abortErr = { errMsg: 'request:fail abort' };
+            logEntry.error = abortErr.errMsg;
+            logEntry.endedAt = Date.now();
+            logEntry.durationMs = Math.round((performance.now() - t0) * 10) / 10;
+            try {
+              option.fail?.(abortErr);
+              option.complete?.(abortErr);
+            } finally {
+              finishInFlight();
+            }
+          },
           onHeadersReceived() {},
           offHeadersReceived() {},
           onChunkReceived() {},
@@ -171,10 +368,22 @@ export function installSessionInterceptors(session, {
         },
         complete(res) {
           finishTiming();
-          option.complete?.(res);
+          try {
+            option.complete?.(res);
+          } finally {
+            // Decrement in-flight AFTER success/fail/complete so cascading requests never drop to 0 mid-chain
+            finishInFlight();
+          }
         }
       };
-      const ret = originalRequest(wrappedOption);
+      let ret;
+      try {
+        ret = originalRequest(wrappedOption);
+      } catch (err) {
+        finishTiming();
+        finishInFlight();
+        throw err;
+      }
       // If simulator resolved synchronously without invoking callbacks (e.g. fire-and-forget), ensure non-negative end
       if (!finalized) {
         timingRec.endedAt = Date.now();
@@ -192,8 +401,9 @@ export function installSessionInterceptors(session, {
       const method = normalizeMethod(option.method);
 
       // Explicit mocks always take precedence so tests can selectively override endpoints
-      if (explicitRules.some((r) => matchesExplicitRule(r, option))) {
-        return invokeTimedOriginal(option);
+      const matchedExplicit = recordExplicitRuleHit(option);
+      if (matchedExplicit) {
+        return invokeTimedOriginal(option, matchedExplicit);
       }
 
       const reqStartedAt = Date.now();
@@ -217,9 +427,14 @@ export function installSessionInterceptors(session, {
           endedAt: Date.now(),
           durationMs: 0
         });
+        inFlightRequests += 1;
         queueMicrotask(() => {
-          option.fail?.(err);
-          option.complete?.(err);
+          try {
+            option.fail?.(err);
+            option.complete?.(err);
+          } finally {
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+          }
         });
         return {
           abort() {},
@@ -275,6 +490,16 @@ export function installSessionInterceptors(session, {
           if (!hasCt) fetchHeaders['content-type'] = 'application/json';
         }
       }
+
+      // Increment inFlightRequests AFTER synchronous payload/URL preparation so a sync throw
+      // (e.g. circular JSON / BigInt) can never permanently leak inFlightRequests.
+      inFlightRequests += 1;
+      let ptDone = false;
+      const finishPtInFlight = () => {
+        if (ptDone) return;
+        ptDone = true;
+        inFlightRequests = Math.max(0, inFlightRequests - 1);
+      };
 
       (async () => {
         try {
@@ -386,6 +611,8 @@ export function installSessionInterceptors(session, {
           const failObj = { errMsg: `request:fail ${err?.message || err}` };
           option.fail?.(failObj);
           option.complete?.(failObj);
+        } finally {
+          finishPtInFlight();
         }
       })();
 
@@ -473,7 +700,7 @@ export async function loadReplayMocks(filePath) {
  * Summarizes unmatched wx.request calls across case results or raw request logs and
  * emits deduplicated, ready-to-paste mock rule templates to accelerate onboarding.
  */
-export function buildMissingMockSuggestions(resultsOrLogs = []) {
+export function buildMissingMockSuggestions(resultsOrLogs = [], { maxEndpoints = 30 } = {}) {
   const grouped = new Map();
   const pushLog = (entry, caseId = null) => {
     if (!entry || entry.matched !== false || !entry.url) return;
@@ -519,10 +746,11 @@ export function buildMissingMockSuggestions(resultsOrLogs = []) {
   }
 
   const unmatched = [...grouped.values()].sort((a, b) => b.count - a.count);
+  const sliced = Number.isFinite(maxEndpoints) ? unmatched.slice(0, Math.max(0, maxEndpoints)) : unmatched;
   return {
     totalUnmatchedEndpoints: unmatched.length,
     totalUnmatchedCalls: unmatched.reduce((acc, u) => acc + u.count, 0),
-    endpoints: unmatched.slice(0, 30),
-    suggestedMocks: unmatched.slice(0, 30).map((u) => u.suggestedMock)
+    endpoints: sliced,
+    suggestedMocks: sliced.map((u) => u.suggestedMock)
   };
 }

@@ -100,13 +100,32 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
         const ctx = getCtx();
         const session = await ctx.ensureSession();
         const op = negated ? 'absentText' : 'text';
+        const matcherArg = expected instanceof RegExp ? expected : String(expected);
         const res = await pollUntil(async () => {
-          const found = await session.hasText(String(expected));
+          const found = await session.hasText(matcherArg);
           return { pass: negated ? !found : found, found };
         }, timeout);
         await finalizeAssertion({
           op,
           contractStep: { op, expected: String(expected) },
+          target: String(expected),
+          expected: !negated,
+          actualVal: res.found,
+          pass: res.pass
+        });
+      },
+      async toContainText(expected, { timeout = 2000 } = {}) {
+        const ctx = getCtx();
+        const session = await ctx.ensureSession();
+        const op = negated ? 'absentText' : 'text';
+        const matcherArg = expected instanceof RegExp ? expected : String(expected);
+        const res = await pollUntil(async () => {
+          const found = await session.hasText(matcherArg, { exact: false });
+          return { pass: negated ? !found : found, found };
+        }, timeout);
+        await finalizeAssertion({
+          op,
+          contractStep: { op, expected: String(expected), contains: true },
           target: String(expected),
           expected: !negated,
           actualVal: res.found,
@@ -516,18 +535,58 @@ function makeExpect(actual, { soft = false, negated = false } = {}) {
       async toHaveText(expected, { timeout = 1500 } = {}) {
         const ctx = getCtx();
         const session = await ctx.ensureSession();
+        const op = negated ? 'absentText' : 'text';
+        if (expected instanceof RegExp) {
+          const res = await pollUntil(async () => {
+            const st = await session.elementState(spec);
+            expected.lastIndex = 0;
+            const matched = Boolean(st.found && expected.test(String(st.text ?? '')));
+            return { pass: negated ? !matched : matched, text: st.text ?? '' };
+          }, timeout);
+          await finalizeAssertion({
+            op,
+            contractStep: { op, expected: String(expected) },
+            target: `${label} :: ${String(expected)}`,
+            expected: !negated,
+            actualVal: res.text,
+            pass: res.pass
+          });
+          return;
+        }
         const merged = { ...spec, text: String(expected) };
         const res = await pollUntil(async () => {
           const count = await session.countElements(merged);
           return { pass: negated ? count === 0 : count > 0, count };
         }, timeout);
-        const op = negated ? 'absentText' : 'text';
         await finalizeAssertion({
           op,
           contractStep: { op, expected: String(expected) },
           target: `${label} :: ${expected}`,
           expected: !negated,
           actualVal: res.count > 0,
+          pass: res.pass
+        });
+      },
+      async toContainText(expected, { timeout = 1500 } = {}) {
+        const ctx = getCtx();
+        const session = await ctx.ensureSession();
+        const op = negated ? 'absentText' : 'text';
+        const res = await pollUntil(async () => {
+          const st = await session.elementState(spec);
+          const actualText = String(st.text ?? '');
+          if (expected instanceof RegExp) expected.lastIndex = 0;
+          const matched = Boolean(
+            st.found &&
+              (expected instanceof RegExp ? expected.test(actualText) : actualText.includes(String(expected)))
+          );
+          return { pass: negated ? !matched : matched, matched, actualText };
+        }, timeout);
+        await finalizeAssertion({
+          op,
+          contractStep: { op, expected: String(expected), contains: true },
+          target: `${label} :: ${String(expected)}`,
+          expected: !negated,
+          actualVal: res.actualText,
           pass: res.pass
         });
       },

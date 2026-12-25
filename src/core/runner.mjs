@@ -552,8 +552,12 @@ export function createTaskExecutor({
         caseResult.networkLogs = redactNetworkLogs(rawNetworkLogs);
         caseResult.storageFinal = sanitizeStateForTrace(rawStorageSnap);
         caseResult.diagnostics = redactSensitiveData(await session.diagnostics(), 0, { maxDepth: 10, maxStringLength: 2000 });
+        caseResult.consoleLogs = typeof session.consoleLogs === 'function' ? redactSensitiveData(await session.consoleLogs().catch(() => []), 0, { maxDepth: 6, maxStringLength: 1000 }) : [];
         caseResult.wxApiStubsUsed = typeof session.usedWxStubs === 'function' ? await session.usedWxStubs() : [];
         caseResult.builtInStubsUsed = typeof session.usedBuiltInStubs === 'function' ? await session.usedBuiltInStubs() : [];
+        caseResult.renderTelemetry = typeof session.renderTelemetry === 'function' ? await session.renderTelemetry().catch(() => null) : null;
+        caseResult.deadMockRules = typeof session.deadMockRules === 'function' ? await session.deadMockRules().catch(() => []) : [];
+        caseResult._sharedMockUsage = typeof session.sharedMockRuleUsage === 'function' ? await session.sharedMockRuleUsage().catch(() => []) : [];
         if (typeof session.pageDataSnapshot === 'function') {
           try {
             caseResult.pageDataFinal = sanitizeStateForTrace(await session.pageDataSnapshot());
@@ -693,8 +697,12 @@ export function createTaskExecutor({
             caseResult.networkLogs = redactNetworkLogs(rawNetworkLogs);
             caseResult.storageFinal = sanitizeStateForTrace(catchRawStorage);
             caseResult.diagnostics = redactSensitiveData(await session.diagnostics(), 0, { maxDepth: 10, maxStringLength: 2000 });
+            caseResult.consoleLogs = typeof session.consoleLogs === 'function' ? redactSensitiveData(await session.consoleLogs().catch(() => []), 0, { maxDepth: 6, maxStringLength: 1000 }) : [];
             caseResult.wxApiStubsUsed = typeof session.usedWxStubs === 'function' ? await session.usedWxStubs().catch(() => []) : [];
             caseResult.builtInStubsUsed = typeof session.usedBuiltInStubs === 'function' ? await session.usedBuiltInStubs().catch(() => []) : [];
+            caseResult.renderTelemetry = typeof session.renderTelemetry === 'function' ? await session.renderTelemetry().catch(() => null) : null;
+            caseResult.deadMockRules = typeof session.deadMockRules === 'function' ? await session.deadMockRules().catch(() => []) : [];
+            caseResult._sharedMockUsage = typeof session.sharedMockRuleUsage === 'function' ? await session.sharedMockRuleUsage().catch(() => []) : [];
             rawSetDataLog = typeof session.setDataTelemetry === 'function' ? await session.setDataTelemetry().catch(() => []) : [];
           } catch {
             // ignore secondary error
@@ -1048,10 +1056,17 @@ export async function runContract({
     const loaded = await loadReplayMocks(replayMocksPath);
     replayMocks = loaded.rules;
   }
+  const ownRequestMockCountsByCaseId = {};
+  for (const tc of composedContract.cases || []) {
+    if (typeof tc.__ownRequestMockCount === 'number') {
+      ownRequestMockCountsByCaseId[tc.id] = tc.__ownRequestMockCount;
+    }
+  }
   const runtimeOptions = {
     networkMode,
     allowHosts,
     replayMocks,
+    ownRequestMockCountsByCaseId,
     wxApiMocks: effectiveContract.mocks?.wxApi || null,
     systemInfo: effectiveContract.systemInfo || null,
     bootMode: effectiveBootMode,

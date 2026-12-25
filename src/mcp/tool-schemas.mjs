@@ -64,6 +64,15 @@ export const MCP_TOOL_DEFINITIONS = [
         networkMode: { type: 'string', enum: ['mock', 'passthrough'], description: 'Network handling mode (default: mock).' },
         allowHosts: { type: 'array', items: { type: 'string' }, description: 'Mandatory host allowlist when networkMode=passthrough.' },
         initialSettleMs: { type: 'integer', description: 'Optional fixed settle wait in ms after launch (recommended >= 10000 for heavy dynamic parser pages).' },
+        settleStrategy: {
+          type: 'string',
+          enum: ['auto', 'adaptive', 'fixed'],
+          description: 'Initial page settle mode: "adaptive" waits until in-flight wx.request calls, short timers (<=500ms), and pending renders reach quiescence without stalling on long setInterval heartbeats.'
+        },
+        maxSettleMs: {
+          type: 'integer',
+          description: 'Maximum timeout in ms for settleStrategy="adaptive" (default: 4000).'
+        },
         skipInitialSnapshot: { type: 'boolean', description: 'Skip building the initial semantic snapshot on launch for faster cold start on very large pages; call mp_snapshot when ready (default: false).' },
         skipRiskScan: { type: 'boolean', description: 'Skip static artifact risk file scan during launch for faster cold start (default: false).' },
         buildCommand: {
@@ -356,6 +365,11 @@ export const MCP_TOOL_DEFINITIONS = [
         minUxScore: { type: 'number', description: 'Fail gate if average UX audit score is below this threshold (0-100; requires uxAudit=true).' },
         maxUxErrors: { type: 'integer', description: 'Fail gate if total error-level UX issues exceed this limit (requires uxAudit=true).' },
         failOnPerfWarnings: { type: 'boolean', description: 'Fail gate if any Mini-Program performance warning (redundant-setdata, duplicate-network-request, serial-request-waterfall, oversized/high-frequency setData) is detected.' },
+        maxFastRendererFallbacks: { type: 'integer', description: 'Fail gate if fast-renderer fallback count exceeds this threshold (set 0 for strict zero-fallback).' },
+        maxSingleRenderMs: { type: 'number', description: 'Fail gate if peak single render duration (ms) exceeds this budget.' },
+        failOnDeadMocks: { type: 'boolean', description: 'Fail gate if any declared contract wx.request mock rule was never hit during execution.' },
+        maxUnmatchedEndpoints: { type: 'integer', description: 'Fail gate if unique unmatched wx.request endpoints (excluding unmatchedAllowlist) exceed this budget.' },
+        unmatchedAllowlist: { type: 'array', items: { type: 'string' }, description: 'Optional endpoint substrings/globs/regexes excluded from maxUnmatchedEndpoints (e.g. ["/error_track"]).' },
         caseTimeoutMs: { type: 'integer' }
       }
     }

@@ -106,6 +106,16 @@ export async function executeContractStep(step, {
             addInteractionMs(performance.now() - t0);
             recordEvent({ caseId: tc.id, iteration, step: stepIdx, kind: 'wait', ms: step.ms ?? 80 });
             stepRecord.actual = `${step.ms ?? 80}ms`;
+          } else if (step.op === 'setKeyboardHeight') {
+            const t0 = performance.now();
+            const h = Math.max(0, Math.round(Number(step.height ?? step.heightPx ?? 0) || 0));
+            if (typeof session.setKeyboardHeight === 'function') {
+              await session.setKeyboardHeight(h);
+            }
+            addInteractionMs(performance.now() - t0);
+            recordEvent({ caseId: tc.id, iteration, step: stepIdx, kind: 'setKeyboardHeight', height: h });
+            stepRecord.expected = h;
+            stepRecord.actual = h;
           } else if (step.op === 'tap') {
             if (shouldTrace && !getPrevFrameShot() && caps.screenshot) {
               const initShot = await captureTraceScreenshot(session, tc, iteration, stepIdx, 'before-tap');
@@ -343,7 +353,10 @@ export async function executeContractStep(step, {
             const shotName = `${tc.id}-iter${iteration}${attempt > 0 ? `-a${attempt}` : ''}-step${stepIdx}.png`;
             const shotRel = path.join('screenshots', shotName);
             const shotAbs = path.join(dir, shotRel);
-            const meta = await session.screenshot(shotAbs);
+            const shotOpts = {};
+            if (step.fullPage !== undefined) shotOpts.fullPage = Boolean(step.fullPage);
+            if (step.includeWeChatChrome !== undefined) shotOpts.includeWeChatChrome = Boolean(step.includeWeChatChrome);
+            const meta = await session.screenshot(shotAbs, shotOpts);
             addScreenshotMs(performance.now() - t0);
             const shotHash = sha256(await fs.readFile(shotAbs));
             const eid = recordEvent({

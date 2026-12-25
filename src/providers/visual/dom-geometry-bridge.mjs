@@ -212,6 +212,7 @@ export async function captureBrowserDomGeometry(browserPage, route = null, sessi
     const all = Array.from(document.querySelectorAll('body *')).filter(
       (el) =>
         !el.closest('.mp-simulated-tabbar') &&
+        !el.closest('.mp-simulated-keyboard') &&
         !el.closest('.mp-simulated-capsule') &&
         !el.closest('.mp-simulated-navbar') &&
         !el.closest('.mp-map-stage') &&
@@ -667,4 +668,291 @@ export async function dispatchBrowserImageEvents(logicSession, images, dispatche
     }
   }
   return dispatched;
+}
+
+/**
+ * Mirrors WeChat native non-custom TabBar viewport geometry inside Chromium:
+ * native TabBar lives outside the page WebView, so page-authored bottom-pinned
+ * `position: fixed` bars and `height: 100vh` flex containers terminate cleanly
+ * above the 50px simulated TabBar instead of sliding underneath it.
+ */
+export async function applyNativeTabBarViewportOffset(browserPage, hasNativeTabBar, tabBarHeight = 50, navBarTopHeight = 0) {
+  if (!browserPage) return;
+  const topInset = Math.max(0, Number(navBarTopHeight) || 0);
+  if (!hasNativeTabBar && topInset <= 0) {
+    await browserPage.evaluate(() => {
+      document.body?.setAttribute('data-mp-tabbar', 'false');
+    }).catch(() => {});
+    return;
+  }
+  await browserPage
+    .evaluate(
+      ({ hasTabBar, tabBarH, navTopH }) => {
+        document.body?.setAttribute('data-mp-tabbar', hasTabBar ? 'true' : 'false');
+        const vh = window.innerHeight || 0;
+        if (vh <= (hasTabBar ? tabBarH : 0) + navTopH) return;
+        const els = document.querySelectorAll('body *');
+        for (const el of els) {
+          if (
+            el.closest('.mp-simulated-tabbar') ||
+            el.closest('.mp-simulated-keyboard') ||
+            el.closest('.mp-simulated-navbar') ||
+            el.closest('.mp-simulated-capsule')
+          ) {
+            continue;
+          }
+          const cs = window.getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+
+          if (cs.position === 'fixed') {
+            // Clamp fullscreen modal/drawer overlays to the real WeChat WebView viewport
+            // (between native navigationBar and native TabBar) so sheets dock above TabBar
+            // and masks never paint over host chrome.
+            if (r.top <= 4 && r.height >= vh - 8) {
+              if (navTopH > 0) {
+                const rawTop = el.dataset.mpOrigTop ?? cs.top;
+                const topPx = Number.parseFloat(rawTop);
+                if (Number.isFinite(topPx)) {
+                  if (el.dataset.mpOrigTop === undefined) el.dataset.mpOrigTop = String(topPx);
+                  el.style.setProperty('top', `${topPx + navTopH}px`, 'important');
+                }
+              }
+              if (hasTabBar) {
+                const rawBottom = el.dataset.mpOrigBottom ?? cs.bottom;
+                const bottomPx = Number.parseFloat(rawBottom);
+                if (Number.isFinite(bottomPx)) {
+                  if (el.dataset.mpOrigBottom === undefined) el.dataset.mpOrigBottom = String(bottomPx);
+                  el.style.setProperty('bottom', `${bottomPx + tabBarH}px`, 'important');
+                }
+              }
+              continue;
+            }
+            if (!hasTabBar) continue;
+            if (r.top < vh * 0.45 && r.height < vh * 0.5) continue;
+            const rawBottom = el.dataset.mpOrigBottom ?? cs.bottom;
+            const bottomPx = Number.parseFloat(rawBottom);
+            if (Number.isFinite(bottomPx) && r.bottom > vh - tabBarH - 2) {
+              if (el.dataset.mpOrigBottom === undefined) {
+                el.dataset.mpOrigBottom = String(bottomPx);
+              }
+              el.style.setProperty('bottom', `${bottomPx + tabBarH}px`, 'important');
+            }
+          } else if (
+            hasTabBar &&
+            cs.overflowY === 'hidden' &&
+            r.top >= 0 &&
+            r.top <= 120 + navTopH &&
+            r.bottom > vh - tabBarH + 2 &&
+            r.height >= vh - 120 - navTopH
+          ) {
+            const clampedH = Math.max(100, vh - tabBarH - Math.round(r.top));
+            el.style.setProperty('height', `${clampedH}px`, 'important');
+          }
+        }
+      },
+      { hasTabBar: Boolean(hasNativeTabBar), tabBarH: tabBarHeight, navTopH: topInset }
+    )
+    .catch(() => {});
+}
+
+export async function dockTabBarForFullPageShot(browserPage) {
+  if (!browserPage) return false;
+  return browserPage
+    .evaluate(() => {
+      const vh = window.innerHeight || 0;
+      const docH = Math.max(
+        document.documentElement?.scrollHeight || 0,
+        document.body?.scrollHeight || 0
+      );
+      if (docH <= vh + 4) return false;
+
+      const isSimulatedChrome = (el) =>
+        Boolean(
+          el.closest('.mp-simulated-tabbar') ||
+            el.closest('.mp-simulated-keyboard') ||
+            el.closest('.mp-simulated-navbar') ||
+            el.closest('.mp-simulated-capsule')
+        );
+
+      const findContainingBlock = (el) => {
+        let p = el.parentElement;
+        while (p && p !== document.body && p !== document.documentElement) {
+          const pcs = window.getComputedStyle(p);
+          if (
+            pcs.position !== 'static' ||
+            (pcs.transform && pcs.transform !== 'none') ||
+            (pcs.filter && pcs.filter !== 'none') ||
+            (pcs.perspective && pcs.perspective !== 'none') ||
+            (pcs.backdropFilter && pcs.backdropFilter !== 'none') ||
+            (pcs.contain && /layout|paint|strict|content/.test(pcs.contain))
+          ) {
+            return { el: p, cs: pcs };
+          }
+          p = p.parentElement;
+        }
+        return null;
+      };
+
+      const allEls = Array.from(document.querySelectorAll('body *'));
+      let hasActiveFullscreenOverlay = false;
+      const candidateBars = [];
+
+      for (const el of allEls) {
+        if (isSimulatedChrome(el)) continue;
+        const cs = window.getComputedStyle(el);
+        if (cs.position !== 'fixed' || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.top <= 4 && r.height >= vh - 8) {
+          hasActiveFullscreenOverlay = true;
+          continue;
+        }
+        if (r.top < vh * 0.45 || r.height >= vh * 0.5) continue;
+        const rawBottom = el.dataset.mpOrigBottom ?? cs.bottom;
+        const origBottomOffset = Math.max(0, Number.parseFloat(rawBottom) || 0);
+        candidateBars.push({ el, rect: r, origBottomOffset });
+      }
+
+      // Skip nested fixed descendants & skip docking page bars when an open fullscreen modal/drawer mask exists
+      const candidateSet = new Set(candidateBars.map((b) => b.el));
+      const fixedBottomBars = hasActiveFullscreenOverlay
+        ? []
+        : candidateBars.filter((bar) => {
+            let p = bar.el.parentElement;
+            while (p && p !== document.body) {
+              if (candidateSet.has(p)) return false;
+              p = p.parentElement;
+            }
+            return true;
+          });
+
+      // Snapshot containing-block coordinates BEFORE mutating any element's position
+      const snapshots = fixedBottomBars.map((bar) => {
+        const cb = findContainingBlock(bar.el);
+        let cbPadTop = 0;
+        let cbPadLeft = 0;
+        if (cb) {
+          const cbr = cb.el.getBoundingClientRect();
+          cbPadTop = cbr.top + window.scrollY + (Number.parseFloat(cb.cs.borderTopWidth) || 0);
+          cbPadLeft = cbr.left + window.scrollX + (Number.parseFloat(cb.cs.borderLeftWidth) || 0);
+        }
+        return {
+          el: bar.el,
+          height: bar.rect.height,
+          width: bar.rect.width,
+          left: bar.rect.left + window.scrollX,
+          origBottomOffset: bar.origBottomOffset,
+          cbPadTop,
+          cbPadLeft
+        };
+      });
+
+      let dockedAny = false;
+      const tb = document.querySelector('.mp-simulated-tabbar');
+      if (tb) {
+        if (tb.dataset.mpPrevCssText === undefined) {
+          tb.dataset.mpPrevCssText = tb.getAttribute('style') || '';
+        }
+        tb.dataset.mpShotDocked = '1';
+        tb.style.position = 'relative';
+        tb.style.bottom = 'auto';
+        tb.style.left = 'auto';
+        tb.style.right = 'auto';
+        tb.style.width = '100%';
+        dockedAny = true;
+      }
+
+      const contentBottom = tb
+        ? tb.getBoundingClientRect().top + window.scrollY
+        : Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+
+      for (const snap of snapshots) {
+        const { el, height, width, left, origBottomOffset, cbPadTop, cbPadLeft } = snap;
+        const targetDocTop = Math.max(0, contentBottom - height - origBottomOffset);
+        if (el.dataset.mpPrevCssText === undefined) {
+          el.dataset.mpPrevCssText = el.getAttribute('style') || '';
+        }
+        el.dataset.mpShotDocked = '1';
+        el.style.setProperty('position', 'absolute', 'important');
+        el.style.setProperty('top', `${Math.round(targetDocTop - cbPadTop)}px`, 'important');
+        el.style.setProperty('left', `${Math.round(left - cbPadLeft)}px`, 'important');
+        el.style.setProperty('width', `${Math.round(width)}px`, 'important');
+        el.style.setProperty('right', 'auto', 'important');
+        el.style.setProperty('bottom', 'auto', 'important');
+        dockedAny = true;
+      }
+
+      return dockedAny;
+    })
+    .catch(() => false);
+}
+
+export async function restoreTabBarAfterFullPageShot(browserPage) {
+  if (!browserPage) return;
+  await browserPage
+    .evaluate(() => {
+      const restore = (el) => {
+        if (!el || el.dataset.mpPrevCssText === undefined) return;
+        if (el.dataset.mpPrevCssText) {
+          el.setAttribute('style', el.dataset.mpPrevCssText);
+        } else {
+          el.removeAttribute('style');
+        }
+        delete el.dataset.mpPrevCssText;
+        delete el.dataset.mpShotDocked;
+      };
+      for (const el of document.querySelectorAll('[data-mp-shot-docked="1"]')) {
+        restore(el);
+      }
+      restore(document.querySelector('.mp-simulated-tabbar'));
+    })
+    .catch(() => {});
+}
+
+/**
+ * Simulates a mobile soft keyboard overlay at the bottom of the Chromium viewport so
+ * hit-testing (`elementFromPoint`) detects bottom CTAs/inputs obscured when the keyboard opens.
+ */
+export async function applySimulatedKeyboardOverlay(browserPage, heightPx = 0) {
+  if (!browserPage) return;
+  const h = Math.max(0, Math.round(Number(heightPx) || 0));
+  await browserPage
+    .evaluate((kbH) => {
+      const existing = document.querySelector('.mp-simulated-keyboard');
+      if (kbH <= 0) {
+        if (existing) existing.remove();
+        document.body?.setAttribute('data-mp-keyboard-height', '0');
+        return;
+      }
+      const el = existing || document.createElement('div');
+      el.className = 'mp-simulated-keyboard';
+      el.setAttribute('data-mp-keyboard-height', String(kbH));
+      el.textContent = `软键盘模拟区（${kbH}px）`;
+      el.style.cssText = [
+        'position: fixed',
+        'left: 0',
+        'right: 0',
+        'bottom: 0',
+        `height: ${kbH}px`,
+        'z-index: 99998',
+        'pointer-events: auto',
+        'display: flex',
+        'align-items: center',
+        'justify-content: center',
+        'background: linear-gradient(180deg, #d8dce3 0%, #c9ced8 100%)',
+        'border-top: 1px solid #aeb5c2',
+        'color: #475569',
+        'font-size: 13px',
+        'font-weight: 600',
+        'box-sizing: border-box',
+        'user-select: none'
+      ].join('; ');
+      if (!existing && document.body) {
+        document.body.appendChild(el);
+      }
+      document.body?.setAttribute('data-mp-keyboard-height', String(kbH));
+    }, h)
+    .catch(() => {});
 }

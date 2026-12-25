@@ -1,118 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import zlib from 'node:zlib';
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-function paethPredictor(a, b, c) {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  if (pb <= pc) return b;
-  return c;
-}
-
-function decodePngToRgba(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    return null;
-  }
-  let offset = 8;
-  let width = 0;
-  let height = 0;
-  let bitDepth = 0;
-  let colorType = 0;
-  let interlace = 0;
-  const idatChunks = [];
-
-  while (offset + 12 <= buf.length) {
-    const length = buf.readUInt32BE(offset);
-    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    if (dataEnd + 4 > buf.length) break;
-    if (type === 'IHDR' && length >= 13) {
-      width = buf.readUInt32BE(dataStart);
-      height = buf.readUInt32BE(dataStart + 4);
-      bitDepth = buf[dataStart + 8];
-      colorType = buf[dataStart + 9];
-      interlace = buf[dataStart + 12];
-    } else if (type === 'IDAT') {
-      idatChunks.push(buf.subarray(dataStart, dataEnd));
-    } else if (type === 'IEND') {
-      break;
-    }
-    offset = dataEnd + 4;
-  }
-
-  // Pure-Node fast decoder supports standard 8-bit non-interlaced Gray/RGB/GrayA/RGBA PNGs
-  if (!width || !height || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
-    return null;
-  }
-  const channelsByColorType = { 0: 1, 2: 3, 4: 2, 6: 4 };
-  const bpp = channelsByColorType[colorType];
-  if (!bpp) return null;
-
-  let raw;
-  try {
-    raw = zlib.inflateSync(Buffer.concat(idatChunks));
-  } catch {
-    return null;
-  }
-
-  const stride = width * bpp;
-  const expectedLen = height * (stride + 1);
-  if (raw.length < expectedLen) return null;
-
-  const recon = new Uint8Array(height * stride);
-  for (let y = 0; y < height; y += 1) {
-    const filter = raw[y * (stride + 1)];
-    const rowIn = y * (stride + 1) + 1;
-    const rowOut = y * stride;
-    for (let x = 0; x < stride; x += 1) {
-      const byte = raw[rowIn + x];
-      const left = x >= bpp ? recon[rowOut + x - bpp] : 0;
-      const up = y > 0 ? recon[rowOut - stride + x] : 0;
-      const upLeft = y > 0 && x >= bpp ? recon[rowOut - stride + x - bpp] : 0;
-      let val = byte;
-      if (filter === 1) val = (byte + left) & 0xff;
-      else if (filter === 2) val = (byte + up) & 0xff;
-      else if (filter === 3) val = (byte + ((left + up) >> 1)) & 0xff;
-      else if (filter === 4) val = (byte + paethPredictor(left, up, upLeft)) & 0xff;
-      recon[rowOut + x] = val;
-    }
-  }
-
-  const rgba = new Uint8Array(width * height * 4);
-  for (let p = 0; p < width * height; p += 1) {
-    const src = p * bpp;
-    const dst = p * 4;
-    if (colorType === 6) {
-      rgba[dst] = recon[src];
-      rgba[dst + 1] = recon[src + 1];
-      rgba[dst + 2] = recon[src + 2];
-      rgba[dst + 3] = recon[src + 3];
-    } else if (colorType === 2) {
-      rgba[dst] = recon[src];
-      rgba[dst + 1] = recon[src + 1];
-      rgba[dst + 2] = recon[src + 2];
-      rgba[dst + 3] = 255;
-    } else if (colorType === 4) {
-      rgba[dst] = recon[src];
-      rgba[dst + 1] = recon[src];
-      rgba[dst + 2] = recon[src];
-      rgba[dst + 3] = recon[src + 1];
-    } else {
-      rgba[dst] = recon[src];
-      rgba[dst + 1] = recon[src];
-      rgba[dst + 2] = recon[src];
-      rgba[dst + 3] = 255;
-    }
-  }
-  return { width, height, rgba };
-}
+import {
+  decodePngToRgba,
+  computeCrossEngineVisualMetrics,
+  resolveCrossEngineIgnoreTopPx
+} from './visual-metrics.mjs';
 
 /**
  * Pure zero-dependency Node.js PNG pixel comparator (no Chromium required).
@@ -269,6 +162,22 @@ function computeParityGrade(overallParityPct, blockedCount, comparableCount) {
   return 'D';
 }
 
+function computeUxParityGrade(uxScoreDelta, sharedCount, unionSize) {
+  if (uxScoreDelta === null || uxScoreDelta === undefined) return 'N/A';
+  if (unionSize > 0 && sharedCount === 0 && uxScoreDelta >= 10) return 'D';
+  if (uxScoreDelta <= 3) return 'A+';
+  if (uxScoreDelta <= 6) return 'A';
+  if (uxScoreDelta <= 12) return 'B';
+  if (uxScoreDelta <= 20) return 'C';
+  return 'D';
+}
+
+function capGrade(baseGrade, maxGrade) {
+  const rank = { 'A+': 5, A: 4, B: 3, C: 2, D: 1 };
+  if (!(baseGrade in rank) || !(maxGrade in rank)) return baseGrade;
+  return rank[baseGrade] > rank[maxGrade] ? maxGrade : baseGrade;
+}
+
 function escapeHtml(text) {
   return String(text ?? '')
     .replace(/&/g, '&amp;')
@@ -289,6 +198,11 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
   const rightManifest = JSON.parse(await fs.readFile(path.join(rightDir, 'manifest.json'), 'utf8'));
   const leftResults = JSON.parse(await fs.readFile(path.join(leftDir, 'results.json'), 'utf8'));
   const rightResults = JSON.parse(await fs.readFile(path.join(rightDir, 'results.json'), 'utf8'));
+
+  const isCrossEngine = Boolean(
+    leftManifest?.provider && rightManifest?.provider && leftManifest.provider !== rightManifest.provider
+  );
+  const visualMode = isCrossEngine ? 'cross-engine-structural' : 'same-engine-strict';
 
   const rightByCase = new Map(rightResults.map((r) => [`${r.caseId}#${r.iteration}`, r]));
   const comparisons = [];
@@ -345,6 +259,7 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
     }
 
     let pixelCheck = null;
+    let crossMetrics = null;
     if (rr && category !== 'ENV_BLOCKED' && options.compareScreenshots !== false) {
       const [leftPng, rightPng] = await Promise.all([
         resolveCaseScreenshotPath(leftDir, lr),
@@ -356,12 +271,48 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
           channelTolerance: options.channelTolerance ?? 24,
           maxDiffRatio: options.maxPixelDiffRatio ?? 0.05
         });
+        if (isCrossEngine && !pixelCheck.sizeMismatch) {
+          const decL = decodePngToRgba(bufL);
+          const decR = decodePngToRgba(bufR);
+          if (decL && decR) {
+            const ignoreTopPx =
+              options.ignoreTopPx !== undefined
+                ? Number(options.ignoreTopPx) || 0
+                : resolveCrossEngineIgnoreTopPx(lr, rr, decL.width, decL.height);
+            crossMetrics = computeCrossEngineVisualMetrics(decL, decR, {
+              ignoreTopPx,
+              channelTolerance: options.channelTolerance ?? 24,
+              ...(options.minStructuralSsimPct !== undefined
+                ? { minStructuralSsimPct: options.minStructuralSsimPct }
+                : {}),
+              ...(options.minContentAaSimilarityPct !== undefined
+                ? { minContentAaSimilarityPct: options.minContentAaSimilarityPct }
+                : {}),
+              ...(options.maxTileNonAaDiffPct !== undefined
+                ? { maxTileNonAaDiffPct: options.maxTileNonAaDiffPct }
+                : {})
+            });
+          }
+        }
+        const effectivePass = crossMetrics ? crossMetrics.crossEnginePass : pixelCheck.pass;
         screenshotPairs.push({
           caseId: lr.caseId,
           iteration: lr.iteration,
           leftFile: path.relative(leftDir, leftPng),
           rightFile: path.relative(rightDir, rightPng),
-          ...pixelCheck
+          ...pixelCheck,
+          rawPass: pixelCheck.pass,
+          pass: effectivePass,
+          ...(crossMetrics
+            ? {
+                ignoreTopPx: crossMetrics.ignoreTopPx,
+                roiRawSimilarityPct: crossMetrics.roiRawSimilarityPct,
+                contentAaSimilarityPct: crossMetrics.contentAaSimilarityPct,
+                structuralSsimPct: crossMetrics.structuralSsimPct,
+                maxTileNonAaDiffPct: crossMetrics.maxTileNonAaDiffPct,
+                crossEnginePass: crossMetrics.crossEnginePass
+              }
+            : {})
         });
       }
     }
@@ -376,7 +327,19 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
       category,
       riskRouting,
       note,
-      ...(pixelCheck ? { pixelSimilarityPct: pixelCheck.similarityPct, pixelPass: pixelCheck.pass } : {})
+      ...(pixelCheck
+        ? {
+            pixelSimilarityPct: pixelCheck.similarityPct,
+            pixelPass: crossMetrics ? crossMetrics.crossEnginePass : pixelCheck.pass,
+            rawPixelPass: pixelCheck.pass,
+            ...(crossMetrics
+              ? {
+                  contentAaSimilarityPct: crossMetrics.contentAaSimilarityPct,
+                  structuralSsimPct: crossMetrics.structuralSsimPct
+                }
+              : {})
+          }
+        : {})
     });
   }
 
@@ -401,11 +364,18 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
       : null;
 
   const pixelFailedCount = screenshotPairs.filter((p) => !p.pass).length;
+  const rawPixelFailedCount = screenshotPairs.filter((p) => !p.rawPass).length;
   const visualComparable = Math.max(fullyComparable, screenshotPairs.length);
   const visualParityPct =
     visualComparable > 0
       ? Math.round(
           ((Math.max(0, visualComparable - Math.max(visualDiffCount, pixelFailedCount))) / visualComparable) * 1000
+        ) / 10
+      : null;
+  const rawVisualParityPct =
+    visualComparable > 0
+      ? Math.round(
+          ((Math.max(0, visualComparable - Math.max(visualDiffCount, rawPixelFailedCount))) / visualComparable) * 1000
         ) / 10
       : null;
 
@@ -424,18 +394,63 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
       ? Math.round(Math.abs(leftUx.avgScore - rightUx.avgScore) * 10) / 10
       : null;
 
-  // Screenshot pixel parity summary
+  // Screenshot pixel & cross-engine structural parity summary
   const validSims = screenshotPairs.map((p) => p.similarityPct).filter((v) => typeof v === 'number');
   const avgPixelSimilarityPct =
     validSims.length > 0
       ? Math.round((validSims.reduce((acc, s) => acc + s, 0) / validSims.length) * 10) / 10
       : null;
+  const validAaSims = screenshotPairs.map((p) => p.contentAaSimilarityPct).filter((v) => typeof v === 'number');
+  const avgContentAaSimilarityPct =
+    validAaSims.length > 0
+      ? Math.round((validAaSims.reduce((acc, s) => acc + s, 0) / validAaSims.length) * 10) / 10
+      : null;
+  const validSsims = screenshotPairs.map((p) => p.structuralSsimPct).filter((v) => typeof v === 'number');
+  const avgStructuralSsimPct =
+    validSsims.length > 0
+      ? Math.round((validSsims.reduce((acc, s) => acc + s, 0) / validSsims.length) * 10) / 10
+      : null;
+  const validTileMax = screenshotPairs.map((p) => p.maxTileNonAaDiffPct).filter((v) => typeof v === 'number');
+  const maxTileNonAaDiffPct = validTileMax.length > 0 ? Math.max(...validTileMax) : null;
+
+  const sizeMismatchCount = screenshotPairs.filter((p) => p.sizeMismatch).length;
+  const logicGrade = computeParityGrade(logicParityPct ?? overallParityPct, blockedCount, comparableCount);
+  const visualGrade =
+    screenshotPairs.length === 0 && visualDiffCount === 0
+      ? 'N/A'
+      : screenshotPairs.length > 0 && sizeMismatchCount === screenshotPairs.length
+      ? 'INCOMPARABLE'
+      : computeParityGrade(visualParityPct, blockedCount, visualComparable);
+  const uxGrade = computeUxParityGrade(uxScoreDelta, sharedRules.length, unionSize);
+
+  const parityWarnings = [];
+  if (screenshotPairs.length > 0 && sizeMismatchCount === screenshotPairs.length) {
+    parityWarnings.push('SCREENSHOT_SIZE_MISMATCH_ALL');
+  } else if (sizeMismatchCount > 0) {
+    parityWarnings.push('SCREENSHOT_SIZE_MISMATCH_PARTIAL');
+  }
+  if (unionSize > 0 && sharedRules.length === 0) {
+    parityWarnings.push('UX_RULE_ZERO_OVERLAP');
+  }
+  if (uxScoreDelta !== null && uxScoreDelta >= 10) {
+    parityWarnings.push('UX_SCORE_DIVERGED');
+  }
+
+  let overallGrade = computeParityGrade(overallParityPct, blockedCount, comparableCount);
+  if (visualGrade === 'INCOMPARABLE' || uxGrade === 'D') {
+    overallGrade = capGrade(overallGrade, 'B');
+  }
 
   const parityScorecard = {
-    grade: computeParityGrade(overallParityPct, blockedCount, comparableCount),
+    grade: overallGrade,
+    logicGrade,
+    visualGrade,
+    uxGrade,
+    parityWarnings,
     overallParityPct,
     logicParityPct,
     visualParityPct,
+    rawVisualParityPct,
     comparableCases: comparableCount,
     divergedCases: logicDiffCount + visualDiffCount,
     uxParity: {
@@ -449,10 +464,15 @@ export async function computeStructuredDiff(leftDir, rightDir, options = {}) {
       ruleRecallPct
     },
     screenshotParity: {
+      visualMode,
       comparedCount: screenshotPairs.length,
       matchedCount: screenshotPairs.filter((p) => p.pass).length,
-      sizeMismatchCount: screenshotPairs.filter((p) => p.sizeMismatch).length,
+      rawMatchedCount: screenshotPairs.filter((p) => p.rawPass).length,
+      sizeMismatchCount,
       avgPixelSimilarityPct,
+      avgContentAaSimilarityPct,
+      avgStructuralSsimPct,
+      maxTileNonAaDiffPct,
       pairs: screenshotPairs
     },
     ...(options.ecosystemMatrix ? { ecosystemMatrix: options.ecosystemMatrix } : {})
@@ -510,11 +530,14 @@ export function formatParityScorecardMarkdown(diffReport) {
     '| Metric | Score / Value |',
     '|---|---:|',
     `| Overall Parity | **${fmtPct(sc.overallParityPct)}** (${sum.match ?? 0}/${sc.comparableCases ?? 0}) |`,
-    `| Logic Parity | ${fmtPct(sc.logicParityPct)} (logicDiff=${sum.logicDiff ?? 0}) |`,
-    `| Visual Parity | ${fmtPct(sc.visualParityPct)} (visualDiff=${sum.visualDiff ?? 0}) |`,
-    `| Screenshot Pixel Similarity | ${fmtPct(sc.screenshotParity?.avgPixelSimilarityPct)} (${sc.screenshotParity?.matchedCount ?? 0}/${sc.screenshotParity?.comparedCount ?? 0} pairs) |`,
-    `| UX Score Delta | ${sc.uxParity?.uxScoreDelta !== null && sc.uxParity?.uxScoreDelta !== undefined ? sc.uxParity.uxScoreDelta : 'N/A'} (left=${sc.uxParity?.leftAvgScore ?? 'N/A'}, right=${sc.uxParity?.rightAvgScore ?? 'N/A'}) |`,
+    `| Logic Parity | ${fmtPct(sc.logicParityPct)} (Grade \`${sc.logicGrade || sc.grade || 'N/A'}\`, logicDiff=${sum.logicDiff ?? 0}) |`,
+    `| Visual Parity | ${fmtPct(sc.visualParityPct)} (Grade \`${sc.visualGrade || 'N/A'}\`, mode=\`${sc.screenshotParity?.visualMode || 'same-engine-strict'}\`, rawParity=${fmtPct(sc.rawVisualParityPct)}, visualDiff=${sum.visualDiff ?? 0}) |`,
+    `| Screenshot Pixel Similarity | raw **${fmtPct(sc.screenshotParity?.avgPixelSimilarityPct)}**${typeof sc.screenshotParity?.avgContentAaSimilarityPct === 'number' ? ` · contentAA **${fmtPct(sc.screenshotParity.avgContentAaSimilarityPct)}**` : ''}${typeof sc.screenshotParity?.avgStructuralSsimPct === 'number' ? ` · SSIM **${fmtPct(sc.screenshotParity.avgStructuralSsimPct)}**` : ''} (${sc.screenshotParity?.matchedCount ?? 0}/${sc.screenshotParity?.comparedCount ?? 0} pairs, rawMatched=${sc.screenshotParity?.rawMatchedCount ?? 0}, sizeMismatch=${sc.screenshotParity?.sizeMismatchCount ?? 0}) |`,
+    `| UX Parity | Grade \`${sc.uxGrade || 'N/A'}\` · Delta ${sc.uxParity?.uxScoreDelta !== null && sc.uxParity?.uxScoreDelta !== undefined ? sc.uxParity.uxScoreDelta : 'N/A'} (left=${sc.uxParity?.leftAvgScore ?? 'N/A'}, right=${sc.uxParity?.rightAvgScore ?? 'N/A'}) |`,
     `| UX Rule Recall / Jaccard | ${fmtPct(sc.uxParity?.ruleRecallPct)} / ${fmtPct(sc.uxParity?.ruleJaccardPct)} |`,
+    ...(Array.isArray(sc.parityWarnings) && sc.parityWarnings.length > 0
+      ? [`| Parity Warnings | \`${sc.parityWarnings.join('`, `')}\` |`]
+      : []),
     ''
   ];
 
@@ -560,6 +583,8 @@ export function renderParityDashboardHtml(diffReport, { title = 'mp-headless-run
         `<tr><td><code>${escapeHtml(c.caseId)}</code></td><td>${escapeHtml(c.ac || '')}</td>` +
         `<td>${escapeHtml(c.category)}</td><td>${escapeHtml(c.leftStatus)}</td><td>${escapeHtml(c.rightStatus)}</td>` +
         `<td>${typeof c.pixelSimilarityPct === 'number' ? `${c.pixelSimilarityPct.toFixed(1)}%` : '-'}</td>` +
+        `<td>${typeof c.contentAaSimilarityPct === 'number' ? `${c.contentAaSimilarityPct.toFixed(1)}%` : '-'}</td>` +
+        `<td>${typeof c.structuralSsimPct === 'number' ? `${c.structuralSsimPct.toFixed(1)}%` : '-'}</td>` +
         `<td><code>${escapeHtml(c.riskRouting)}</code></td><td>${escapeHtml(c.note || '')}</td></tr>`
     )
     .join('\n');
@@ -613,12 +638,17 @@ export function renderParityDashboardHtml(diffReport, { title = 'mp-headless-run
   </div>
   <div class="grid">
     <div class="card"><div class="k">Overall Parity</div><div class="v">${escapeHtml(fmtPct(sc.overallParityPct))}</div></div>
-    <div class="card"><div class="k">Logic Parity</div><div class="v">${escapeHtml(fmtPct(sc.logicParityPct))}</div></div>
-    <div class="card"><div class="k">Visual Parity</div><div class="v">${escapeHtml(fmtPct(sc.visualParityPct))}</div></div>
-    <div class="card"><div class="k">Pixel Similarity</div><div class="v">${escapeHtml(fmtPct(sc.screenshotParity?.avgPixelSimilarityPct))}</div></div>
-    <div class="card"><div class="k">UX Rule Recall</div><div class="v">${escapeHtml(fmtPct(sc.uxParity?.ruleRecallPct))}</div></div>
+    <div class="card"><div class="k">Logic Parity</div><div class="v">${escapeHtml(fmtPct(sc.logicParityPct))} · ${escapeHtml(sc.logicGrade || grade)}</div></div>
+    <div class="card"><div class="k">Visual Parity (${escapeHtml(sc.screenshotParity?.visualMode || 'strict')})</div><div class="v">${escapeHtml(fmtPct(sc.visualParityPct))} · ${escapeHtml(sc.visualGrade || 'N/A')}</div></div>
+    <div class="card"><div class="k">Raw / AA / SSIM</div><div class="v" style="font-size:16px;">${escapeHtml(fmtPct(sc.screenshotParity?.avgPixelSimilarityPct))} / ${escapeHtml(fmtPct(sc.screenshotParity?.avgContentAaSimilarityPct))} / ${escapeHtml(fmtPct(sc.screenshotParity?.avgStructuralSsimPct))}</div></div>
+    <div class="card"><div class="k">UX Parity</div><div class="v">${escapeHtml(sc.uxGrade || 'N/A')} (${escapeHtml(fmtPct(sc.uxParity?.ruleJaccardPct))})</div></div>
     <div class="card"><div class="k">Speedup</div><div class="v">${escapeHtml(sum.speedupRatio ? `${sum.speedupRatio}x` : 'N/A')}</div></div>
   </div>
+  ${
+    Array.isArray(sc.parityWarnings) && sc.parityWarnings.length > 0
+      ? `<div style="margin-bottom:16px;padding:10px 14px;border-radius:8px;background:#451a03;border:1px solid #d97706;color:#fde68a;font-size:13px;"><strong>Parity Warnings:</strong> ${sc.parityWarnings.map((w) => `<code>${escapeHtml(w)}</code>`).join(' ')}</div>`
+      : ''
+  }
   ${
     ecoRows
       ? `<h2>Ecosystem Compatibility Matrix</h2>
@@ -627,7 +657,7 @@ export function renderParityDashboardHtml(diffReport, { title = 'mp-headless-run
   }
   <h2>Case-by-Case Differential Comparison (${escapeHtml(sum.total ?? 0)})</h2>
   <table>
-    <thead><tr><th>Case</th><th>AC</th><th>Category</th><th>Left</th><th>Right</th><th>Pixel Sim</th><th>Routing</th><th>Note</th></tr></thead>
+    <thead><tr><th>Case</th><th>AC</th><th>Category</th><th>Left</th><th>Right</th><th>Raw Sim</th><th>AA Sim</th><th>SSIM</th><th>Routing</th><th>Note</th></tr></thead>
     <tbody>${caseRows}</tbody>
   </table>
 </div>

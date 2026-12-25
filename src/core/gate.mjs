@@ -2,6 +2,60 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { sha256 } from './evidence.mjs';
 import { validateContract, ASSERTION_OPS } from './contract.mjs';
+import { buildMissingMockSuggestions } from './network-mocks.mjs';
+
+function matchesUnmatchedAllowlist(endpoint, allowlist = []) {
+  if (!Array.isArray(allowlist) || allowlist.length === 0) return false;
+  const pathname = String(endpoint?.pathname || '');
+  const sampleUrl = String(endpoint?.sampleUrl || '');
+  const methodPath = `${String(endpoint?.method || 'GET').toUpperCase()} ${pathname}`;
+  for (const raw of allowlist) {
+    if (raw instanceof RegExp) {
+      const stateless = new RegExp(raw.source, raw.flags.replace(/[gy]/g, ''));
+      if (stateless.test(pathname) || stateless.test(sampleUrl) || stateless.test(methodPath)) return true;
+      continue;
+    }
+    const pat = String(raw || '').trim();
+    if (!pat) continue;
+    // Explicit `regex:` prefix avoids misparsing URL paths like `/api/msg` or `/api/ui` as regex literals.
+    if (pat.startsWith('regex:')) {
+      const expr = pat.slice('regex:'.length).trim();
+      if (!expr) continue;
+      let body = expr;
+      let flags = '';
+      if (expr.startsWith('/') && expr.lastIndexOf('/') > 0) {
+        const lastSlash = expr.lastIndexOf('/');
+        const tail = expr.slice(lastSlash + 1);
+        if (/^[gimsuy]*$/.test(tail)) {
+          body = expr.slice(1, lastSlash);
+          flags = tail.replace(/[gy]/g, '');
+        }
+      }
+      try {
+        const re = new RegExp(body, flags);
+        if (re.test(pathname) || re.test(sampleUrl) || re.test(methodPath)) return true;
+      } catch {
+        // ignore invalid regex
+      }
+      continue;
+    }
+    if (pat.includes('*')) {
+      const globRe = new RegExp(
+        '^' +
+          pat
+            .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+            .replace(/\*/g, '.*') +
+          '$'
+      );
+      if (globRe.test(pathname) || globRe.test(sampleUrl) || globRe.test(methodPath)) return true;
+      continue;
+    }
+    if (pathname.includes(pat) || sampleUrl.includes(pat) || methodPath.includes(pat)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const SEALED_FILES = [
   'contract.json',
@@ -336,6 +390,125 @@ export async function evaluateGate(runDir, options = {}) {
         bad('UX_AUDIT_REQUIRED_FOR_THRESHOLD:failOnPerfWarnings');
       } else if (perfIssues.length > 0) {
         bad(`PERF_WARNINGS_DETECTED:${perfIssues.length}:${uniqueRules.join(',')}`);
+      }
+    }
+
+    // L2 Render Telemetry & Fast-Renderer Zero-Fallback Gates (v1.6.0, opt-in)
+    const hasMaxFastFallbacks =
+      typeof options.maxFastRendererFallbacks === 'number' &&
+      Number.isFinite(options.maxFastRendererFallbacks) &&
+      options.maxFastRendererFallbacks >= 0;
+    const hasMaxSingleRenderMs =
+      typeof options.maxSingleRenderMs === 'number' &&
+      Number.isFinite(options.maxSingleRenderMs) &&
+      options.maxSingleRenderMs > 0;
+
+    if (hasMaxFastFallbacks || hasMaxSingleRenderMs) {
+      const rt = manifest.renderTelemetry || null;
+      const casesWithTelemetry =
+        typeof rt?.casesWithTelemetry === 'number'
+          ? rt.casesWithTelemetry
+          : results.filter((r) => r?.renderTelemetry && typeof r.renderTelemetry === 'object').length;
+      const telemetryAvailable = casesWithTelemetry > 0;
+      const totalFallbacks = telemetryAvailable
+        ? typeof rt?.totalFallbackCount === 'number'
+          ? rt.totalFallbackCount
+          : results.reduce((acc, r) => acc + Number(r.renderTelemetry?.fallbackCount || 0), 0)
+        : null;
+      const peakRenderMs = telemetryAvailable
+        ? typeof rt?.maxSingleRenderMs === 'number'
+          ? rt.maxSingleRenderMs
+          : results.reduce((acc, r) => Math.max(acc, Number(r.renderTelemetry?.maxSingleRenderMs || 0)), 0)
+        : null;
+
+      if (hasMaxFastFallbacks) {
+        const passFb = telemetryAvailable && totalFallbacks <= options.maxFastRendererFallbacks;
+        qualityThresholds.maxFastRendererFallbacks = {
+          allowed: options.maxFastRendererFallbacks,
+          actual: totalFallbacks,
+          fallbackCases: rt?.fallbackCases || [],
+          pass: passFb
+        };
+        if (!telemetryAvailable) {
+          bad(`RENDER_TELEMETRY_UNAVAILABLE:maxFastRendererFallbacks=${options.maxFastRendererFallbacks}`);
+        } else if (!passFb) {
+          bad(`FAST_RENDERER_FALLBACK_DETECTED:${totalFallbacks}>${options.maxFastRendererFallbacks}`);
+        }
+      }
+      if (hasMaxSingleRenderMs) {
+        const passLatency = telemetryAvailable && peakRenderMs <= options.maxSingleRenderMs;
+        qualityThresholds.maxSingleRenderMs = {
+          allowed: options.maxSingleRenderMs,
+          actual: peakRenderMs,
+          slowestCase: rt?.slowestCase || null,
+          pass: passLatency
+        };
+        if (!telemetryAvailable) {
+          bad(`RENDER_TELEMETRY_UNAVAILABLE:maxSingleRenderMs=${options.maxSingleRenderMs}`);
+        } else if (!passLatency) {
+          bad(`RENDER_LATENCY_EXCEEDED:${peakRenderMs}ms>${options.maxSingleRenderMs}ms`);
+        }
+      }
+    }
+
+    // L3 Anti-False-Green Contract Hygiene Gates (v1.6.0, opt-in)
+    const failOnDeadMocks = Boolean(options.failOnDeadMocks);
+    if (failOnDeadMocks) {
+      const skippedOrExpectedFailIds = new Set(
+        results
+          .filter((r) => r.status === 'SKIPPED' || (r.status === 'EXPECTED_FAIL' && !r.expectedFail?.expired))
+          .map((r) => r.caseId)
+      );
+      const rawDeadList = Array.isArray(manifest.deadMockRules)
+        ? manifest.deadMockRules
+        : results.flatMap((r) =>
+            (Array.isArray(r.deadMockRules) ? r.deadMockRules : []).map((d) => ({
+              caseId: r.caseId,
+              ...d
+            }))
+          );
+      const deadList = rawDeadList.filter((d) => !d?.caseId || !skippedOrExpectedFailIds.has(d.caseId));
+      qualityThresholds.failOnDeadMocks = {
+        enabled: true,
+        count: deadList.length,
+        rules: deadList.slice(0, 20),
+        pass: deadList.length === 0
+      };
+      for (const d of deadList.slice(0, 20)) {
+        const pat = d.pattern || d.urlRegex || d.url || 'unknown';
+        bad(`DEAD_MOCK_RULE:${d.caseId ? `${d.caseId}:` : ''}${pat}`);
+      }
+    }
+
+    const hasMaxUnmatchedEndpoints =
+      typeof options.maxUnmatchedEndpoints === 'number' &&
+      Number.isFinite(options.maxUnmatchedEndpoints) &&
+      options.maxUnmatchedEndpoints >= 0;
+    if (hasMaxUnmatchedEndpoints) {
+      const allowlist = Array.isArray(options.unmatchedAllowlist) ? options.unmatchedAllowlist : [];
+      // Unbounded scan so endpoints beyond top-30 cannot silently bypass the gate
+      const unmatchedSummary = buildMissingMockSuggestions(results, { maxEndpoints: Infinity });
+      const allEndpoints = unmatchedSummary.endpoints || [];
+      const remaining = [];
+      let allowlistedCount = 0;
+      for (const ep of allEndpoints) {
+        if (matchesUnmatchedAllowlist(ep, allowlist)) {
+          allowlistedCount += 1;
+        } else {
+          remaining.push(`${ep.method} ${ep.pathname}`);
+        }
+      }
+      const passUnmatched = remaining.length <= options.maxUnmatchedEndpoints;
+      qualityThresholds.maxUnmatchedEndpoints = {
+        allowed: options.maxUnmatchedEndpoints,
+        actual: remaining.length,
+        totalObserved: allEndpoints.length,
+        allowlistedCount,
+        unmatchedEndpoints: remaining.slice(0, 20),
+        pass: passUnmatched
+      };
+      if (!passUnmatched) {
+        bad(`UNMATCHED_ENDPOINTS_EXCEEDED:${remaining.length}>${options.maxUnmatchedEndpoints}:${remaining.slice(0, 10).join(',')}`);
       }
     }
 

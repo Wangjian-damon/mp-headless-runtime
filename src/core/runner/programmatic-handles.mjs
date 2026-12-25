@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { sha256 } from '../evidence.mjs';
+import { installSingleWxApiMock } from '../network-mocks.mjs';
 import { buildSemanticSnapshot } from '../../mcp/snapshot.mjs';
 import { PAGE_SYMBOL, LOCATOR_SYMBOL, ExpectAssertionError } from './programmatic-context.mjs';
 import { normalizeSelectorInput, describeLocator, sanitizeIdPart } from './shared-matchers.mjs';
@@ -271,10 +272,22 @@ export function buildPageHandle(ctx) {
         return { actual: `${ms}ms` };
       });
     },
-    async screenshot(name = null) {
+    async setKeyboardHeight(heightPx = 0) {
+      const h = Math.max(0, Math.round(Number(heightPx) || 0));
+      return await ctx.runAction('setKeyboardHeight', { height: h }, async (session) => {
+        if (typeof session.setKeyboardHeight === 'function') {
+          await session.setKeyboardHeight(h);
+        }
+        return { expected: h, actual: h };
+      });
+    },
+    async screenshot(name = null, opts = {}) {
       const session = await ctx.ensureSession();
       const stepIdx = ctx.nextStepIndex();
-      ctx.recordedSteps.push({ op: 'screenshot' });
+      const shotStep = { op: 'screenshot' };
+      if (opts?.fullPage !== undefined) shotStep.fullPage = Boolean(opts.fullPage);
+      if (opts?.includeWeChatChrome !== undefined) shotStep.includeWeChatChrome = Boolean(opts.includeWeChatChrome);
+      ctx.recordedSteps.push(shotStep);
       if (!ctx.caps.screenshot) {
         ctx.recordUnsupported(stepIdx, 'screenshot', 'screenshot');
         throw new ExpectAssertionError(`provider "${ctx.provider.name}" lacks screenshot capability`, { unsupported: true });
@@ -285,7 +298,7 @@ export function buildPageHandle(ctx) {
         : `${ctx.tc.id}-iter${ctx.iteration}${ctx.attempt > 0 ? `-a${ctx.attempt}` : ''}-step${stepIdx}.png`;
       const shotRel = path.join('screenshots', shotName);
       const shotAbs = path.join(ctx.dir, shotRel);
-      const meta = await session.screenshot(shotAbs);
+      const meta = await session.screenshot(shotAbs, opts);
       ctx.timings.screenshotMs += performance.now() - t0;
       const shotHash = sha256(await fs.readFile(shotAbs));
       const eid = ctx.recordEvent({
@@ -422,9 +435,13 @@ export function buildMpController(ctx) {
         ctx.pendingMocks.wxApi[apiName] = result;
         return;
       }
-      const wx = typeof ctx.session.session.getWx === 'function' ? ctx.session.session.getWx() : null;
+      if (typeof ctx.session.setWxApiMock === 'function') {
+        await ctx.session.setWxApiMock(apiName, result);
+        return;
+      }
+      const wx = typeof ctx.session.session?.getWx === 'function' ? ctx.session.session.getWx() : null;
       if (wx) {
-        wx[apiName] = typeof result === 'function' ? result : () => result;
+        installSingleWxApiMock(wx, apiName, result);
       }
     },
     async setStorage(kv) {

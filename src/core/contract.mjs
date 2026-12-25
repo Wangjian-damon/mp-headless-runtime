@@ -30,6 +30,7 @@ export const SUPPORTED_OPS = new Set([
   'layoutAssert',
   'uxAudit',
   'expectAssert',
+  'setKeyboardHeight',
   'wait'
 ]);
 
@@ -252,6 +253,15 @@ export function resolveContractDefaults(contract, externalDefaults = null) {
     }
     if (mergedMocks) {
       mergedCase.mocks = mergedMocks;
+      // Preserve non-enumerable count of case-owned request mocks (before presets/sharedMocks)
+      // so `failOnDeadMocks` distinguishes case-local dead rules from suite-wide shared rules
+      // without changing serialized `contract.json` or its SHA-256 hash.
+      const ownReqCount = Array.isArray(tc.mocks?.request) ? tc.mocks.request.length : 0;
+      Object.defineProperty(mergedCase, '__ownRequestMockCount', {
+        value: ownReqCount,
+        enumerable: false,
+        configurable: true
+      });
     }
     delete mergedCase.extends;
     delete mergedCase.skipBeforeSteps;

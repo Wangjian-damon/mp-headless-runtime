@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { createBrowserVirtualFiles } from '../../core/simulator-adapter.mjs';
 import { resolveMiniprogramRootReadOnly } from '../../core/artifact-resolver.mjs';
@@ -32,15 +33,118 @@ async function resolveMiniprogramRoot(projectRoot) {
 }
 
 const MAX_VISITED_DIRS = 2000;
+const WALK_IO_CONCURRENCY = 32;
+
+const VISUAL_TEXT_EXTS = new Set(['.wxss', '.wxml', '.json', '.css']);
+const SCRIPT_META_EXTS = new Set(['.js', '.wxs']);
+
+/**
+ * Map-compatible lazy Data URI store for local image/font assets.
+ * During `loadVirtualFilesAndAssets()`, only file metadata (`abs`, `mime`, `size`, `mtimeNs`)
+ * is indexed — ZERO disk reads or Base64 encodings happen until `.get(rel)` is actually
+ * requested for an asset referenced by the active page's WXML/WXSS.
+ */
+class LazyAssetDataUriMap extends Map {
+  constructor() {
+    super();
+    this._meta = new Map();
+    this._loadedKeys = new Set();
+  }
+
+  registerLazy(rel, cacheEntry) {
+    this._meta.set(rel, cacheEntry);
+    if (typeof cacheEntry.value === 'string') {
+      this._loadedKeys.add(rel);
+    }
+    return this;
+  }
+
+  getLoadedCount() {
+    return this._loadedKeys.size;
+  }
+
+  get size() {
+    return this._meta.size;
+  }
+
+  has(rel) {
+    return this._meta.has(rel);
+  }
+
+  get(rel) {
+    const entry = this._meta.get(rel);
+    if (!entry) return undefined;
+    if (typeof entry.value === 'string') {
+      return entry.value;
+    }
+    if (!entry.abs || !entry.mime) return undefined;
+    try {
+      const buf = fsSync.readFileSync(entry.abs);
+      const uri = `data:${entry.mime};base64,${buf.toString('base64')}`;
+      entry.value = uri;
+      this._loadedKeys.add(rel);
+      return uri;
+    } catch {
+      return undefined;
+    }
+  }
+
+  set(rel, uri) {
+    this._meta.set(rel, { value: uri });
+    if (typeof uri === 'string') {
+      this._loadedKeys.add(rel);
+    }
+    return this;
+  }
+
+  delete(rel) {
+    this._loadedKeys.delete(rel);
+    return this._meta.delete(rel);
+  }
+
+  clear() {
+    this._loadedKeys.clear();
+    this._meta.clear();
+  }
+
+  keys() {
+    return this._meta.keys();
+  }
+
+  *entries() {
+    for (const rel of this._meta.keys()) {
+      const val = this.get(rel);
+      if (val !== undefined) yield [rel, val];
+    }
+  }
+
+  *values() {
+    for (const rel of this._meta.keys()) {
+      const val = this.get(rel);
+      if (val !== undefined) yield val;
+    }
+  }
+
+  [Symbol.iterator]() {
+    return this.entries();
+  }
+
+  forEach(callback, thisArg) {
+    for (const [k, v] of this.entries()) {
+      callback.call(thisArg, v, k, this);
+    }
+  }
+}
 
 export async function loadVirtualFilesAndAssets(root, prevCache = null) {
   const mpRoot = await resolveMiniprogramRoot(root);
   const textEntries = [];
   const seenRels = new Set();
-  const assetDataUris = new Map();
+  const assetDataUris = new LazyAssetDataUriMap();
   const nextCache = new Map();
   const changedFiles = [];
   const visitedRealDirs = new Set();
+  const discoveredFiles = [];
   let reusedFiles = 0;
   let reloadedFiles = 0;
 
@@ -61,18 +165,19 @@ export async function loadVirtualFilesAndAssets(root, prevCache = null) {
     } catch {
       return;
     }
+    const subdirs = [];
     for (const e of entries) {
       if (e.name === '.DS_Store' || e.name === 'node_modules' || e.name === '.git') continue;
       const abs = path.join(dir, e.name);
       let isFile = e.isFile();
       if (e.isDirectory()) {
-        await walk(abs, baseDir, relPrefix);
+        subdirs.push(abs);
         continue;
       } else if (e.isSymbolicLink()) {
         try {
           const linkSt = await fs.stat(abs);
           if (linkSt.isDirectory()) {
-            await walk(abs, baseDir, relPrefix);
+            subdirs.push(abs);
             continue;
           }
           isFile = linkSt.isFile();
@@ -86,58 +191,26 @@ export async function loadVirtualFilesAndAssets(root, prevCache = null) {
       const rel = relPrefix ? `${relPrefix}/${subRel}` : subRel;
       if (seenRels.has(rel)) continue;
       const ext = path.extname(e.name).toLowerCase();
-      const isText = ['.wxss', '.wxml', '.json', '.js', '.wxs', '.css'].includes(ext);
-      const isImg = Boolean(IMAGE_MIME[ext]);
-      const isFont = Boolean(FONT_MIME[ext]);
-      if (!isText && !isImg && !isFont) continue;
+      const isText = VISUAL_TEXT_EXTS.has(ext);
+      const isScriptMeta = SCRIPT_META_EXTS.has(ext);
+      const imgMime = IMAGE_MIME[ext] || null;
+      const fontMime = FONT_MIME[ext] || null;
+      if (!isText && !isScriptMeta && !imgMime && !fontMime) continue;
 
-      let st;
-      try {
-        st = await fs.stat(abs, { bigint: true });
-      } catch {
-        continue;
-      }
-      const size = Number(st.size);
-      const mtimeNs = st.mtimeNs.toString();
-      const expectedKind = isText ? 'text' : 'asset';
-      const prev = prevCache?.get(rel);
-      if (prev && prev.kind === expectedKind && prev.size === size && prev.mtimeNs === mtimeNs) {
-        seenRels.add(rel);
-        reusedFiles += 1;
-        nextCache.set(rel, prev);
-        if (isText) textEntries.push([rel, prev.value]);
-        else assetDataUris.set(rel, prev.value);
-        continue;
-      }
+      seenRels.add(rel);
+      discoveredFiles.push({
+        abs,
+        rel,
+        isText,
+        isScriptMeta,
+        mime: imgMime || fontMime,
+        maxBytes: imgMime ? 1024 * 1024 : fontMime ? 2 * 1024 * 1024 : Infinity
+      });
+    }
 
-      if (isText) {
-        const txt = await fs.readFile(abs, 'utf8');
-        seenRels.add(rel);
-        reloadedFiles += 1;
-        if (prevCache) changedFiles.push(rel);
-        textEntries.push([rel, txt]);
-        nextCache.set(rel, { kind: 'text', size, mtimeNs, value: txt });
-      } else if (isImg) {
-        if (size <= 1024 * 1024) {
-          const buf = await fs.readFile(abs);
-          const uri = `data:${IMAGE_MIME[ext]};base64,${buf.toString('base64')}`;
-          seenRels.add(rel);
-          reloadedFiles += 1;
-          if (prevCache) changedFiles.push(rel);
-          assetDataUris.set(rel, uri);
-          nextCache.set(rel, { kind: 'asset', size, mtimeNs, value: uri });
-        }
-      } else if (isFont) {
-        if (size <= 2 * 1024 * 1024) {
-          const buf = await fs.readFile(abs);
-          const uri = `data:${FONT_MIME[ext]};base64,${buf.toString('base64')}`;
-          seenRels.add(rel);
-          reloadedFiles += 1;
-          if (prevCache) changedFiles.push(rel);
-          assetDataUris.set(rel, uri);
-          nextCache.set(rel, { kind: 'asset', size, mtimeNs, value: uri });
-        }
-      }
+    for (let i = 0; i < subdirs.length; i += WALK_IO_CONCURRENCY) {
+      const batch = subdirs.slice(i, i + WALK_IO_CONCURRENCY);
+      await Promise.all(batch.map((sub) => walk(sub, baseDir, relPrefix)));
     }
   }
   await walk(mpRoot);
@@ -149,19 +222,91 @@ export async function loadVirtualFilesAndAssets(root, prevCache = null) {
     await walk(pkg.mpDir, pkg.mpDir, `miniprogram_npm/${pkg.name}`);
   }
 
+  // Process discovered files with bounded I/O concurrency:
+  //  - .wxss/.wxml/.json/.css -> read into virtualFiles (reused from prevCache if mtime+size unchanged)
+  //  - .js/.wxs -> stat-only metadata for incremental change detection (ZERO readFile, ZERO virtualFiles bloat)
+  //  - images/fonts -> stat-only lazy registration (ZERO readFile or Base64 encoding until actually referenced)
+  const activeRels = new Set();
+  for (let i = 0; i < discoveredFiles.length; i += WALK_IO_CONCURRENCY) {
+    const batch = discoveredFiles.slice(i, i + WALK_IO_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (item) => {
+        let st;
+        try {
+          st = await fs.stat(item.abs, { bigint: true });
+        } catch {
+          return;
+        }
+        const size = Number(st.size);
+        const mtimeNs = st.mtimeNs.toString();
+        const expectedKind = item.isText ? 'text' : item.isScriptMeta ? 'script-meta' : 'asset';
+        const prev = prevCache?.get(item.rel);
+        if (prev && prev.kind === expectedKind && prev.size === size && prev.mtimeNs === mtimeNs) {
+          activeRels.add(item.rel);
+          reusedFiles += 1;
+          nextCache.set(item.rel, prev);
+          if (item.isText) {
+            textEntries.push([item.rel, prev.value]);
+          } else if (expectedKind === 'asset') {
+            assetDataUris.registerLazy(item.rel, prev);
+          }
+          return;
+        }
+
+        if (item.isText) {
+          let txt;
+          try {
+            txt = await fs.readFile(item.abs, 'utf8');
+          } catch {
+            return;
+          }
+          activeRels.add(item.rel);
+          reloadedFiles += 1;
+          if (prevCache) changedFiles.push(item.rel);
+          textEntries.push([item.rel, txt]);
+          nextCache.set(item.rel, { kind: 'text', size, mtimeNs, value: txt });
+        } else if (item.isScriptMeta) {
+          activeRels.add(item.rel);
+          reloadedFiles += 1;
+          if (prevCache) changedFiles.push(item.rel);
+          nextCache.set(item.rel, { kind: 'script-meta', abs: item.abs, size, mtimeNs, value: null });
+        } else if (size <= item.maxBytes) {
+          activeRels.add(item.rel);
+          reloadedFiles += 1;
+          if (prevCache) changedFiles.push(item.rel);
+          const lazyEntry = {
+            kind: 'asset',
+            abs: item.abs,
+            mime: item.mime,
+            size,
+            mtimeNs,
+            value: null
+          };
+          assetDataUris.registerLazy(item.rel, lazyEntry);
+          nextCache.set(item.rel, lazyEntry);
+        }
+      })
+    );
+  }
+
   let removedFiles = 0;
   if (prevCache) {
     for (const oldRel of prevCache.keys()) {
-      if (!seenRels.has(oldRel)) {
+      if (!activeRels.has(oldRel)) {
         removedFiles += 1;
         changedFiles.push(oldRel);
       }
     }
   }
 
+  const virtualFiles = createBrowserVirtualFiles(textEntries);
+  virtualFiles.__mpRoot = mpRoot;
+  virtualFiles.__scriptMetaPaths = nextCache;
+  virtualFiles.__styleIsolationCache = new Map();
+
   return {
     mpRoot,
-    virtualFiles: createBrowserVirtualFiles(textEntries),
+    virtualFiles,
     assetDataUris,
     fileCache: nextCache,
     stats: {
@@ -179,7 +324,6 @@ export const WECHAT_BASE_STYLESHEET = `
     margin: 0;
     padding: 0;
     background: #f5f6fa;
-    -webkit-font-smoothing: antialiased;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
   }
   page:not([data-sim-component]) {
@@ -357,33 +501,37 @@ export const WECHAT_BASE_STYLESHEET = `
   input {
     min-height: 30px;
   }
-  /* Realistic default representation for WeChat <switch> and <slider> tags */
+  /* Realistic default representation for WeChat <switch> and <slider> tags (matches WAWebview wx-switch-input 52x32) */
   switch {
     display: inline-block;
     position: relative;
-    width: 44px;
-    height: 24px;
-    border-radius: 12px;
-    background: #d9dde2;
+    width: 52px;
+    height: 32px;
+    flex-shrink: 0;
+    border-radius: 16px;
+    border: 1px solid #dfdfdf;
+    background: #ffffff;
     vertical-align: middle;
     cursor: pointer;
+    box-sizing: border-box;
   }
   switch::after {
     content: "";
     position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 20px;
-    height: 20px;
+    top: 1px;
+    left: 1px;
+    width: 28px;
+    height: 28px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   }
   switch[checked="true"], switch[checked=""] {
-    background: #07c160;
+    background: var(--mp-switch-color, #07c160);
+    border-color: var(--mp-switch-color, #07c160);
   }
   switch[checked="true"]::after, switch[checked=""]::after {
-    left: 22px;
+    left: 21px;
   }
   slider {
     display: block;
@@ -447,25 +595,42 @@ function resolveLocalAsset(src, routeDir, assetDataUris, depsOut = null) {
   }
   for (const key of candidates) {
     if (assetDataUris.has(key)) {
-      depsOut?.add(key);
-      return assetDataUris.get(key);
+      const val = assetDataUris.get(key);
+      if (val !== undefined) {
+        depsOut?.add(key);
+        return val;
+      }
     }
   }
-  // Fallback: match by unique basename suffix when component lives in nested directory
+  // Fallback: match by unique basename suffix without eagerly encoding non-matching assets
   const suffix = clean.replace(/^(\.\.\/)+/, '').replace(/^\/+/, '');
-  for (const [k, uri] of assetDataUris.entries()) {
+  for (const k of assetDataUris.keys()) {
     if (k.endsWith(`/${suffix}`) || k === suffix) {
-      depsOut?.add(k);
-      return uri;
+      const val = assetDataUris.get(k);
+      if (val !== undefined) {
+        depsOut?.add(k);
+        return val;
+      }
     }
   }
   return src;
 }
 
+/**
+ * Converts WeChat `rpx` units to CSS `px` using WeChat `WAWebview.js` `transformRpx`
+ * integer-floor semantics (`floor(|v| * viewportWidth / 750 + 1e-4)`, preserving
+ * non-zero sub-1px values such as `1rpx` borders as `1px`).
+ */
 export function convertRpxToPx(css, viewportWidth = 375) {
   if (typeof css !== 'string' || !/rpx\b/i.test(css)) return css;
   const scale = viewportWidth / 750;
-  return css.replace(/(-?\d*\.?\d+)rpx\b/gi, (_, num) => `${Math.round(Number(num) * scale * 1000) / 1000}px`);
+  return css.replace(/(-?\d*\.?\d+)rpx\b/gi, (_, num) => {
+    const val = Number(num);
+    if (!Number.isFinite(val) || val === 0) return '0px';
+    const sign = val < 0 ? -1 : 1;
+    const floored = Math.floor(Math.abs(val) * scale + 1e-4);
+    return `${sign * (floored === 0 ? 1 : floored)}px`;
+  });
 }
 
 export function scaleCssFontSizes(css, fontScale = 1) {
@@ -776,6 +941,23 @@ export function sanitizeWxmlToHtml(
     return `<mp-progress${attrs}><div style="flex:1;height:${strokeW}px;background:${bgColor};border-radius:999px;overflow:hidden;"><div style="width:${pct}%;height:100%;background:${activeColor};"></div></div>${showInfo ? `<span style="font-size:12px;color:#475569;min-width:34px;text-align:right;">${Math.round(pct)}%</span>` : ''}</mp-progress>`;
   });
 
+  // Project WeChat `<switch color="...">` onto CSS custom property `--mp-switch-color`
+  html = html.replace(/<switch(\s[^>]*?)(\/?)>/gi, (full, attrs = '', selfClose = '') => {
+    const colorMatch = /\bcolor="([^"]+)"/i.exec(attrs);
+    if (!colorMatch) return full;
+    const rawColor = colorMatch[1].trim();
+    if (!/^[#a-zA-Z0-9(),.\s%-]+$/.test(rawColor)) return full;
+    const varDecl = `--mp-switch-color:${rawColor};`;
+    if (/\bstyle=(["'])([\s\S]*?)\1/i.test(attrs)) {
+      const nextAttrs = attrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, (_s, q, val) => {
+        const sep = val && !val.trim().endsWith(';') ? ';' : '';
+        return `style=${q}${val}${sep}${varDecl}${q}`;
+      });
+      return `<switch${nextAttrs}${selfClose}>`;
+    }
+    return `<switch${attrs} style="${varDecl}"${selfClose}>`;
+  });
+
   html = projectExternalClasses(html, externalClassesByScope, externalClassValuesByScope);
 
   if (virtualHostScopes && virtualHostScopes.size > 0) {
@@ -789,12 +971,15 @@ export function sanitizeWxmlToHtml(
     });
   }
 
-  // Convert inline `style="...rpx..."` to px and inline any local url(...) assets inside style attributes
-  // (critical for dynamic form / parser / trees components whose sizing & layout rely on inline rpx styles)
+  // Convert inline `style="...rpx..."`, `env(safe-area-inset-*)`, and inline local url(...) assets
+  // (critical for dynamic form / parser / trees components whose sizing & layout rely on inline rpx / safe-area styles)
   html = html.replace(/\bstyle=(["'])([\s\S]*?)\1/gi, (full, quote, styleVal) => {
     let next = styleVal;
     if (/rpx\b/i.test(next)) {
       next = convertRpxToPx(next, viewportWidth);
+    }
+    if (/safe-area-inset/i.test(next)) {
+      next = rewriteSafeAreaEnvVars(next);
     }
     if (fontScale !== 1 && Number.isFinite(fontScale)) {
       next = scaleCssFontSizes(next, fontScale);
@@ -813,13 +998,34 @@ export function sanitizeWxmlToHtml(
   return html;
 }
 
+/**
+ * Rewrites CSS `env(safe-area-inset-*)` and legacy `constant(safe-area-inset-*)`
+ * to `--mp-safe-*` CSS variables populated from the active device profile /
+ * `--status-bar-height` / `--safe-bottom` options (headless Chromium always
+ * evaluates native `env(safe-area-inset-*)` to `0px`).
+ */
+export function rewriteSafeAreaEnvVars(css) {
+  if (!css || !/safe-area-inset-/i.test(css)) return css;
+  return css.replace(
+    /\b(?:env|constant)\(\s*safe-area-inset-(top|bottom|left|right)(?:\s*,\s*([^)]+))?\s*\)/gi,
+    (_m, side, fallback) => {
+      const prop = `--mp-safe-${side.toLowerCase()}`;
+      const fb = fallback && fallback.trim() ? fallback.trim() : '0px';
+      return `var(${prop}, ${fb})`;
+    }
+  );
+}
+
 export function rewriteWechatCssTags(css) {
   // Rewrite `page` selector to only match root page (not <page data-sim-component="...">),
-  // `image` / `cover-image` tag selector to `img`, and `video` tag selector to `mp-video`.
-  return css
-    .replace(/(^|[\s},>+~])page(?=$|[\s{,:.\[#>+~])/g, '$1page:not([data-sim-component])')
-    .replace(/(^|[\s},>+~])(?:image|cover-image)(?=$|[\s{,:.\[#>+~])/g, '$1img')
-    .replace(/(^|[\s},>+~])video(?=$|[\s{,:.\[#>+~])/g, '$1mp-video');
+  // `image` / `cover-image` tag selector to `img`, `video` tag selector to `mp-video`,
+  // and `env(safe-area-inset-*)` / `constant(safe-area-inset-*)` to `--mp-safe-*`.
+  return rewriteSafeAreaEnvVars(
+    css
+      .replace(/(^|[\s},>+~])page(?=$|[\s{,:.\[#>+~])/g, '$1page:not([data-sim-component])')
+      .replace(/(^|[\s},>+~])(?:image|cover-image)(?=$|[\s{,:.\[#>+~])/g, '$1img')
+      .replace(/(^|[\s},>+~])video(?=$|[\s{,:.\[#>+~])/g, '$1mp-video')
+  );
 }
 
 function rewriteHostSelectors(css, alias) {
@@ -1004,24 +1210,52 @@ export function inlineCssUrls(css, baseDir, assetDataUris, { urlQuote = '"', dep
   });
 }
 
-function resolveComponentStyleIsolation(virtualFiles, resolvedStem) {
+function resolveComponentStyleIsolation(virtualFiles, resolvedStem, depsOut = null) {
+  const isoCache = virtualFiles.__styleIsolationCache;
+  depsOut?.add(`${resolvedStem}.json`);
+  depsOut?.add(`${resolvedStem}.js`);
+  if (isoCache && isoCache.has(resolvedStem)) {
+    return isoCache.get(resolvedStem);
+  }
+  let result = 'isolated';
   const compJsonRaw = virtualFiles.get(`${resolvedStem}.json`);
   if (typeof compJsonRaw === 'string') {
     try {
       const compCfg = parseJsonLenient(compJsonRaw);
       if (typeof compCfg?.styleIsolation === 'string') {
-        return compCfg.styleIsolation.trim();
+        result = compCfg.styleIsolation.trim();
+        isoCache?.set(resolvedStem, result);
+        return result;
       }
     } catch {
       // ignore invalid JSON
     }
   }
-  const compJsRaw = virtualFiles.get(`${resolvedStem}.js`);
+  let compJsRaw = virtualFiles.get(`${resolvedStem}.js`);
+  if (typeof compJsRaw !== 'string') {
+    const metaEntry = virtualFiles.__scriptMetaPaths?.get(`${resolvedStem}.js`);
+    let candidateAbs = metaEntry?.abs || null;
+    if (!candidateAbs && virtualFiles.__mpRoot) {
+      const rootAbs = path.resolve(virtualFiles.__mpRoot);
+      const resolvedAbs = path.resolve(rootAbs, `${resolvedStem}.js`);
+      if (resolvedAbs === rootAbs || resolvedAbs.startsWith(`${rootAbs}${path.sep}`)) {
+        candidateAbs = resolvedAbs;
+      }
+    }
+    if (candidateAbs) {
+      try {
+        compJsRaw = fsSync.readFileSync(candidateAbs, 'utf8');
+      } catch {
+        compJsRaw = null;
+      }
+    }
+  }
   if (typeof compJsRaw === 'string') {
     const m = /styleIsolation\s*:\s*['"](shared|apply-shared|isolated|page-isolated|page-apply-shared|page-shared)['"]/.exec(compJsRaw);
-    if (m) return m[1];
+    if (m) result = m[1];
   }
-  return 'isolated';
+  isoCache?.set(resolvedStem, result);
+  return result;
 }
 
 export function collectComponentStyles(virtualFiles, route, viewportWidth, assetDataUris, depsOut = null) {
@@ -1070,7 +1304,7 @@ export function collectComponentStyles(virtualFiles, route, viewportWidth, asset
           assetDataUris,
           { depsOut }
         );
-        const isolation = resolveComponentStyleIsolation(virtualFiles, resolved);
+        const isolation = resolveComponentStyleIsolation(virtualFiles, resolved, depsOut);
         const isShared = isolation === 'shared' || isolation === 'page-shared';
         const converted = isShared ? baseCss : scopeComponentCss(baseCss, alias);
         chunks.push(`/* component [data-sim-component="${alias}" isolation=${isolation}]: ${wxssPath} */\n${converted}`);

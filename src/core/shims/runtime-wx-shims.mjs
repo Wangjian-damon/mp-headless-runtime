@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { installNativeComponentShims } from '../native-component-shims.mjs';
 import { collectSensitiveValues, redactForEvidence } from '../redaction.mjs';
 import { serializeDiagnosticValue } from '../evidence.mjs';
@@ -15,6 +16,7 @@ import {
 import { renderFastRuntimePageTree } from './fast-renderer.mjs';
 import { clearFastWxsCache } from './fast-wxml-engine.mjs';
 import { ensureSimIdRegistry, attachLazyCompactWxml } from './sim-id-registry.mjs';
+import { installSingleRealmCachedModuleLoader } from './cached-module-loader.mjs';
 
 const DEFAULT_SYSTEM_INFO_BASELINE = {
   SDKVersion: '3.5.8',
@@ -47,7 +49,9 @@ export const BUILT_IN_WX_SHIM_CATALOG = [
   { api: 'authorize', kind: 'synthetic-shim', note: 'Synthetic auth grant resolving ok (handoff-relevant).' },
   { api: 'checkSession', kind: 'synthetic-shim', note: 'Synthetic valid session resolving ok (handoff-relevant).' },
   { api: 'requirePrivacyAuthorize', kind: 'synthetic-shim', note: 'Synthetic privacy approval resolving ok (handoff-relevant).' },
-  { api: 'hideKeyboard', kind: 'noop-stub', note: 'No-op keyboard dismissal resolving ok.' },
+  { api: 'hideKeyboard', kind: 'synthetic-shim', note: 'Resets simulated soft-keyboard height to 0 and dispatches onKeyboardHeightChange listeners.' },
+  { api: 'onKeyboardHeightChange', kind: 'synthetic-shim', note: 'Subscribes to simulated soft-keyboard height changes driven by page.setKeyboardHeight / wx.hideKeyboard.' },
+  { api: 'offKeyboardHeightChange', kind: 'synthetic-shim', note: 'Unsubscribes simulated soft-keyboard height listeners.' },
   { api: 'makePhoneCall', kind: 'noop-stub', note: 'No-op dialer stub resolving ok (handoff-relevant).' },
   { api: 'preloadAssets', kind: 'noop-stub', note: 'No-op asset preload resolving ok.' },
   { api: 'previewMedia', kind: 'noop-stub', note: 'No-op media preview resolving ok (handoff-relevant).' },
@@ -69,7 +73,9 @@ export const BUILT_IN_WX_SHIM_CATALOG = [
   { api: 'getUserInfo', kind: 'synthetic-shim', note: 'Returns synthetic placeholder WeChat userInfo (handoff-relevant).' },
   { api: 'getUserProfile', kind: 'synthetic-shim', note: 'Returns synthetic placeholder WeChat userProfile (handoff-relevant).' },
   { api: 'createInnerAudioContext', kind: 'synthetic-shim', note: 'In-memory audio context stub without real audio output.' },
-  { api: 'createIntersectionObserver', kind: 'synthetic-shim', note: 'Immediately emits synthetic visible intersection ratio=1.' }
+  { api: 'createIntersectionObserver', kind: 'synthetic-shim', note: 'Immediately emits synthetic visible intersection ratio=1.' },
+  { api: 'getRecorderManager', kind: 'synthetic-shim', note: 'In-memory RecorderManager event emitter emitting synthetic audio file on stop (handoff-relevant).' },
+  { api: 'chooseLocation', kind: 'synthetic-shim', note: 'Returns synthetic location { name, address, latitude, longitude } unless overridden by wxApiMocks (handoff-relevant).' }
 ];
 
 /**
@@ -85,6 +91,7 @@ export const BUILT_IN_WX_SHIM_CATALOG = [
  */
 export function installRuntimeFidelityShims(session, { systemInfo = null } = {}) {
   ensureNodeHandleTriggerFidelity();
+  installSingleRealmCachedModuleLoader(session);
   installUniAppVmGlobalsShim(session, {
     onComponentLifecycle: (inst) => {
       if (inst && typeof inst === 'object' && typeof inst.selectOwnerComponent === 'function') {
@@ -164,7 +171,7 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
               if (typeof arg === 'string') {
                 return redactForEvidence(arg, redactOpts);
               }
-              if (arg instanceof Error) {
+              if (arg instanceof Error || (arg && typeof arg === 'object' && typeof arg.message === 'string' && typeof arg.stack === 'string')) {
                 const safeMsg = redactForEvidence(arg.message || '', redactOpts);
                 return `${arg.name || 'Error'}: ${safeMsg}`;
               }
@@ -200,7 +207,28 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     let inFastRender = false;
     let lastRenderedForReentry = null;
     let coalescedTimer = null;
+    let pendingNextTickCount = 0;
+    let totalRenderMs = 0;
+    let maxSingleRenderMs = 0;
+    const slowRenders = [];
     const pendingRenderCallbacks = [];
+
+    const round2 = (v) => Math.round(v * 100) / 100;
+    const recordRenderSample = (durationMs, usedFast, fallbackError, compCount) => {
+      totalRenderMs += durationMs;
+      if (durationMs > maxSingleRenderMs) maxSingleRenderMs = durationMs;
+      if (durationMs >= 20 || fallbackError) {
+        slowRenders.push({
+          seq: session.__mpRenderExecCount,
+          ms: round2(durationMs),
+          usedFast,
+          ...(fallbackError ? { fallbackError } : {}),
+          compCount
+        });
+        slowRenders.sort((a, b) => b.ms - a.ms);
+        if (slowRenders.length > 5) slowRenders.length = 5;
+      }
+    };
 
     const bumpRenderEpoch = () => {
       renderEpoch += 1;
@@ -232,7 +260,14 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
 
     session.__renderEpoch = renderEpoch;
     session.__bumpRenderEpoch = bumpRenderEpoch;
-    session.__isRenderDirty = () => renderDirty || coalescedTimer !== null || Boolean(session.renderQueue?.pending);
+    session.__trackNextTickDelta = (delta) => {
+      pendingNextTickCount = Math.max(0, pendingNextTickCount + delta);
+    };
+    session.__getPendingNextTickCount = () => pendingNextTickCount;
+    session.__isRenderDirty = () =>
+      renderDirty ||
+      coalescedTimer !== null ||
+      Boolean(session.renderQueue?.pending);
     session.__mpFastRendererActive = true;
     session.__mpRenderExecCount = 0;
     session.__mpFastRenderCount = 0;
@@ -245,6 +280,20 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       fallbackCount: session.__mpFastFallbackCount,
       lastFallbackError: session.__mpFastLastFallbackError,
       simIdRegistrySize: simIdRegistry.size()
+    });
+    session.__getRenderTelemetry = () => ({
+      fastRendererActive: Boolean(session.__mpFastRendererActive),
+      renderCount: session.__mpRenderExecCount,
+      fastRenderCount: session.__mpFastRenderCount,
+      fallbackCount: session.__mpFastFallbackCount,
+      lastFallbackError: session.__mpFastLastFallbackError,
+      totalRenderMs: round2(totalRenderMs),
+      maxSingleRenderMs: round2(maxSingleRenderMs),
+      avgRenderMs:
+        session.__mpRenderExecCount > 0 ? round2(totalRenderMs / session.__mpRenderExecCount) : 0,
+      slowRenders: slowRenders.slice(0, 5),
+      simIdRegistrySize: simIdRegistry.size(),
+      vmModuleStats: typeof session.__getVmModuleStats === 'function' ? session.__getVmModuleStats() : null
     });
     installSessionEventDispatchFidelity(session);
 
@@ -396,6 +445,8 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       let rendered;
       let usedFast = false;
 
+      const tRenderStart = performance.now();
+      let thisFallbackError = null;
       if (args.length === 0 && session.__mpFastRendererActive && curPage) {
         inFastRender = true;
         try {
@@ -411,7 +462,8 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
             throw fastErr;
           }
           session.__mpFastFallbackCount += 1;
-          session.__mpFastLastFallbackError = String(fastErr?.message || fastErr).slice(0, 300);
+          thisFallbackError = redactForEvidence(String(fastErr?.message || fastErr)).slice(0, 300);
+          session.__mpFastLastFallbackError = thisFallbackError;
           // Safe automatic fallback to upstream simulator renderer on any exotic syntax edge case
           rendered = origRenderCurrentPage(...args);
           if (rendered?.root) {
@@ -432,9 +484,11 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       syncTaroComponentHostIds(session, rendered);
       normalizeUniAppRenderedTree(session, rendered);
       syncSessionEventFidelity(session, rendered);
+      const renderDurationMs = performance.now() - tRenderStart;
+      const nextCompCount = session.componentCache instanceof Map ? session.componentCache.size : -1;
+      recordRenderSample(renderDurationMs, usedFast, thisFallbackError, nextCompCount);
 
       const epochAfterRender = renderEpoch;
-      const nextCompCount = session.componentCache instanceof Map ? session.componentCache.size : -1;
       if (
         args.length === 0 &&
         !session.renderQueue?.pending &&
@@ -522,7 +576,9 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     'previewMedia',
     'getExtConfig',
     'getExtConfigSync',
-    'getNetworkType'
+    'getNetworkType',
+    'getRecorderManager',
+    'chooseLocation'
   ]);
   const recordBuiltInStubHit = (apiName) => {
     if (HANDOFF_RELEVANT_BUILT_IN_STUBS.has(apiName)) {
@@ -654,6 +710,34 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
   if (typeof wx.getBatteryInfoSync !== 'function') {
     wx.getBatteryInfoSync = () => ({ level: 100, isCharging: false });
   }
+  const keyboardHeightListeners = new Set();
+  let currentKeyboardHeight = 0;
+  session.__getKeyboardHeight = () => currentKeyboardHeight;
+  session.__setKeyboardHeight = (heightPx) => {
+    const next = Math.max(0, Math.round(Number(heightPx) || 0));
+    currentKeyboardHeight = next;
+    session.__keyboardHeight = next;
+    for (const fn of [...keyboardHeightListeners]) {
+      try {
+        fn({ height: next });
+      } catch (err) {
+        session.kernel?.diagnostics?.record?.('exception', [err]);
+      }
+    }
+    return next;
+  };
+  wx.onKeyboardHeightChange = (cb) => {
+    if (typeof cb === 'function') keyboardHeightListeners.add(cb);
+  };
+  wx.offKeyboardHeightChange = (cb) => {
+    if (typeof cb === 'function') keyboardHeightListeners.delete(cb);
+    else keyboardHeightListeners.clear();
+  };
+  wx.hideKeyboard = (option) => {
+    session.__setKeyboardHeight(0);
+    return invokeAsyncWxDefault('hideKeyboard', null, option);
+  };
+
   for (const okApi of [
     'vibrateShort',
     'vibrateLong',
@@ -662,7 +746,6 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     'authorize',
     'checkSession',
     'requirePrivacyAuthorize',
-    'hideKeyboard',
     'makePhoneCall',
     'preloadAssets',
     'previewMedia',
@@ -798,6 +881,79 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
       return obs;
     };
   }
+  if (typeof wx.getRecorderManager !== 'function') {
+    // Match real WeChat RecorderManager semantics: each `on*` replaces the single callback slot
+    // (there is no `offStop` API; pushing to arrays would accumulate duplicate handlers across recordings).
+    const recListeners = {
+      start: null,
+      pause: null,
+      resume: null,
+      stop: null,
+      frameRecorded: null,
+      error: null,
+      interruptionBegin: null,
+      interruptionEnd: null
+    };
+    let recStartedAt = 0;
+    const emitRec = (name, payload) => {
+      const fn = recListeners[name];
+      if (typeof fn !== 'function') return;
+      try {
+        fn(payload);
+      } catch {
+        // isolate listener errors
+      }
+    };
+    const recorderManager = {
+      start(opts = {}) {
+        recordBuiltInStubHit('getRecorderManager');
+        recStartedAt = Date.now();
+        this._format = opts?.format || 'mp3';
+        emitRec('start', {});
+      },
+      pause() {
+        emitRec('pause', {});
+      },
+      resume() {
+        emitRec('resume', {});
+      },
+      stop() {
+        recordBuiltInStubHit('getRecorderManager');
+        const duration = recStartedAt > 0 ? Math.max(100, Date.now() - recStartedAt) : 1000;
+        recStartedAt = 0;
+        emitRec('stop', {
+          tempFilePath: `wxfile://tmp_recorder_${Date.now()}.${this._format || 'mp3'}`,
+          duration,
+          fileSize: 4096
+        });
+      },
+      onStart(cb) { recListeners.start = typeof cb === 'function' ? cb : null; },
+      onPause(cb) { recListeners.pause = typeof cb === 'function' ? cb : null; },
+      onResume(cb) { recListeners.resume = typeof cb === 'function' ? cb : null; },
+      onStop(cb) { recListeners.stop = typeof cb === 'function' ? cb : null; },
+      onFrameRecorded(cb) { recListeners.frameRecorded = typeof cb === 'function' ? cb : null; },
+      onError(cb) { recListeners.error = typeof cb === 'function' ? cb : null; },
+      onInterruptionBegin(cb) { recListeners.interruptionBegin = typeof cb === 'function' ? cb : null; },
+      onInterruptionEnd(cb) { recListeners.interruptionEnd = typeof cb === 'function' ? cb : null; }
+    };
+    wx.getRecorderManager = () => {
+      recordBuiltInStubHit('getRecorderManager');
+      return recorderManager;
+    };
+  }
+  if (typeof wx.chooseLocation !== 'function') {
+    wx.chooseLocation = (option) =>
+      invokeAsyncWxDefault(
+        'chooseLocation',
+        (opt) => ({
+          name: '天府广场',
+          address: '四川省成都市青羊区人民南路一段86号',
+          latitude: Number.isFinite(opt?.latitude) ? opt.latitude : 30.657349,
+          longitude: Number.isFinite(opt?.longitude) ? opt.longitude : 104.065837
+        }),
+        option
+      );
+  }
   if (typeof wx.getSetting !== 'function') {
     wx.getSetting = (option) => invokeAsyncWxDefault('getSetting', () => ({ authSetting: {} }), option);
   }
@@ -840,8 +996,6 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
     'offMemoryWarning',
     'onNetworkStatusChange',
     'offNetworkStatusChange',
-    'onKeyboardHeightChange',
-    'offKeyboardHeightChange',
     'onThemeChange',
     'offThemeChange',
     'onWindowResize',
@@ -870,16 +1024,25 @@ export function installRuntimeFidelityShims(session, { systemInfo = null } = {})
   if (typeof wx.nextTick === 'function' && !wx.__nextTickPatched) {
     wx.nextTick = (callback) => {
       if (typeof callback !== 'function') return;
+      session.__trackNextTickDelta?.(1);
       setTimeout(() => {
-        if (session.isClosed) return;
         try {
-          if (session.currentPageInstance && session.__isRenderDirty?.()) {
-            session.renderCurrentPage();
+          if (session.isClosed) return;
+          try {
+            if (session.currentPageInstance && session.__isRenderDirty?.()) {
+              session.renderCurrentPage();
+            }
+          } catch {
+            // ignore render errors prior to callback
           }
-        } catch {
-          // ignore render errors prior to callback
+          try {
+            callback();
+          } catch (cbErr) {
+            session.kernel?.diagnostics?.record?.('exception', [cbErr]);
+          }
+        } finally {
+          session.__trackNextTickDelta?.(-1);
         }
-        callback();
       }, 0);
     };
     wx.__nextTickPatched = true;

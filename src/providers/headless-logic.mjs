@@ -182,6 +182,17 @@ function collectDomNodeText(node) {
   return out;
 }
 
+function collectVisibleDomNodeText(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.type === 'text') return String(node.data ?? '');
+  const attrs = node.attribs || node.attrs || node.attributes || {};
+  if (isHiddenSubtreeNode(attrs)) return '';
+  if (!Array.isArray(node.children)) return '';
+  let out = '';
+  for (const ch of node.children) out += collectVisibleDomNodeText(ch);
+  return out;
+}
+
 /**
  * When tapping a custom component host (`data-sim-component="..."`, e.g. Vant `<van-button bind:click>`,
  * `<van-switch bind:change>`, `<van-cell>`, TDesign `<t-button>` / `<t-switch>`), real user touches
@@ -261,6 +272,73 @@ function resolveCustomComponentTapTarget(renderedOrRoot, targetNode, session = n
   };
 }
 
+function hasDirectInputHandler(attrs = {}) {
+  return Boolean(
+    hasNonEmptyAttr(attrs, 'bindinput') ||
+      hasNonEmptyAttr(attrs, 'bind:input') ||
+      hasNonEmptyAttr(attrs, 'catchinput') ||
+      hasNonEmptyAttr(attrs, 'catch:input')
+  );
+}
+
+/**
+ * When `.input()` / `.blur()` / `.confirm()` targets a custom component wrapper (e.g. TDesign `<t-input>`,
+ * Vant `<van-field>`, or custom `<input-control>`) that exposes the same `placeholder` attribute as its
+ * inner native `<input>` / `<textarea>`, auto-drills into the visible native input descendant so
+ * `page.getByPlaceholder(...).input(...)` works cleanly without throwing `No input binding was found`.
+ */
+function resolveCustomComponentInputTarget(renderedOrRoot, targetNode, step = null, session = null) {
+  if (!renderedOrRoot || !targetNode?.nodeId) return targetNode;
+  const hostNode = findRenderedDomNodeById(renderedOrRoot, targetNode.nodeId, session);
+  if (!hostNode) return targetNode;
+
+  const hostTag = String(hostNode.name || hostNode.tag || hostNode.tagName || '').toLowerCase();
+  const hostAttrs = hostNode.attribs || hostNode.attrs || hostNode.attributes || {};
+  if (hostTag === 'input' || hostTag === 'textarea' || (!hostAttrs['data-sim-component'] && hasDirectInputHandler(hostAttrs))) {
+    return targetNode;
+  }
+  if (!Array.isArray(hostNode.children) || hostNode.children.length === 0) {
+    return targetNode;
+  }
+
+  const wantedPlaceholder = typeof step?.placeholder === 'string' ? step.placeholder : null;
+  let exactPlaceholderInput = null;
+  let firstBoundInput = null;
+  let firstNativeInput = null;
+
+  const scan = (cur) => {
+    if (!cur || typeof cur !== 'object') return;
+    const attrs = cur.attribs || cur.attrs || cur.attributes || {};
+    if (isHiddenSubtreeNode(attrs)) return;
+    const tag = String(cur.name || cur.tag || cur.tagName || '').toLowerCase();
+    const nid = attrs['data-sim-node'] || cur.nodeId;
+    if (nid && nid !== targetNode.nodeId && (tag === 'input' || tag === 'textarea')) {
+      const rec = { nodeId: nid, tag, attrs };
+      if (!firstNativeInput) firstNativeInput = rec;
+      if (!firstBoundInput && hasDirectInputHandler(attrs)) firstBoundInput = rec;
+      if (
+        wantedPlaceholder !== null &&
+        !exactPlaceholderInput &&
+        String(attrs.placeholder ?? '') === wantedPlaceholder
+      ) {
+        exactPlaceholderInput = rec;
+      }
+    }
+    if (Array.isArray(cur.children)) {
+      for (const ch of cur.children) scan(ch);
+    }
+  };
+  for (const ch of hostNode.children) scan(ch);
+
+  const chosen = exactPlaceholderInput || firstBoundInput || firstNativeInput || null;
+  if (!chosen) return targetNode;
+  return {
+    nodeId: chosen.nodeId,
+    tagName: chosen.tag || targetNode.tagName,
+    attributes: chosen.attrs
+  };
+}
+
 export function createHeadlessLogicProvider() {
   let activeRun = null;
 
@@ -326,9 +404,26 @@ export function createHeadlessLogicProvider() {
       const cleanupPrepared = async () => {
         if (!useRunCache) await prepared.cleanup();
       };
-      const explicitRawMocks = [
-        ...(testCase.mocks?.request ?? []),
-        ...(runtimeOptions.replayMocks ?? [])
+      const caseReqMocks = testCase.mocks?.request ?? [];
+      const replayReqMocks = runtimeOptions.replayMocks ?? [];
+      const explicitRawMocks = [...caseReqMocks, ...replayReqMocks];
+      const sharedPrefix =
+        typeof runtimeOptions.sharedMockPrefixCount === 'number'
+          ? Math.max(0, Math.min(runtimeOptions.sharedMockPrefixCount, caseReqMocks.length))
+          : 0;
+      const ownCountRaw =
+        typeof runtimeOptions.ownRequestMockCountsByCaseId?.[testCase.id] === 'number'
+          ? runtimeOptions.ownRequestMockCountsByCaseId[testCase.id]
+          : typeof testCase.__ownRequestMockCount === 'number'
+          ? testCase.__ownRequestMockCount
+          : caseReqMocks.length - sharedPrefix;
+      const ownCount = Math.max(0, Math.min(ownCountRaw, caseReqMocks.length));
+      const mockRuleScopes = [
+        ...caseReqMocks.map((_, idx) => {
+          if (sharedPrefix > 0) return idx < sharedPrefix ? 'shared' : 'case';
+          return idx < ownCount ? 'case' : 'shared';
+        }),
+        ...replayReqMocks.map(() => 'replay')
       ];
       const mockRules = buildRequestMockRules(explicitRawMocks);
       const passthroughLogs = [];
@@ -380,6 +475,8 @@ export function createHeadlessLogicProvider() {
               networkMode: runtimeOptions.networkMode || 'mock',
               allowHosts: runtimeOptions.allowHosts || [],
               explicitRules: explicitRawMocks,
+              caseMockCount: caseReqMocks.length,
+              ruleScopes: mockRuleScopes,
               passthroughLogs,
               mockRequestTimings,
               wxApiMocks: Object.keys(mergedWxApiMocks).length ? mergedWxApiMocks : null,
@@ -452,10 +549,113 @@ export function createHeadlessLogicProvider() {
         return false;
       }
 
-      if (typeof testCase.initialSettleMs === 'number') {
-        await settleMs(testCase.initialSettleMs);
+      async function waitForAdaptiveQuiescence({
+        maxSettleMs = 4000,
+        quietWindowMs = 60,
+        pollMs = 15
+      } = {}) {
+        const started = Date.now();
+        const budgetMs =
+          typeof maxSettleMs === 'number' && Number.isFinite(maxSettleMs)
+            ? Math.max(0, maxSettleMs)
+            : 4000;
+        const deadline = started + budgetMs;
+        const quietTarget = Math.max(0, Number.isFinite(Number(quietWindowMs)) ? Number(quietWindowMs) : 60);
+        const interval = Math.max(5, Math.min(40, Number(pollMs) || 15));
+        let lastRender = null;
+        let lastEpoch = -1;
+        let lastRoute = null;
+        let quietSince = null;
+        let cleanFrames = 0;
+
+        while (Date.now() <= deadline) {
+          if (session.isClosed) {
+            return {
+              converged: false,
+              strategy: 'adaptive',
+              elapsedMs: Date.now() - started,
+              inFlightRequests: 0,
+              activeShortTimers: 0,
+              reason: 'closed'
+            };
+          }
+          const isDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : true;
+          let curRender = lastRender;
+          if (!curRender || isDirty || (session.__renderEpoch ?? 0) !== lastEpoch) {
+            try {
+              curRender = session.renderCurrentPage();
+            } catch {
+              curRender = null;
+            }
+          }
+          const inFlight = typeof session.__getInFlightRequestCount === 'function' ? session.__getInFlightRequestCount() : 0;
+          const shortTimers = typeof session.__getActiveShortTimerCount === 'function' ? session.__getActiveShortTimerCount() : 0;
+          const pendingNextTicks =
+            typeof session.__getPendingNextTickCount === 'function' ? session.__getPendingNextTickCount() : 0;
+          const stillDirty = typeof session.__isRenderDirty === 'function' ? session.__isRenderDirty() : false;
+          const curEpoch = session.__renderEpoch ?? 0;
+          const curRoute = session.currentPageInstance?.route ?? null;
+          const now = Date.now();
+
+          const quiescentNow =
+            inFlight === 0 &&
+            shortTimers === 0 &&
+            pendingNextTicks === 0 &&
+            !stillDirty &&
+            Boolean(curRender?.root) &&
+            curRender === lastRender &&
+            curEpoch === lastEpoch &&
+            curRoute === lastRoute;
+
+          if (quiescentNow) {
+            if (quietSince === null) quietSince = now;
+            cleanFrames += 1;
+            if (cleanFrames >= 2 && now - quietSince >= quietTarget) {
+              return {
+                converged: true,
+                strategy: 'adaptive',
+                elapsedMs: now - started,
+                inFlightRequests: 0,
+                activeShortTimers: 0,
+                reason: 'quiescent'
+              };
+            }
+          } else {
+            quietSince = null;
+            cleanFrames = 0;
+            lastRender = curRender;
+            lastEpoch = curEpoch;
+            lastRoute = curRoute;
+          }
+
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await settleMs(Math.min(interval, remaining));
+        }
+        return {
+          converged: false,
+          strategy: 'adaptive',
+          elapsedMs: Date.now() - started,
+          inFlightRequests: typeof session.__getInFlightRequestCount === 'function' ? session.__getInFlightRequestCount() : 0,
+          activeShortTimers: typeof session.__getActiveShortTimerCount === 'function' ? session.__getActiveShortTimerCount() : 0,
+          reason: 'timeout'
+        };
+      }
+
+      const settleStrategy = testCase.settleStrategy || runtimeOptions.settleStrategy || 'auto';
+      let lastQuiescenceInfo = null;
+      if (settleStrategy === 'adaptive') {
+        lastQuiescenceInfo = await waitForAdaptiveQuiescence({
+          maxSettleMs: testCase.maxSettleMs ?? runtimeOptions.maxSettleMs ?? 4000,
+          quietWindowMs: testCase.quietWindowMs ?? runtimeOptions.quietWindowMs ?? 60
+        });
+      } else if (settleStrategy === 'fixed' || typeof testCase.initialSettleMs === 'number') {
+        const fixedMs = typeof testCase.initialSettleMs === 'number' ? Math.max(0, testCase.initialSettleMs) : 0;
+        if (fixedMs > 0) await settleMs(fixedMs);
+        lastQuiescenceInfo = { converged: true, strategy: 'fixed', elapsedMs: fixedMs, reason: 'fixed-delay' };
       } else {
-        await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+        const stable = await waitForStable({ timeoutMs: 800, stableFrames: 2, pollMs: 20 });
+        lastQuiescenceInfo = { converged: stable, strategy: 'auto', reason: stable ? 'render-stable' : 'timeout' };
       }
 
       function buildLightweightPageSnapshot(page, rendered) {
@@ -724,13 +924,16 @@ export function createHeadlessLogicProvider() {
         session,
         handle,
         async resolveTarget(step) {
-          const { node } = await waitForTargetNode(step);
+          const { node, rendered } = await waitForTargetNode(step);
+          const effective = step?._preferNativeInput
+            ? resolveCustomComponentInputTarget(rendered, node, step, session)
+            : node;
           return {
-            nodeId: node.nodeId,
-            tagName: node.tagName,
-            role: node.role,
-            textContent: node.textContent,
-            className: node.attributes?.class ?? ''
+            nodeId: effective.nodeId,
+            tagName: effective.tagName,
+            role: effective.role ?? node.role,
+            textContent: effective.textContent ?? node.textContent,
+            className: effective.attributes?.class ?? ''
           };
         },
         async waitForStable(opts) {
@@ -781,9 +984,27 @@ export function createHeadlessLogicProvider() {
           }
           throw new Error(`timeout waiting for text: ${expected}`);
         },
-        async hasText(expected) {
-          const { screen } = await getScreenAndUser();
-          return screen.queryAllByText(expected).length > 0;
+        async hasText(expected, opts = {}) {
+          const { screen, rendered } = await getScreenAndUser();
+          const exact = opts?.exact !== false;
+          if (expected instanceof RegExp) {
+            if (rendered?.root) {
+              const fullText = collectVisibleDomNodeText(rendered.root);
+              expected.lastIndex = 0;
+              return expected.test(fullText);
+            }
+            expected.lastIndex = 0;
+            return screen.queryAllByText(expected).length > 0;
+          }
+          const needle = String(expected);
+          if (!exact) {
+            const fullText = rendered?.root ? collectVisibleDomNodeText(rendered.root) : '';
+            if (fullText.includes(needle)) return true;
+            const normalizedFull = fullText.replace(/\s+/g, ' ');
+            const normalizedNeedle = needle.replace(/\s+/g, ' ');
+            return normalizedFull.includes(normalizedNeedle);
+          }
+          return screen.queryAllByText(needle).length > 0;
         },
         async countElements(step) {
           const { page, screen, snap } = await getScreenAndUser();
@@ -854,13 +1075,15 @@ export function createHeadlessLogicProvider() {
         },
         async input(step) {
           const { page, user, node, rendered } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
+          const effectiveNode = resolveCustomComponentInputTarget(rendered, node, step, session);
+          const rawHandle = await resolveLiveHandle(page, user, effectiveNode, rendered);
           await rawHandle.input(step.value);
           await settleAfterAction(step, 800);
         },
         async blur(step) {
           const { page, user, node, rendered } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
+          const effectiveNode = resolveCustomComponentInputTarget(rendered, node, step, session);
+          const rawHandle = await resolveLiveHandle(page, user, effectiveNode, rendered);
           await rawHandle.blur(step.value);
           await settleAfterAction(step, 600);
         },
@@ -874,7 +1097,8 @@ export function createHeadlessLogicProvider() {
         },
         async confirm(step) {
           const { page, user, node, rendered } = await waitForTargetNode(step);
-          const rawHandle = await resolveLiveHandle(page, user, node, rendered);
+          const effectiveNode = resolveCustomComponentInputTarget(rendered, node, step, session);
+          const rawHandle = await resolveLiveHandle(page, user, effectiveNode, rendered);
           await rawHandle.trigger('confirm', { detail: { value: step.value ?? '' } });
           await settleAfterAction(step, 600);
         },
@@ -898,6 +1122,14 @@ export function createHeadlessLogicProvider() {
         },
         async wait(ms = 80) {
           await settleMs(ms);
+        },
+        async setKeyboardHeight(heightPx = 0) {
+          const next =
+            typeof session.__setKeyboardHeight === 'function'
+              ? session.__setKeyboardHeight(heightPx)
+              : Math.max(0, Math.round(Number(heightPx) || 0));
+          await settleMs(40);
+          return { height: next };
         },
         async requestLog() {
           const usedTimingIdx = new Set();
@@ -1051,6 +1283,18 @@ export function createHeadlessLogicProvider() {
         },
         async diagnostics() {
           return serializeDiagnostics(session.getDiagnostics());
+        },
+        async renderTelemetry() {
+          return typeof session.__getRenderTelemetry === 'function' ? session.__getRenderTelemetry() : null;
+        },
+        async deadMockRules() {
+          return typeof session.__getDeadMockRules === 'function' ? session.__getDeadMockRules() : [];
+        },
+        async sharedMockRuleUsage() {
+          return typeof session.__getSharedMockRuleUsage === 'function' ? session.__getSharedMockRuleUsage() : [];
+        },
+        async quiescenceInfo() {
+          return lastQuiescenceInfo;
         },
         async consoleLogs() {
           const rawLogs = Array.isArray(session.__mpConsoleLogs) ? session.__mpConsoleLogs : [];

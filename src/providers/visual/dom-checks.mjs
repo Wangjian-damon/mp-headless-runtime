@@ -240,6 +240,7 @@ export async function checkBrowserLayout({ browserPage, viewport, syncToBrowser,
                   el.closest('.mp-simulated-tabbar') ||
                   el.closest('.mp-simulated-capsule') ||
                   el.closest('.mp-simulated-navbar') ||
+                  el.closest('.mp-simulated-keyboard') ||
                   el.closest('[hidden]:not([hidden="false"]):not([hidden="0"])')
                 ) {
                   continue;

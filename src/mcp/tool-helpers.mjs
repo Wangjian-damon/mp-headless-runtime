@@ -167,3 +167,40 @@ export function renderExportedSdk(contract) {
   lines.push('  });', '');
   return lines.join('\n');
 }
+
+export function extractMcpVerifyGateOptions(args = {}) {
+  return {
+    strictMocks: Boolean(args.strictMocks),
+    failOnFlaky: Boolean(args.failOnFlaky),
+    enforceRiskRouting: Boolean(args.enforceRiskRouting),
+    ...(typeof args.minRouteCoverage === 'number' ? { minRouteCoverage: args.minRouteCoverage } : {}),
+    ...(typeof args.minUxScore === 'number' ? { minUxScore: args.minUxScore } : {}),
+    ...(typeof args.maxUxErrors === 'number' ? { maxUxErrors: args.maxUxErrors } : {}),
+    ...(args.failOnPerfWarnings ? { failOnPerfWarnings: true } : {}),
+    ...(typeof args.maxFastRendererFallbacks === 'number' ? { maxFastRendererFallbacks: args.maxFastRendererFallbacks } : {}),
+    ...(typeof args.maxSingleRenderMs === 'number' ? { maxSingleRenderMs: args.maxSingleRenderMs } : {}),
+    ...(args.failOnDeadMocks ? { failOnDeadMocks: true } : {}),
+    ...(typeof args.maxUnmatchedEndpoints === 'number' ? { maxUnmatchedEndpoints: args.maxUnmatchedEndpoints } : {}),
+    ...(Array.isArray(args.unmatchedAllowlist) && args.unmatchedAllowlist.length ? { unmatchedAllowlist: args.unmatchedAllowlist } : {})
+  };
+}
+
+export async function readSessionConsoleLogs(session) {
+  if (typeof session?.consoleLogs !== 'function') return [];
+  try {
+    const logs = await session.consoleLogs();
+    return Array.isArray(logs) ? logs : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function readSessionMeta(session) {
+  const [wxApiStubsUsed, builtInStubHits, consoleLogs, renderTelemetry] = await Promise.all([
+    typeof session?.usedWxStubs === 'function' ? session.usedWxStubs().catch(() => []) : Promise.resolve([]),
+    typeof session?.usedBuiltInStubs === 'function' ? session.usedBuiltInStubs().catch(() => []) : Promise.resolve([]),
+    readSessionConsoleLogs(session),
+    typeof session?.renderTelemetry === 'function' ? session.renderTelemetry().catch(() => null) : Promise.resolve(null)
+  ]);
+  return { wxApiStubsUsed, builtInStubHits, consoleLogs, renderTelemetry };
+}

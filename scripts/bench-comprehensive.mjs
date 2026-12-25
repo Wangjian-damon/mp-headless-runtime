@@ -31,6 +31,8 @@ import { runSuiteS9 } from './bench-comprehensive/suite-s9-redaction-privacy.mjs
 import { runSuiteS10 } from './bench-comprehensive/suite-s10-programmatic-reporting.mjs';
 import { runSuiteS11 } from './bench-comprehensive/suite-s11-fast-renderer-and-scale.mjs';
 import { runSuiteS12 } from './bench-comprehensive/suite-s12-ecosystem-and-parity.mjs';
+import { runSuiteS13 } from './bench-comprehensive/suite-s13-vm-and-visual-scale.mjs';
+import { runSuiteS14 } from './bench-comprehensive/suite-s14-quiescence-and-gates.mjs';
 import { memorySnapshotMb } from './bench-comprehensive/helpers.mjs';
 
 const RAW_ARGS = process.argv.slice(2);
@@ -79,7 +81,9 @@ const ALL_SUITES = [
   { id: 'S9', run: runSuiteS9 },
   { id: 'S10', run: runSuiteS10 },
   { id: 'S11', run: runSuiteS11 },
-  { id: 'S12', run: runSuiteS12 }
+  { id: 'S12', run: runSuiteS12 },
+  { id: 'S13', run: runSuiteS13 },
+  { id: 'S14', run: runSuiteS14 }
 ];
 
 function extractTrackedPerfMetrics(suites) {
@@ -107,6 +111,28 @@ function extractTrackedPerfMetrics(suites) {
     if (typeof m.compactWxmlChars === 'number') {
       map['S11.1.compactWxmlChars'] = { val: m.compactWxmlChars, minDelta: 10_000, maxPct: 25 };
     }
+  }
+  const s13Perf = byId.get('S13.2');
+  if (s13Perf?.metrics) {
+    if (typeof s13Perf.metrics.warmAvgMs === 'number') {
+      map['S13.2.warmAvgMs'] = { val: s13Perf.metrics.warmAvgMs, minDelta: 25 };
+    }
+    if (typeof s13Perf.metrics.rssDeltaMb === 'number' && s13Perf.metrics.rssDeltaMb > 0) {
+      map['S13.2.rssDeltaMb'] = { val: s13Perf.metrics.rssDeltaMb, minDelta: 25, maxPct: 50 };
+    }
+  }
+  const s13Vis = byId.get('S13.3');
+  if (s13Vis?.metrics) {
+    if (typeof s13Vis.metrics.loadMs === 'number') {
+      map['S13.3.loadMs'] = { val: s13Vis.metrics.loadMs, minDelta: 30 };
+    }
+    if (typeof s13Vis.metrics.beginRunMs === 'number') {
+      map['S13.3.beginRunMs'] = { val: s13Vis.metrics.beginRunMs, minDelta: 250 };
+    }
+  }
+  const s14Quiesce = byId.get('S14.1');
+  if (s14Quiesce?.metrics && typeof s14Quiesce.metrics.avgMs === 'number') {
+    map['S14.1.avgAdaptiveOpenMs'] = { val: s14Quiesce.metrics.avgMs, minDelta: 120 };
   }
   return map;
 }

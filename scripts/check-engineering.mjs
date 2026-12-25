@@ -114,6 +114,161 @@ async function checkSourceGuardrails(srcFiles, errors) {
     if (/\.innerHTML\s*=/.test(stripped) && !ALLOWED_INNER_HTML_FILES.has(r)) {
       errors.push(`UNALLOWED_INNER_HTML [${r}]: use textContent/DOM APIs or add to XSS-audited allowlist`);
     }
+
+    if (/\brunInNewContext\s*\(/.test(stripped)) {
+      errors.push(
+        `FORBIDDEN_BARE_RUN_IN_NEW_CONTEXT [${r}]: use vm.createContext() + script.runInContext(realm) for Single-Realm integrity`
+      );
+    }
+  }
+}
+
+function extractBraceBalancedBody(src, openBraceIdx) {
+  let i = openBraceIdx + 1;
+  let depth = 1;
+  const n = src.length;
+  while (i < n && depth > 0) {
+    const ch = src[i];
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const q = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (q === '`' && src[i] === '$' && src[i + 1] === '{') {
+          const endExpr = extractBraceBalancedBody(src, i + 1);
+          i = endExpr.end;
+          continue;
+        }
+        if (src[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+    i += 1;
+  }
+  return { body: src.slice(openBraceIdx, i), end: i };
+}
+
+function extractAccessedArgProps(body) {
+  const props = new Set();
+  for (const pm of body.matchAll(/(?<![.\w$])args\??\.([A-Za-z_$][\w$]*)/g)) {
+    props.add(pm[1]);
+  }
+  for (const dm of body.matchAll(/(?:const|let|var)\s*\{([^}]+)\}\s*=\s*args\b/g)) {
+    for (const part of dm[1].split(',')) {
+      const cleaned = part.trim();
+      if (!cleaned || cleaned.startsWith('...')) continue;
+      const keyMatch = /^([A-Za-z_$][\w$]*)/.exec(cleaned);
+      if (keyMatch) props.add(keyMatch[1]);
+    }
+  }
+  return props;
+}
+
+function extractFunctionsBySignature(cleanSrc, fnRe) {
+  const map = new Map();
+  for (const m of cleanSrc.matchAll(fnRe)) {
+    const fnName = m[1];
+    const openBraceIdx = cleanSrc.indexOf('{', m.index + m[0].length - 1);
+    if (openBraceIdx < 0) continue;
+    const { body } = extractBraceBalancedBody(cleanSrc, openBraceIdx);
+    map.set(fnName, body);
+  }
+  return map;
+}
+
+async function checkMcpSchemaHandlerParity(errors) {
+  const { MCP_TOOL_DEFINITIONS } = await import(
+    pathToFileURL(path.join(ROOT, 'src/mcp/tool-schemas.mjs')).href
+  );
+  const toolsSrc = await fs.readFile(path.join(ROOT, 'src/mcp/tools.mjs'), 'utf8');
+  const helpersSrc = await fs.readFile(path.join(ROOT, 'src/mcp/tool-helpers.mjs'), 'utf8');
+  const stripComments = (src) =>
+    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+  const cleanTools = stripComments(toolsSrc);
+  const cleanHelpers = stripComments(helpersSrc);
+
+  // Build map: toolName -> handlerName from LOCKED_SESSION_HANDLERS and switch(name)
+  const toolToHandler = new Map();
+  const lockedBlock = /const\s+LOCKED_SESSION_HANDLERS\s*=\s*\{([\s\S]*?)\};/.exec(cleanTools);
+  if (lockedBlock) {
+    for (const m of lockedBlock[1].matchAll(/\b(mp_[a-z0-9_]+)\s*:\s*(handle[A-Za-z0-9_]+)/g)) {
+      toolToHandler.set(m[1], m[2]);
+    }
+  }
+  for (const m of cleanTools.matchAll(/case\s+['"](mp_[a-z0-9_]+)['"]\s*:\s*\n?\s*return\s+await\s+(handle[A-Za-z0-9_]+)/g)) {
+    toolToHandler.set(m[1], m[2]);
+  }
+
+  // Extract brace-balanced bodies of helpers that take an `args` parameter (both tool-helpers.mjs and local helpers in tools.mjs)
+  const helperArgProps = new Map();
+  const exportedHelpers = extractFunctionsBySignature(
+    cleanHelpers,
+    /export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\bargs\b[^)]*\)\s*\{/g
+  );
+  for (const [name, body] of exportedHelpers.entries()) {
+    helperArgProps.set(name, extractAccessedArgProps(body));
+  }
+  const localArgsHelpers = extractFunctionsBySignature(
+    cleanTools,
+    /(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\bargs\b[^)]*\)\s*\{/g
+  );
+  for (const [name, body] of localArgsHelpers.entries()) {
+    if (name.startsWith('handle') || name === 'assertKnownToolArgs') continue;
+    helperArgProps.set(name, extractAccessedArgProps(body));
+  }
+
+  // Extract brace-balanced bodies of every handleXxx function in src/mcp/tools.mjs
+  const handlerBodies = extractFunctionsBySignature(
+    cleanTools,
+    /async\s+function\s+(handle[A-Za-z0-9_]+)\s*\([^)]*\)\s*\{/g
+  );
+
+  const schemaByName = new Map();
+  for (const def of MCP_TOOL_DEFINITIONS) {
+    const propsSet = new Set(Object.keys(def.inputSchema?.properties || {}));
+    schemaByName.set(def.name, propsSet);
+    for (const reqKey of def.inputSchema?.required || []) {
+      if (!propsSet.has(reqKey)) {
+        errors.push(`MCP_SCHEMA_HANDLER_PARITY [${def.name}]: required field "${reqKey}" missing from inputSchema.properties`);
+      }
+    }
+    if (!toolToHandler.has(def.name)) {
+      errors.push(`MCP_SCHEMA_HANDLER_PARITY [${def.name}]: tool declared in tool-schemas.mjs has no handler in tools.mjs`);
+    }
+  }
+  for (const [toolName, handlerName] of toolToHandler.entries()) {
+    const schemaProps = schemaByName.get(toolName);
+    if (!schemaProps) {
+      errors.push(`MCP_SCHEMA_HANDLER_PARITY [${toolName}]: handler ${handlerName} has no entry in MCP_TOOL_DEFINITIONS`);
+      continue;
+    }
+    const body = handlerBodies.get(handlerName);
+    if (!body) {
+      errors.push(`MCP_SCHEMA_HANDLER_PARITY [${toolName}]: handler function ${handlerName} not found in tools.mjs`);
+      continue;
+    }
+    const accessed = extractAccessedArgProps(body);
+    for (const [helperName, hProps] of helperArgProps.entries()) {
+      if (new RegExp(`\\b${helperName}\\s*\\([^)]*\\bargs\\b`).test(body)) {
+        for (const p of hProps) accessed.add(p);
+      }
+    }
+    for (const prop of accessed) {
+      if (!schemaProps.has(prop)) {
+        errors.push(
+          `MCP_SCHEMA_HANDLER_PARITY [${toolName}]: handler ${handlerName} reads "args.${prop}" which is missing from inputSchema.properties`
+        );
+      }
+    }
   }
 }
 
@@ -202,6 +357,7 @@ async function main() {
 
   await checkSyntax([...srcFiles, ...scriptFiles, ...testFiles], errors);
   await checkSourceGuardrails(srcFiles, errors);
+  await checkMcpSchemaHandlerParity(errors);
   await checkDtsParity(errors);
   await checkSensitiveLeaks(errors);
 

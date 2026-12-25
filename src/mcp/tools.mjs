@@ -35,6 +35,9 @@ import { parseSafeBuildCommand, resolveBuildCwd, runSafeBuildCommand } from './b
 import {
   textResult,
   extractProviderOptions,
+  extractMcpVerifyGateOptions,
+  readSessionConsoleLogs,
+  readSessionMeta,
   collectMcpSessionSecretValues,
   sanitizeMcpRouteInfo,
   collectComponentIds,
@@ -80,16 +83,6 @@ function getProviderInstance(name = 'headless-logic', opts = null) {
   }
   if (name === 'headless-logic') return createHeadlessLogicProvider();
   throw new Error(`unsupported provider "${name}" (expected headless-logic | browser-visual | hybrid)`);
-}
-
-async function readSessionConsoleLogs(session) {
-  if (typeof session?.consoleLogs !== 'function') return [];
-  try {
-    const logs = await session.consoleLogs();
-    return Array.isArray(logs) ? logs : [];
-  } catch {
-    return [];
-  }
 }
 
 export function createMcpToolset(options = {}) {
@@ -286,6 +279,8 @@ export function createMcpToolset(options = {}) {
       allowHosts,
       bootMode,
       initialSettleMs: typeof args.initialSettleMs === 'number' ? args.initialSettleMs : undefined,
+      settleStrategy: typeof args.settleStrategy === 'string' ? args.settleStrategy : undefined,
+      maxSettleMs: typeof args.maxSettleMs === 'number' ? args.maxSettleMs : undefined,
       systemInfo,
       buildCommand:
         args.buildCommand !== undefined && args.buildCommand !== null ? String(args.buildCommand).trim() : null,
@@ -310,6 +305,8 @@ export function createMcpToolset(options = {}) {
       route: initialRoute,
       bootMode,
       ...(entry.initialSettleMs !== undefined ? { initialSettleMs: entry.initialSettleMs } : {}),
+      ...(entry.settleStrategy ? { settleStrategy: entry.settleStrategy } : {}),
+      ...(entry.maxSettleMs !== undefined ? { maxSettleMs: entry.maxSettleMs } : {}),
       storage: initialStorage || undefined,
       mocks: {
         request: initialMocks,
@@ -341,13 +338,9 @@ export function createMcpToolset(options = {}) {
       ({ routeInfo, sem, secretSet } = await captureSessionSnapshot(entry));
     }
     const snapshotMs = roundMs(performance.now() - tSnap0);
-    const [netLogs, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
+    const [netLogs, { wxApiStubsUsed, builtInStubHits, consoleLogs: allConsoleLogs, renderTelemetry }] = await Promise.all([
       entry.session.requestLog(),
-      typeof entry.session.usedWxStubs === 'function' ? entry.session.usedWxStubs().catch(() => []) : Promise.resolve([]),
-      typeof entry.session.usedBuiltInStubs === 'function'
-        ? entry.session.usedBuiltInStubs().catch(() => [])
-        : Promise.resolve([]),
-      readSessionConsoleLogs(entry.session)
+      readSessionMeta(entry.session)
     ]);
     const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
     const routingMeta = entry.session.__routingMeta || null;
@@ -400,6 +393,7 @@ export function createMcpToolset(options = {}) {
           }
         : { riskProfile: null }),
       handoff,
+      renderTelemetry: redactForEvidence(renderTelemetry, { extraSecretValues: secretSet }),
       ...(sem
         ? { snapshot: sem.tree, snapshotStats: sem.stats }
         : { snapshot: null, snapshotSkipped: true }),
@@ -512,6 +506,8 @@ export function createMcpToolset(options = {}) {
       route: targetRoute,
       bootMode: args.route ? 'direct' : entry.bootMode || 'direct',
       ...(entry.initialSettleMs !== undefined ? { initialSettleMs: entry.initialSettleMs } : {}),
+      ...(entry.settleStrategy ? { settleStrategy: entry.settleStrategy } : {}),
+      ...(entry.maxSettleMs !== undefined ? { maxSettleMs: entry.maxSettleMs } : {}),
       storage: liveStorage || undefined,
       mocks: {
         request: preserveMocks ? entry.recordedMocks : [],
@@ -548,15 +544,12 @@ export function createMcpToolset(options = {}) {
     }
     const snapshotMs = roundMs(performance.now() - tSnap0);
 
-    const [allLogs, diagnostics, wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
-      entry.session.requestLog(),
-      entry.session.diagnostics().catch(() => []),
-      typeof entry.session.usedWxStubs === 'function' ? entry.session.usedWxStubs().catch(() => []) : Promise.resolve([]),
-      typeof entry.session.usedBuiltInStubs === 'function'
-        ? entry.session.usedBuiltInStubs().catch(() => [])
-        : Promise.resolve([]),
-      readSessionConsoleLogs(entry.session)
-    ]);
+    const [allLogs, diagnostics, { wxApiStubsUsed, builtInStubHits, consoleLogs: allConsoleLogs, renderTelemetry }] =
+      await Promise.all([
+        entry.session.requestLog(),
+        entry.session.diagnostics().catch(() => []),
+        readSessionMeta(entry.session)
+      ]);
     const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
     const refreshStats = typeof provider.getLastRefreshStats === 'function' ? provider.getLastRefreshStats() : null;
     let uxAuditSummary = null;
@@ -621,6 +614,7 @@ export function createMcpToolset(options = {}) {
       unhandledRejections: summarizeRejectionsForMcp(entry.unhandledRejections, { maxGroups: 10 }),
       unhandledRejectionsTotal: entry.unhandledRejections.length,
       ...(uxAuditSummary ? { uxAudit: uxAuditSummary } : {}),
+      renderTelemetry: redactForEvidence(renderTelemetry, { extraSecretValues: secretSet }),
       ...(handoff ? { handoff } : {})
     };
 
@@ -1045,15 +1039,7 @@ export function createMcpToolset(options = {}) {
           uxAudit: Boolean(args.uxAudit),
           cpuProfile: Boolean(args.cpuProfile)
         });
-    const gateOpts = {
-      strictMocks: Boolean(args.strictMocks),
-      failOnFlaky: Boolean(args.failOnFlaky),
-      enforceRiskRouting: Boolean(args.enforceRiskRouting),
-      ...(typeof args.minRouteCoverage === 'number' ? { minRouteCoverage: args.minRouteCoverage } : {}),
-      ...(typeof args.minUxScore === 'number' ? { minUxScore: args.minUxScore } : {}),
-      ...(typeof args.maxUxErrors === 'number' ? { maxUxErrors: args.maxUxErrors } : {}),
-      ...(args.failOnPerfWarnings ? { failOnPerfWarnings: true } : {})
-    };
+    const gateOpts = extractMcpVerifyGateOptions(args);
     const gate = await evaluateGate(res.dir, gateOpts);
     const html = await generateHtmlReport(res.dir);
     const junit = await generateJUnitXml(res.dir);
@@ -1101,9 +1087,6 @@ export function createMcpToolset(options = {}) {
   async function handleInspectArtifact(args) {
     if (!args?.artifact) throw new Error('mp_inspect_artifact requires "artifact"');
     const artifactRoot = path.resolve(args.artifact);
-    if (typeof args.buildCwd === 'string' && args.buildCwd.trim()) {
-      resolveBuildCwd(args.buildCwd.trim(), artifactRoot);
-    }
     const prepared = await prepareArtifactForSimulator(artifactRoot);
     let handle = null;
     try {
@@ -1221,11 +1204,8 @@ export function createMcpToolset(options = {}) {
       scanText(u?.message);
     }
 
-    const [wxApiStubsUsed, builtInStubHits, allConsoleLogs] = await Promise.all([
-      typeof s.usedWxStubs === 'function' ? s.usedWxStubs().catch(() => []) : Promise.resolve([]),
-      typeof s.usedBuiltInStubs === 'function' ? s.usedBuiltInStubs().catch(() => []) : Promise.resolve([]),
-      readSessionConsoleLogs(s)
-    ]);
+    const [diagSecretSet, { wxApiStubsUsed, builtInStubHits, consoleLogs: allConsoleLogs, renderTelemetry }] =
+      await Promise.all([collectMcpSessionSecretValues(entry, routeInfo), readSessionMeta(s)]);
     const consoleErrorCount = allConsoleLogs.filter((l) => l.level === 'error').length;
     const routingMeta = s.__routingMeta || null;
     const handoff = buildRouteHandoffForMcp({
@@ -1308,6 +1288,7 @@ export function createMcpToolset(options = {}) {
       healthy: findings.every((f) => f.severity !== 'HIGH') && !likelyBlankScreen,
       likelyBlankScreen,
       snapshotStats: sem.stats,
+      renderTelemetry: redactForEvidence(renderTelemetry, { extraSecretValues: diagSecretSet }),
       findings,
       handoff,
       unmatchedRequests: missingMocks,

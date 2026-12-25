@@ -42,6 +42,7 @@ import {
 } from './core/snapshots.mjs';
 import { formatStickyPrComment, upsertGitHubPrComment } from './core/pr-comment.mjs';
 import { exportHandoffPackage, mergeHandoffRun } from './core/handoff-workflow.mjs';
+import { generateSignoffPack } from './core/signoff.mjs';
 
 // P1-4: Keep process.stdout strictly reserved for machine-parseable CLI JSON/Markdown output.
 // Any console.log/info/debug/warn emitted by loaded mini-program code goes cleanly to stderr.
@@ -94,15 +95,57 @@ function parseArgs(argv) {
   return { cmd, subcmd, opts };
 }
 
+function parseViewportOption(raw) {
+  if (raw === undefined || raw === null || raw === '' || raw === false) return undefined;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const w = Number(raw.width);
+    const h = Number(raw.height);
+    if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+      return { width: Math.round(w), height: Math.round(h) };
+    }
+    throw new Error(`invalid viewport object: ${JSON.stringify(raw)}`);
+  }
+  const m = /^\s*(\d+)\s*[xX,]\s*(\d+)\s*$/.exec(String(raw));
+  if (!m) {
+    throw new Error(`invalid --viewport value "${raw}" (expected WIDTHxHEIGHT, e.g. 390x844)`);
+  }
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  if (width <= 0 || height <= 0) {
+    throw new Error(`invalid --viewport dimensions "${raw}" (width and height must be positive)`);
+  }
+  return { width, height };
+}
+
 function getProvider(name = 'headless-logic', opts = {}, cfg = {}) {
   if (name === 'headless-logic') return createHeadlessLogicProvider();
+  const viewport = parseViewportOption(opts.viewport ?? cfg.viewport);
+  const dpr = parseOptionalNumber(opts.dpr ?? opts['device-scale-factor'] ?? cfg.deviceScaleFactor);
+  if (dpr !== undefined && dpr <= 0) {
+    throw new Error(`invalid --dpr value "${opts.dpr ?? opts['device-scale-factor']}" (must be positive)`);
+  }
+  const wechatChrome = Boolean(opts['wechat-chrome'] ?? cfg.wechatChrome);
+  const statusBarHeight = parseOptionalNumber(opts['status-bar-height'] ?? cfg.statusBarHeight);
+  const safeAreaBottom = parseOptionalNumber(opts['safe-bottom'] ?? opts['safe-area-bottom'] ?? cfg.safeAreaBottom);
+  const navBarHeight = parseOptionalNumber(opts['nav-bar-height'] ?? cfg.navBarHeight);
+  const visualOverrides = {
+    ...(opts.device || cfg.device ? { device: opts.device || cfg.device } : {}),
+    ...(viewport ? { viewport } : {}),
+    ...(dpr !== undefined ? { deviceScaleFactor: dpr } : {}),
+    ...(statusBarHeight !== undefined && statusBarHeight >= 0 ? { statusBarHeight } : {}),
+    ...(safeAreaBottom !== undefined && safeAreaBottom >= 0 ? { safeAreaBottom } : {}),
+    ...(navBarHeight !== undefined && navBarHeight >= 32 ? { navBarHeight } : {}),
+    ...(wechatChrome ? { wechatChrome: true } : {})
+  };
   if (name === 'browser-visual') {
     return createBrowserVisualProvider({
-      ...(opts.device || cfg.device ? { device: opts.device || cfg.device } : {}),
+      ...visualOverrides,
       ...(opts['playwright-trace'] || cfg.playwrightTrace ? { playwrightTrace: true } : {})
     });
   }
-  if (name === 'official-ide') return createOfficialIdeProvider();
+  const officialTimeout = parseOptionalNumber(opts.timeout ?? cfg.timeout);
+  const officialOptions = officialTimeout && officialTimeout > 0 ? { timeout: officialTimeout } : {};
+  if (name === 'official-ide') return createOfficialIdeProvider(officialOptions);
   if (name === 'hybrid') {
     const officialRoutes = parseList(opts['official-routes']) || (Array.isArray(cfg.officialRoutes) ? cfg.officialRoutes : []);
     return createHybridProvider({
@@ -110,9 +153,10 @@ function getProvider(name = 'headless-logic', opts = {}, cfg = {}) {
       onOfficialUnavailable: (opts['hybrid-fallback'] ?? cfg.hybridFallback) ? 'fallback' : 'block',
       primaryProvider: opts['hybrid-primary'] || cfg.hybridPrimary || 'browser-visual',
       officialRoutes,
+      officialOptions,
       autoEscalate: opts['no-auto-escalate'] ? false : cfg.autoEscalate !== false,
       routeComplexParsersToOfficial: Boolean(opts['route-complex-parsers'] ?? cfg.routeComplexParsersToOfficial),
-      ...(opts.device || cfg.device ? { device: opts.device || cfg.device } : {})
+      ...visualOverrides
     });
   }
   throw new Error(`unknown provider: ${name} (expected headless-logic | browser-visual | official-ide | hybrid)`);
@@ -135,11 +179,27 @@ function extractQualityGateOpts(opts = {}, cfg = {}) {
   const minUxScore = parseOptionalNumber(opts['min-ux-score'] ?? cfg.minUxScore);
   const maxUxErrors = parseOptionalNumber(opts['max-ux-errors'] ?? cfg.maxUxErrors);
   const failOnPerfWarnings = Boolean(opts['fail-on-perf-warnings'] ?? cfg.failOnPerfWarnings);
+  const maxFastRendererFallbacks = parseOptionalNumber(
+    opts['max-fast-fallbacks'] ?? cfg.maxFastRendererFallbacks
+  );
+  const maxSingleRenderMs = parseOptionalNumber(opts['max-render-ms'] ?? cfg.maxSingleRenderMs);
+  const failOnDeadMocks = Boolean(opts['fail-on-dead-mocks'] ?? cfg.failOnDeadMocks);
+  const maxUnmatchedEndpoints = parseOptionalNumber(
+    opts['max-unmatched-endpoints'] ?? cfg.maxUnmatchedEndpoints
+  );
+  const unmatchedAllowlist =
+    parseList(opts['unmatched-allowlist']) ??
+    (Array.isArray(cfg.unmatchedAllowlist) ? cfg.unmatchedAllowlist : null);
   return {
     ...(minRouteCoverage !== undefined ? { minRouteCoverage } : {}),
     ...(minUxScore !== undefined ? { minUxScore } : {}),
     ...(maxUxErrors !== undefined ? { maxUxErrors } : {}),
-    ...(failOnPerfWarnings ? { failOnPerfWarnings: true } : {})
+    ...(failOnPerfWarnings ? { failOnPerfWarnings: true } : {}),
+    ...(maxFastRendererFallbacks !== undefined ? { maxFastRendererFallbacks } : {}),
+    ...(maxSingleRenderMs !== undefined ? { maxSingleRenderMs } : {}),
+    ...(failOnDeadMocks ? { failOnDeadMocks: true } : {}),
+    ...(maxUnmatchedEndpoints !== undefined ? { maxUnmatchedEndpoints } : {}),
+    ...(unmatchedAllowlist && unmatchedAllowlist.length ? { unmatchedAllowlist } : {})
   };
 }
 
@@ -580,6 +640,7 @@ async function main() {
       const devicesList = parseList(opts.devices) || (Array.isArray(cfg.devices) ? cfg.devices : null);
       const contract = JSON.parse(await fs.readFile(contractPath, 'utf8'));
 
+      const noReport = Boolean(opts['no-report'] || opts['ai-only']);
       if (devicesList && devicesList.length > 0) {
         const matrixRes = await runDeviceMatrix({
           artifact: artifactPath,
@@ -604,6 +665,7 @@ async function main() {
           replayMocksPath,
           uxAudit,
           playwrightTrace,
+          noReport,
           bootMode
         });
         writeCliOutput(stableJson({ dir: matrixRes.dir, htmlReport: matrixRes.htmlReport, ...matrixRes.summary }));
@@ -664,30 +726,44 @@ async function main() {
         ...extractQualityGateOpts(opts, cfg)
       };
       const gate = await evaluateGate(dir, gateOpts);
-      const md = await renderMarkdownReport(dir);
-      const html = await generateHtmlReport(dir, { compareRunDir });
-      const junitXml = await generateJUnitXml(dir);
-      const prSummary = await generatePrSummary(dir, gateOpts);
-      const htmlPath = path.join(dir, 'report.html');
-      const junitPath = path.join(dir, 'junit.xml');
-      const prSummaryPath = path.join(dir, 'pr-summary.md');
-      await fs.writeFile(path.join(dir, 'report.md'), md, { flag: 'wx' });
-      await fs.writeFile(htmlPath, html, { flag: 'wx' });
-      await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
-      await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
+      const aiSummaryPath = path.join(dir, 'ai-summary.json');
       await fs.writeFile(path.join(dir, 'gate.json'), stableJson(gate), { flag: 'wx' });
-      await fs.writeFile(path.join(dir, 'ai-summary.json'), stableJson(buildAiRunSummary({ manifest: runManifest, results: runResults, gate })));
+      await fs.writeFile(aiSummaryPath, stableJson(buildAiRunSummary({ manifest: runManifest, results: runResults, gate })));
 
+      let htmlPath = null;
+      let junitPath = null;
+      let prSummaryPath = null;
+      let junitXml = null;
+      let prSummary = null;
+      if (!noReport) {
+        const md = await renderMarkdownReport(dir);
+        const html = await generateHtmlReport(dir, { compareRunDir });
+        junitXml = await generateJUnitXml(dir);
+        prSummary = await generatePrSummary(dir, gateOpts);
+        htmlPath = path.join(dir, 'report.html');
+        junitPath = path.join(dir, 'junit.xml');
+        prSummaryPath = path.join(dir, 'pr-summary.md');
+        await fs.writeFile(path.join(dir, 'report.md'), md, { flag: 'wx' });
+        await fs.writeFile(htmlPath, html, { flag: 'wx' });
+        await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
+        await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
+      }
       if (opts.junit) {
-        await fs.mkdir(path.dirname(path.resolve(opts.junit)), { recursive: true });
-        await fs.writeFile(path.resolve(opts.junit), junitXml);
+        if (!junitXml) junitXml = await generateJUnitXml(dir);
+        const explicitJunit = path.resolve(opts.junit);
+        await fs.mkdir(path.dirname(explicitJunit), { recursive: true });
+        await fs.writeFile(explicitJunit, junitXml);
+        if (!junitPath) junitPath = explicitJunit;
       }
       if (opts['pr-summary']) {
-        await fs.mkdir(path.dirname(path.resolve(opts['pr-summary'])), { recursive: true });
-        await fs.writeFile(path.resolve(opts['pr-summary']), prSummary);
+        if (!prSummary) prSummary = await generatePrSummary(dir, gateOpts);
+        const explicitPr = path.resolve(opts['pr-summary']);
+        await fs.mkdir(path.dirname(explicitPr), { recursive: true });
+        await fs.writeFile(explicitPr, prSummary);
+        if (!prSummaryPath) prSummaryPath = explicitPr;
       }
 
-      writeCliOutput(stableJson({ dir, htmlReport: htmlPath, junitXml: junitPath, prSummary: prSummaryPath, ...gate }));
+      writeCliOutput(stableJson({ dir, aiSummaryPath, htmlReport: htmlPath, junitXml: junitPath, prSummary: prSummaryPath, ...gate }));
       if (gate.layerVerdict === 'BLOCKED') process.exitCode = 2;
       else process.exitCode = gate.ok ? 0 : 1;
       return;
@@ -741,6 +817,7 @@ async function main() {
       const devicesList = parseList(opts.devices) || (Array.isArray(cfg.devices) ? cfg.devices : null);
       const suiteName = opts.name || cfg.projectName || path.basename(files[0], path.extname(files[0]));
 
+      const noReport = Boolean(opts['no-report'] || opts['ai-only']);
       if (devicesList && devicesList.length > 0) {
         const matrixRes = await runDeviceMatrix({
           artifact,
@@ -763,6 +840,7 @@ async function main() {
           replayMocksPath,
           uxAudit,
           playwrightTrace,
+          noReport,
           bootMode
         });
         writeCliOutput(stableJson({ dir: matrixRes.dir, discoveredFiles: files, htmlReport: matrixRes.htmlReport, ...matrixRes.summary }));
@@ -812,30 +890,44 @@ async function main() {
         ...extractQualityGateOpts(opts, cfg)
       };
       const gate = await evaluateGate(dir, gateOpts);
-      const md = await renderMarkdownReport(dir);
-      const html = await generateHtmlReport(dir, { compareRunDir });
-      const junitXml = await generateJUnitXml(dir);
-      const prSummary = await generatePrSummary(dir, gateOpts);
-      const htmlPath = path.join(dir, 'report.html');
-      const junitPath = path.join(dir, 'junit.xml');
-      const prSummaryPath = path.join(dir, 'pr-summary.md');
-      await fs.writeFile(path.join(dir, 'report.md'), md, { flag: 'wx' });
-      await fs.writeFile(htmlPath, html, { flag: 'wx' });
-      await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
-      await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
+      const aiSummaryPath = path.join(dir, 'ai-summary.json');
       await fs.writeFile(path.join(dir, 'gate.json'), stableJson(gate), { flag: 'wx' });
-      await fs.writeFile(path.join(dir, 'ai-summary.json'), stableJson(buildAiRunSummary({ manifest: testManifest, results: testResults, gate })));
+      await fs.writeFile(aiSummaryPath, stableJson(buildAiRunSummary({ manifest: testManifest, results: testResults, gate })));
 
+      let htmlPath = null;
+      let junitPath = null;
+      let prSummaryPath = null;
+      let junitXml = null;
+      let prSummary = null;
+      if (!noReport) {
+        const md = await renderMarkdownReport(dir);
+        const html = await generateHtmlReport(dir, { compareRunDir });
+        junitXml = await generateJUnitXml(dir);
+        prSummary = await generatePrSummary(dir, gateOpts);
+        htmlPath = path.join(dir, 'report.html');
+        junitPath = path.join(dir, 'junit.xml');
+        prSummaryPath = path.join(dir, 'pr-summary.md');
+        await fs.writeFile(path.join(dir, 'report.md'), md, { flag: 'wx' });
+        await fs.writeFile(htmlPath, html, { flag: 'wx' });
+        await fs.writeFile(junitPath, junitXml, { flag: 'wx' });
+        await fs.writeFile(prSummaryPath, prSummary, { flag: 'wx' });
+      }
       if (opts.junit) {
-        await fs.mkdir(path.dirname(path.resolve(opts.junit)), { recursive: true });
-        await fs.writeFile(path.resolve(opts.junit), junitXml);
+        if (!junitXml) junitXml = await generateJUnitXml(dir);
+        const explicitJunit = path.resolve(opts.junit);
+        await fs.mkdir(path.dirname(explicitJunit), { recursive: true });
+        await fs.writeFile(explicitJunit, junitXml);
+        if (!junitPath) junitPath = explicitJunit;
       }
       if (opts['pr-summary']) {
-        await fs.mkdir(path.dirname(path.resolve(opts['pr-summary'])), { recursive: true });
-        await fs.writeFile(path.resolve(opts['pr-summary']), prSummary);
+        if (!prSummary) prSummary = await generatePrSummary(dir, gateOpts);
+        const explicitPr = path.resolve(opts['pr-summary']);
+        await fs.mkdir(path.dirname(explicitPr), { recursive: true });
+        await fs.writeFile(explicitPr, prSummary);
+        if (!prSummaryPath) prSummaryPath = explicitPr;
       }
 
-      writeCliOutput(stableJson({ dir, discoveredFiles: files, htmlReport: htmlPath, junitXml: junitPath, prSummary: prSummaryPath, ...gate }));
+      writeCliOutput(stableJson({ dir, discoveredFiles: files, aiSummaryPath, htmlReport: htmlPath, junitXml: junitPath, prSummary: prSummaryPath, ...gate }));
       if (gate.layerVerdict === 'BLOCKED') process.exitCode = 2;
       else process.exitCode = gate.ok ? 0 : 1;
       return;
@@ -1172,7 +1264,27 @@ async function main() {
       throw new Error(`unknown handoff action: ${action} (expected export | merge)`);
     }
 
-    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--grep REGEX] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--out DIR] | handoff [export] --run DIR [--out DIR] | handoff merge --headless DIR --official DIR [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
+    if (cmd === 'signoff') {
+      if (typeof opts.run !== 'string' || !opts.run.trim()) throw new Error('signoff requires --run DIR');
+      if (opts['official-run'] !== undefined && (typeof opts['official-run'] !== 'string' || !opts['official-run'].trim())) {
+        throw new Error('signoff --official-run requires DIR');
+      }
+      if (opts['matrix-dir'] !== undefined && (typeof opts['matrix-dir'] !== 'string' || !opts['matrix-dir'].trim())) {
+        throw new Error('signoff --matrix-dir requires DIR');
+      }
+      const pack = await generateSignoffPack({
+        runDir: opts.run,
+        officialRunDir: opts['official-run'] || null,
+        matrixDir: opts['matrix-dir'] || null,
+        outDir: typeof opts.out === 'string' && opts.out.trim() ? opts.out : null,
+        title: typeof opts.title === 'string' && opts.title.trim() ? opts.title : null
+      });
+      writeCliOutput(stableJson(pack));
+      process.exitCode = pack.ok ? 0 : 1;
+      return;
+    }
+
+    throw new Error('usage: init [--artifact PATH] [--test-dir DIR] [--ts|--js] [--force] [--out DIR] | doctor | mcp | devices | inspect --artifact PATH [--route ROUTE] [--screenshot PNG] | test [--config PATH] [--project NAME] --artifact PATH [--spec FILE1,FILE2 | --test-dir DIR] [--provider NAME] [--devices LIST] [--update-snapshots all|changed|missing|none | -u] [--ux-audit] [--cpu-profile] [--playwright-trace] [--no-report] [--grep REGEX] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--retries N] [--shard K/N] [--out DIR] | run [--config PATH] [--project NAME] --artifact PATH --contract JSON [--provider NAME] [--update-snapshots all|changed|missing|none | -u] [--concurrency N] [--retries N] [--timeout MS] [--max-failures N] [--ux-audit] [--cpu-profile] [--no-report] [--trace on|off|retain-on-failure|on-first-retry] [--shard K/N] [--ac A,B] [--case ID] [--route GLOB1,GLOB2] [--changed FILE1,FILE2] [--out DIR] | signoff --run DIR [--official-run DIR] [--matrix-dir DIR] [--title TEXT] [--out DIR] | handoff [export] --run DIR [--out DIR] | handoff merge --headless DIR --official DIR [--out DIR] | snapshots [review|list|approve] --run DIR [--out FILE] [--id ID1,ID2 | --all] [--dry-run] | pr-comment --run DIR [--out FILE] [--marker-key KEY] [--post --pr N --repo OWNER/REPO] | merge-reports --runs DIR1,DIR2 [--out DIR] | gate --run DIR [--fail-on-flaky] | report --run DIR [--format html] | bench | diff');
   } catch (err) {
     console.error(`BLOCKED: ${err.message}`);
     process.exitCode = 2;

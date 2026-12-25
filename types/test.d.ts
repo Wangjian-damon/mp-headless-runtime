@@ -9,8 +9,12 @@ import type {
   RequestCodec,
   RequestMockRule,
   TraceMode,
-  UpdateSnapshotsMode
+  UpdateSnapshotsMode,
+  UxAuditCoverage,
+  UxScorecard
 } from './index.js';
+
+export type { UxAuditCoverage, UxScorecard };
 
 export interface MpLocator {
   readonly spec: LocatorSpec;
@@ -54,7 +58,12 @@ export interface MpPage {
   waitForText(expected: string, timeoutMs?: number): Promise<unknown>;
   waitForSelector(selectorOrOpts: string | LocatorSpec, opts?: { state?: 'attached' | 'detached' | 'visible' | 'hidden'; timeout?: number }): Promise<unknown>;
   wait(ms?: number): Promise<unknown>;
-  screenshot(name?: string): Promise<{ path: string; relPath: string; sha256: string }>;
+  /**
+   * Simulates mobile soft-keyboard height in px (`browser-visual` renders an occlusion overlay and fires `wx.onKeyboardHeightChange`;
+   * on `official-ide`, only `heightPx === 0` calls `wx.hideKeyboard` — positive keyboard heights cannot be synthesized by DevTools automator).
+   */
+  setKeyboardHeight(heightPx: number): Promise<unknown>;
+  screenshot(name?: string, opts?: { fullPage?: boolean; includeWeChatChrome?: boolean }): Promise<{ path: string; relPath: string; sha256: string }>;
   routeInfo(): Promise<{ route: string | null; query: Record<string, unknown>; stackDepth: number; routes: string[] }>;
   pageData(): Promise<Record<string, unknown> | null>;
   toast(): Promise<Record<string, unknown> | null>;
@@ -78,26 +87,6 @@ export interface UxAuditOptions {
   maxSetDataBurst?: number;
   slowInteractionMs?: number;
   ignoreRules?: string[];
-}
-
-export interface UxScorecard {
-  pass: boolean;
-  score: number;
-  grade: 'A' | 'B' | 'C' | 'D';
-  errorCount: number;
-  warningCount: number;
-  telemetry: Record<string, number>;
-  issues: Array<{
-    rule: string;
-    category: string;
-    severity: 'error' | 'warning';
-    selector: string;
-    text: string;
-    rect: { x: number; y: number; width: number; height: number } | null;
-    message: string;
-    suggestion?: string;
-    metrics?: Record<string, unknown>;
-  }>;
 }
 
 export interface MpController {
@@ -169,7 +158,8 @@ export interface TestType<F extends BaseFixtures = BaseFixtures> {
 }
 
 export interface PageMatchers {
-  toHaveText(expected: string, opts?: { timeout?: number }): Promise<void>;
+  toHaveText(expected: string | RegExp, opts?: { timeout?: number }): Promise<void>;
+  toContainText(expected: string | RegExp, opts?: { timeout?: number }): Promise<void>;
   toHaveRoute(expectedRoute: string, opts?: { depth?: number; query?: string | Record<string, unknown>; timeout?: number }): Promise<void>;
   toHaveToast(expectedOrOpts: string | { expected?: string; includes?: string }, opts?: { timeout?: number }): Promise<void>;
   toHaveModal(includesOrOpts: string | { includes?: string; minCount?: number }): Promise<void>;
@@ -188,7 +178,8 @@ export interface LocatorMatchers {
   toBeVisible(opts?: { timeout?: number }): Promise<void>;
   toBeHidden(opts?: { timeout?: number }): Promise<void>;
   toHaveCount(expectedOrRange: number | { expected?: number; min?: number; max?: number }, opts?: { timeout?: number }): Promise<void>;
-  toHaveText(expected: string, opts?: { timeout?: number }): Promise<void>;
+  toHaveText(expected: string | RegExp, opts?: { timeout?: number }): Promise<void>;
+  toContainText(expected: string | RegExp, opts?: { timeout?: number }): Promise<void>;
   toHaveCSS(propertyName: string, expected: string | RegExp, opts?: { timeout?: number }): Promise<void>;
   toBeInViewport(opts?: { timeout?: number }): Promise<void>;
   toBeDisabled(opts?: { timeout?: number }): Promise<void>;

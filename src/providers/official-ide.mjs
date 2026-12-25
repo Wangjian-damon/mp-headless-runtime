@@ -6,7 +6,15 @@ import { promisify } from 'node:util';
 import defaultAutomator from 'miniprogram-automator';
 import { comparePngInBrowser } from '../core/png-diff.mjs';
 import { buildUxScorecard } from '../core/ux-audit.mjs';
+import { redactSensitiveData, redactString } from '../core/redaction.mjs';
 import { resolveBrowserLaunchOptions, launchChromiumWithGuidance } from './browser-visual.mjs';
+import {
+  collectCustomComponentScopes,
+  collectPageVisibleText,
+  findElementDeep,
+  querySelectorAllDeep,
+  resolveNativeInputDeep
+} from './official/automator-dom-bridge.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -152,6 +160,12 @@ export function createOfficialIdeProvider(options = {}) {
       });
     }
 
+    const trustProject =
+      options.trustProject !== undefined
+        ? Boolean(options.trustProject)
+        : process.env.WECHAT_DEVTOOLS_TRUST_PROJECT !== 'false';
+    const launchTimeout = Number(options.timeout) > 0 ? Number(options.timeout) : 45000;
+
     let lastErr = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -160,11 +174,12 @@ export function createOfficialIdeProvider(options = {}) {
           probe.mode === 'wsEndpoint'
             ? await automator.connect({ wsEndpoint: probe.wsEndpoint })
             : probe.mode === 'injected'
-            ? await automator.launch({ projectPath: root })
+            ? await automator.launch({ projectPath: root, trustProject })
             : await automator.launch({
                 cliPath: probe.cliPath,
                 projectPath: root,
-                timeout: 45000
+                trustProject,
+                timeout: launchTimeout
               });
         sharedRoot = root;
         return sharedMp;
@@ -246,7 +261,102 @@ export function createOfficialIdeProvider(options = {}) {
         globalThis.__MP_OFFICIAL_TOAST__ = null;
         globalThis.__MP_OFFICIAL_MODALS__ = [];
         globalThis.__MP_OFFICIAL_NAV_TITLE__ = null;
+        globalThis.__MP_OFFICIAL_WX_STUBS__ = [];
+        globalThis.__MP_OFFICIAL_RECORDER_MGR__ = null;
       });
+      const mockedWxApis = new Set();
+      const applyOfficialWxApiMock = async (apiName, mockSpec) => {
+        if (!apiName || apiName === 'request') return;
+        mockedWxApis.add(apiName);
+        if (apiName === 'getRecorderManager') {
+          await miniProgram.mockWxMethod(
+            'getRecorderManager',
+            function (spec) {
+              const s = spec && typeof spec === 'object' ? spec : {};
+              const recordHit = () => {
+                globalThis.__MP_OFFICIAL_WX_STUBS__ = globalThis.__MP_OFFICIAL_WX_STUBS__ || [];
+                if (!globalThis.__MP_OFFICIAL_WX_STUBS__.includes('getRecorderManager')) {
+                  globalThis.__MP_OFFICIAL_WX_STUBS__.push('getRecorderManager');
+                }
+              };
+              recordHit();
+              if (!globalThis.__MP_OFFICIAL_RECORDER_MGR__) {
+                const listeners = { start: null, pause: null, resume: null, stop: null, frameRecorded: null, error: null, interruptionBegin: null, interruptionEnd: null };
+                let startedAt = 0;
+                let fmt = 'mp3';
+                const emit = (ev, payload) => {
+                  const fn = listeners[ev];
+                  if (typeof fn !== 'function') return;
+                  try { fn(payload); } catch {}
+                };
+                globalThis.__MP_OFFICIAL_RECORDER_MGR__ = {
+                  _spec: s,
+                  start(opts) {
+                    recordHit();
+                    fmt = (opts && opts.format) || 'mp3';
+                    const cur = this._spec || {};
+                    if (cur.__fail) {
+                      emit('error', { errMsg: 'operateRecorder:fail ' + cur.__fail });
+                      return;
+                    }
+                    startedAt = Date.now();
+                    emit('start', {});
+                  },
+                  pause() { emit('pause', {}); },
+                  resume() { emit('resume', {}); },
+                  stop() {
+                    recordHit();
+                    const cur = this._spec || {};
+                    const duration = typeof cur.duration === 'number' ? cur.duration : (startedAt > 0 ? Math.max(100, Date.now() - startedAt) : 1000);
+                    startedAt = 0;
+                    emit('stop', {
+                      tempFilePath: cur.tempFilePath || ('wxfile://tmp_recorder_mock_' + Date.now() + '.' + fmt),
+                      duration,
+                      fileSize: typeof cur.fileSize === 'number' ? cur.fileSize : 4096
+                    });
+                  },
+                  onStart(cb) { listeners.start = typeof cb === 'function' ? cb : null; },
+                  onPause(cb) { listeners.pause = typeof cb === 'function' ? cb : null; },
+                  onResume(cb) { listeners.resume = typeof cb === 'function' ? cb : null; },
+                  onStop(cb) { listeners.stop = typeof cb === 'function' ? cb : null; },
+                  onFrameRecorded(cb) { listeners.frameRecorded = typeof cb === 'function' ? cb : null; },
+                  onError(cb) { listeners.error = typeof cb === 'function' ? cb : null; },
+                  onInterruptionBegin(cb) { listeners.interruptionBegin = typeof cb === 'function' ? cb : null; },
+                  onInterruptionEnd(cb) { listeners.interruptionEnd = typeof cb === 'function' ? cb : null; }
+                };
+              } else {
+                globalThis.__MP_OFFICIAL_RECORDER_MGR__._spec = s;
+              }
+              return globalThis.__MP_OFFICIAL_RECORDER_MGR__;
+            },
+            mockSpec && typeof mockSpec === 'object' ? mockSpec : {}
+          );
+          return;
+        }
+        await miniProgram.mockWxMethod(
+          apiName,
+          function (obj, spec, name) {
+            globalThis.__MP_OFFICIAL_WX_STUBS__ = globalThis.__MP_OFFICIAL_WX_STUBS__ || [];
+            if (!globalThis.__MP_OFFICIAL_WX_STUBS__.includes(name)) {
+              globalThis.__MP_OFFICIAL_WX_STUBS__.push(name);
+            }
+            if (spec && spec.__fail) {
+              return { errMsg: name + ':fail ' + spec.__fail };
+            }
+            if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+              return Object.assign({ errMsg: name + ':ok' }, spec);
+            }
+            return spec;
+          },
+          mockSpec ?? {},
+          apiName
+        );
+      };
+      if (testCase.mocks?.wxApi && typeof testCase.mocks.wxApi === 'object') {
+        for (const [apiName, mockSpec] of Object.entries(testCase.mocks.wxApi)) {
+          await applyOfficialWxApiMock(apiName, mockSpec);
+        }
+      }
       await miniProgram.mockWxMethod('showToast', function (obj) {
         globalThis.__MP_OFFICIAL_TOAST__ = { title: obj?.title ?? '', icon: obj?.icon ?? 'success' };
         return { errMsg: 'showToast:ok' };
@@ -311,8 +421,114 @@ export function createOfficialIdeProvider(options = {}) {
         );
       }
 
-      await miniProgram.reLaunch(testCase.route);
+      const sessionConsoleLogs = [];
+      const sessionDiagnostics = [];
+      const MAX_OFFICIAL_LOGS = 500;
+      const MAX_OFFICIAL_DIAGS = 200;
+      const formatConsoleArg = (arg) => {
+        if (typeof arg === 'string') return redactString(arg);
+        if (arg && typeof arg === 'object') {
+          if (typeof arg.value === 'string') return redactString(arg.value);
+          if (typeof arg.description === 'string') return redactString(arg.description);
+          try {
+            return redactString(JSON.stringify(redactSensitiveData(arg)));
+          } catch {
+            return redactString(String(arg));
+          }
+        }
+        return redactString(String(arg ?? ''));
+      };
+      const onConsole = (msg) => {
+        const level = String(msg?.type || 'log').toLowerCase();
+        const rawArgs = Array.isArray(msg?.args) ? msg.args : msg?.text !== undefined ? [msg.text] : [];
+        const text = rawArgs.map(formatConsoleArg).join(' ').trim();
+        const ts = Date.now();
+        if (sessionConsoleLogs.length < MAX_OFFICIAL_LOGS) {
+          sessionConsoleLogs.push({ level, text, ts });
+        }
+        if ((level === 'warn' || level === 'warning' || level === 'error') && sessionDiagnostics.length < MAX_OFFICIAL_DIAGS) {
+          sessionDiagnostics.push({
+            type: level === 'error' ? 'console.error' : 'console.warn',
+            message: text.slice(0, 1000),
+            ts
+          });
+        }
+      };
+      const onException = (err) => {
+        if (sessionDiagnostics.length >= MAX_OFFICIAL_DIAGS) return;
+        let rawMsg = 'unknown exception';
+        if (typeof err === 'string') rawMsg = err;
+        else if (err?.message || err?.description) rawMsg = err.message || err.description;
+        else if (err) {
+          try {
+            rawMsg = JSON.stringify(redactSensitiveData(err));
+          } catch {
+            rawMsg = String(err);
+          }
+        }
+        sessionDiagnostics.push({
+          type: 'exception',
+          message: redactString(String(rawMsg)).slice(0, 1000),
+          ts: Date.now()
+        });
+      };
+      const unbindSessionListeners = () => {
+        if (typeof miniProgram.off === 'function') {
+          miniProgram.off('console', onConsole);
+          miniProgram.off('exception', onException);
+        } else if (typeof miniProgram.removeListener === 'function') {
+          miniProgram.removeListener('console', onConsole);
+          miniProgram.removeListener('exception', onException);
+        }
+      };
+      if (typeof miniProgram.on === 'function') {
+        miniProgram.on('console', onConsole);
+        miniProgram.on('exception', onException);
+      }
+
+      // WeChat DevTools 2.x can still be initializing its cold WebView right after WebSocket connects,
+      // transiently throwing `getPageMetaByWebviewId(...)` / `rawPath` errors on the first reLaunch.
+      try {
+        const TRANSIENT_RELAUNCH_RE = /getPageMetaByWebviewId|rawPath|no active page|webview/i;
+        let lastLaunchErr = null;
+        for (let attempt = 1; attempt <= 5; attempt += 1) {
+          try {
+            await miniProgram.reLaunch(testCase.route);
+            lastLaunchErr = null;
+            break;
+          } catch (err) {
+            lastLaunchErr = err;
+            if (attempt < 5 && TRANSIENT_RELAUNCH_RE.test(String(err?.message || err))) {
+              await new Promise((r) => setTimeout(r, 500 * attempt));
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (lastLaunchErr) throw lastLaunchErr;
+      } catch (err) {
+        unbindSessionListeners();
+        throw err;
+      }
       await new Promise((r) => setTimeout(r, testCase.initialSettleMs ?? 500));
+
+      let cachedWindowMetrics = null;
+      async function getWindowMetrics() {
+        if (cachedWindowMetrics) return cachedWindowMetrics;
+        let info = null;
+        try {
+          info = await miniProgram.evaluate(() =>
+            typeof wx !== 'undefined' && typeof wx.getWindowInfo === 'function' ? wx.getWindowInfo() : null
+          );
+        } catch {
+          info = null;
+        }
+        if (!info || !info.windowWidth) {
+          info = await miniProgram.systemInfo().catch(() => null);
+        }
+        cachedWindowMetrics = info || { windowWidth: 375, windowHeight: 812, pixelRatio: 2 };
+        return cachedWindowMetrics;
+      }
 
       async function curPage() {
         const p = await miniProgram.currentPage();
@@ -322,51 +538,22 @@ export function createOfficialIdeProvider(options = {}) {
 
       async function getPageText() {
         const p = await curPage();
-        const rootEl = (await p.$('page')) || (await p.$('view'));
-        if (!rootEl) return '';
-        const [txt, wxml] = await Promise.all([
-          rootEl.text().catch(() => ''),
-          rootEl.wxml().catch(() => '')
-        ]);
-        return `${txt}\n${wxml}`;
+        return collectPageVisibleText(p);
       }
 
       async function findEl(step) {
         const p = await curPage();
-        if (step.selector) return p.$(step.selector);
-        if (step.className) {
-          const els = await p.$$(`.${step.className}`);
-          return els[step.index ?? 0] || null;
-        }
-        if (step.dataKey) {
-          return p.$(`[data-key="${step.dataKey}"]`);
-        }
-        if (step.placeholder) {
-          const inputs = await p.$$('input, textarea');
-          for (const el of inputs) {
-            const ph = await el.attribute('placeholder');
-            if (ph && ph.includes(step.placeholder)) return el;
-          }
-        }
-        if (step.role === 'button' && step.name) {
-          const btns = await p.$$('button');
-          for (const b of btns) {
-            if ((await b.text()).trim().includes(step.name)) return b;
-          }
-        }
-        if (step.text) {
-          const all = await p.$$('view, text, button');
-          let best = null;
-          let bestLen = Infinity;
-          for (const el of all) {
-            const txt = (await el.text()).trim();
-            if (txt === step.text) return el;
-            if (txt.includes(step.text) && txt.length < bestLen) {
-              best = el;
-              bestLen = txt.length;
-            }
-          }
-          return best;
+        return findElementDeep(p, step);
+      }
+
+      async function findElWithWait(step, timeoutMs = step?.timeoutMs ?? 4000) {
+        const el = await findEl(step);
+        if (el || timeoutMs <= 0) return el;
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 120));
+          const retry = await findEl(step);
+          if (retry) return retry;
         }
         return null;
       }
@@ -387,37 +574,49 @@ export function createOfficialIdeProvider(options = {}) {
         async waitText(expected, timeoutMs = 4000) {
           const deadline = Date.now() + timeoutMs;
           while (Date.now() <= deadline) {
-            const wxml = await getPageText();
-            if (wxml.includes(expected)) return true;
+            if (await this.hasText(expected, { exact: false })) return true;
             await new Promise((r) => setTimeout(r, 150));
           }
           throw new Error(`official-ide timeout waiting for text: ${expected}`);
         },
-        async hasText(expected) {
-          const wxml = await getPageText();
-          return wxml.includes(expected);
+        async hasText(expected, opts = {}) {
+          const visibleText = await getPageText();
+          if (expected instanceof RegExp) {
+            expected.lastIndex = 0;
+            return expected.test(visibleText);
+          }
+          const needle = String(expected);
+          if (visibleText.includes(needle)) return true;
+          if (opts?.exact === false) {
+            const normText = visibleText.replace(/\s+/g, ' ');
+            const normNeedle = needle.replace(/\s+/g, ' ');
+            return normText.includes(normNeedle);
+          }
+          return false;
         },
         async countElements(step) {
           const p = await curPage();
-          if (step.className) return (await p.$$(`.${step.className}`)).length;
-          if (step.role === 'button') return (await p.$$('button')).length;
+          if (step.selector) return (await querySelectorAllDeep(p, step.selector)).length;
+          if (step.id) return (await querySelectorAllDeep(p, `#${step.id}`)).length;
+          if (step.className) return (await querySelectorAllDeep(p, `.${step.className}`)).length;
+          if (step.role === 'button') return (await querySelectorAllDeep(p, 'button')).length;
           return 0;
         },
         async tap(step) {
-          const el = await findEl(step);
+          const el = await findElWithWait(step);
           if (!el) throw new Error(`official-ide element not found for tap: ${JSON.stringify(step)}`);
           await el.tap();
           await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
         },
         async longpress(step) {
-          const el = await findEl(step);
+          const el = await findElWithWait(step);
           if (!el) throw new Error(`official-ide element not found for longpress: ${JSON.stringify(step)}`);
           if (typeof el.longpress === 'function') await el.longpress();
           else await el.trigger('longpress', step.detail ?? {});
           await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
         },
         async trigger(step) {
-          const el = await findEl(step);
+          const el = await findElWithWait(step);
           if (!el) throw new Error(`official-ide element not found for trigger: ${JSON.stringify(step)}`);
           await el.trigger(step.event, step.detail ?? {});
           await new Promise((r) => setTimeout(r, step.settleMs ?? 200));
@@ -445,22 +644,34 @@ export function createOfficialIdeProvider(options = {}) {
           };
         },
         async input(step) {
-          const el = await findEl(step);
+          const rawEl = await findElWithWait(step);
+          const el = await resolveNativeInputDeep(rawEl);
           if (!el) throw new Error(`official-ide element not found for input: ${JSON.stringify(step)}`);
           await el.input(step.value);
           await new Promise((r) => setTimeout(r, step.settleMs ?? 250));
         },
         async blur(step) {
-          const el = await findEl(step);
-          if (el) await el.trigger('blur', { value: step.value });
+          const rawEl = await findElWithWait(step);
+          const el = await resolveNativeInputDeep(rawEl);
+          if (el) {
+            await el.trigger('blur', { value: step.value });
+            await new Promise((r) => setTimeout(r, step.settleMs ?? 200));
+          }
         },
         async change(step) {
-          const el = await findEl(step);
-          if (el) await el.trigger('change', { value: step.value });
+          const el = await findElWithWait(step);
+          if (el) {
+            await el.trigger('change', { value: step.value });
+            await new Promise((r) => setTimeout(r, step.settleMs ?? 200));
+          }
         },
         async confirm(step) {
-          const el = await findEl(step);
-          if (el) await el.trigger('confirm', { value: step.value ?? '' });
+          const rawEl = await findElWithWait(step);
+          const el = await resolveNativeInputDeep(rawEl);
+          if (el) {
+            await el.trigger('confirm', { value: step.value ?? '' });
+            await new Promise((r) => setTimeout(r, step.settleMs ?? 200));
+          }
         },
         async scroll(step) {
           await miniProgram.pageScrollTo(step.scrollTop ?? 400);
@@ -512,22 +723,45 @@ export function createOfficialIdeProvider(options = {}) {
             return null;
           }
         },
+        async setWxApiMock(apiName, mockSpec) {
+          await applyOfficialWxApiMock(apiName, mockSpec);
+        },
         async setDataTelemetry() { return []; },
-        async usedWxStubs() { return []; },
+        async usedWxStubs() {
+          return (await miniProgram.evaluate(() => globalThis.__MP_OFFICIAL_WX_STUBS__ || []).catch(() => [])) || [];
+        },
         async usedBuiltInStubs() { return []; },
         async tabBarSnapshot() { return null; },
-        async diagnostics() { return []; },
-        async consoleLogs() { return []; },
+        async diagnostics() { return sessionDiagnostics.map((d) => ({ ...d })); },
+        async consoleLogs() { return sessionConsoleLogs.map((l) => ({ ...l })); },
+        async setKeyboardHeight(heightPx = 0) {
+          const next = Math.max(0, Math.round(Number(heightPx) || 0));
+          if (next === 0) {
+            await miniProgram.callWxMethod('hideKeyboard').catch(() => {});
+          }
+          return { height: next, simulated: next === 0 };
+        },
         async screenshot(filePath) {
           await fs.mkdir(path.dirname(filePath), { recursive: true });
           await miniProgram.screenshot({ path: filePath });
           const stat = await fs.stat(filePath);
-          const sys = await miniProgram.systemInfo().catch(() => null);
+          const sys = await getWindowMetrics();
+          const hasSafeArea = Boolean(sys?.safeArea && sys?.screenHeight);
+          const safeBottom = hasSafeArea
+            ? Math.max(0, Math.round(sys.screenHeight - sys.safeArea.bottom))
+            : null;
           return {
             path: filePath,
             bytes: stat.size,
             viewport: { width: sys?.windowWidth || 375, height: sys?.windowHeight || 812 },
-            deviceScaleFactor: sys?.pixelRatio || 2
+            deviceScaleFactor: sys?.pixelRatio || 2,
+            ...(sys?.screenWidth && sys?.screenHeight
+              ? { screen: { width: sys.screenWidth, height: sys.screenHeight } }
+              : {}),
+            ...(typeof sys?.statusBarHeight === 'number'
+              ? { statusBarHeight: sys.statusBarHeight }
+              : {}),
+            ...(safeBottom !== null ? { safeAreaBottom: safeBottom } : {})
           };
         },
         async elementBoundingBox(step) {
@@ -536,7 +770,7 @@ export function createOfficialIdeProvider(options = {}) {
           const [size, offset, sys] = await Promise.all([
             el.size().catch(() => null),
             el.offset().catch(() => ({ left: 0, top: 0 })),
-            miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812 }))
+            getWindowMetrics()
           ]);
           if (!size || size.width <= 0 || size.height <= 0) return null;
           const x = Math.round((offset?.left ?? 0) * 10) / 10;
@@ -591,7 +825,7 @@ export function createOfficialIdeProvider(options = {}) {
             throw new Error(`official-ide elementScreenshot: element has zero bounds for ${JSON.stringify(step)}`);
           }
           await this.screenshot(filePath);
-          const sys = await miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812, pixelRatio: 2 }));
+          const sys = await getWindowMetrics();
           const dpr = Number(sys?.pixelRatio) || 2;
           let croppedBytes = null;
           try {
@@ -638,7 +872,7 @@ export function createOfficialIdeProvider(options = {}) {
           };
         },
         async compareScreenshots(baselinePath, currentPath, diffOutPath, opts = {}) {
-          const sys = await miniProgram.systemInfo().catch(() => ({ pixelRatio: 2 }));
+          const sys = await getWindowMetrics();
           const dpr = Number(sys?.pixelRatio) || 2;
           let maskRects = Array.isArray(opts.maskRects) ? [...opts.maskRects] : [];
           if (Array.isArray(opts.mask) && opts.mask.length > 0) {
@@ -681,7 +915,7 @@ export function createOfficialIdeProvider(options = {}) {
           const severeTap = opts.severeTapTargetPx ?? 24;
           const minFont = opts.minFontSizePx ?? 11;
           const [sys, p, reqLogs] = await Promise.all([
-            miniProgram.systemInfo().catch(() => ({ windowWidth: 375, windowHeight: 812 })),
+            getWindowMetrics(),
             curPage(),
             this.requestLog().catch(() => [])
           ]);
@@ -711,13 +945,58 @@ export function createOfficialIdeProvider(options = {}) {
             });
           }
 
-          const interactiveEls = (await p.$$('button, navigator, input, textarea').catch(() => [])).slice(0, 60);
-          for (const el of interactiveEls) {
+          // Single-pass bounded scope collection avoids repeating 3× BFS RPCs and prevents
+          // top-level layout wrappers from starving nested custom components.
+          const scopes = await collectCustomComponentScopes(p, { maxDepth: 6, maxScopes: 96 }).catch(() => [p]);
+          const collectAcrossScopes = async (selector, { totalLimit, perScopeCap }) => {
+            const perScopeLists = await Promise.all(
+              scopes.map((sc) =>
+                typeof sc.$$ === 'function' ? sc.$$(selector).catch(() => []) : Promise.resolve([])
+              )
+            );
+            const seen = new Set();
+            const out = [];
+            for (const list of perScopeLists) {
+              let taken = 0;
+              for (const el of list) {
+                if (!el) continue;
+                const key = el.id || el;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push(el);
+                taken += 1;
+                if (out.length >= totalLimit) return out;
+                if (taken >= perScopeCap) break;
+              }
+            }
+            return out;
+          };
+          const mapBatched = async (items, batchSize, worker) => {
+            const results = [];
+            for (let i = 0; i < items.length; i += batchSize) {
+              const chunk = items.slice(i, i + batchSize);
+              const chunkRes = await Promise.all(chunk.map(worker));
+              results.push(...chunkRes);
+            }
+            return results;
+          };
+
+          const [interactiveEls, textEls, imageEls] = await Promise.all([
+            collectAcrossScopes('button, navigator, input, textarea', { totalLimit: 60, perScopeCap: 12 }),
+            // Query leaf <text> nodes only so outer container <view> wrappers cannot trigger false small-font alerts
+            collectAcrossScopes('text', { totalLimit: 60, perScopeCap: 8 }),
+            collectAcrossScopes('image', { totalLimit: 30, perScopeCap: 6 })
+          ]);
+
+          const interactiveMetrics = await mapBatched(interactiveEls, 10, async (el) => {
             const [sz, off, txt] = await Promise.all([
               el.size().catch(() => null),
               el.offset().catch(() => ({ left: 0, top: 0 })),
               el.text().catch(() => '')
             ]);
+            return { el, sz, off, txt };
+          });
+          for (const { el, sz, off, txt } of interactiveMetrics) {
             if (!sz || sz.width <= 0 || sz.height <= 0) continue;
             checkedInteractive += 1;
             const rect = {
@@ -768,14 +1047,16 @@ export function createOfficialIdeProvider(options = {}) {
             }
           }
 
-          const textEls = (await p.$$('text, view').catch(() => [])).slice(0, 50);
-          for (const el of textEls) {
+          const textMetrics = await mapBatched(textEls, 10, async (el) => {
             const [sz, off, txt, fsStr] = await Promise.all([
               el.size().catch(() => null),
               el.offset().catch(() => ({ left: 0, top: 0 })),
               el.text().catch(() => ''),
               typeof el.style === 'function' ? el.style('fontSize').catch(() => '') : Promise.resolve('')
             ]);
+            return { el, sz, off, txt, fsStr };
+          });
+          for (const { el, sz, off, txt, fsStr } of textMetrics) {
             const cleanTxt = String(txt || '').trim();
             if (!sz || sz.width <= 0 || sz.height <= 0 || !cleanTxt) continue;
             checkedTextNodes += 1;
@@ -800,12 +1081,14 @@ export function createOfficialIdeProvider(options = {}) {
             }
           }
 
-          const imageEls = (await p.$$('image').catch(() => [])).slice(0, 30);
-          for (const el of imageEls) {
+          const imageMetrics = await mapBatched(imageEls, 10, async (el) => {
             const [sz, src] = await Promise.all([
               el.size().catch(() => null),
               typeof el.attribute === 'function' ? el.attribute('src').catch(() => '') : Promise.resolve('')
             ]);
+            return { sz, src };
+          });
+          for (const { sz, src } of imageMetrics) {
             checkedImages += 1;
             if (src && (!sz || sz.width <= 0 || sz.height <= 0)) {
               issues.push({
@@ -821,7 +1104,7 @@ export function createOfficialIdeProvider(options = {}) {
             }
           }
 
-          return buildUxScorecard({
+          const card = buildUxScorecard({
             domAudit: {
               viewport: { width: vw, height: vh },
               checked: {
@@ -835,6 +1118,12 @@ export function createOfficialIdeProvider(options = {}) {
             requestLogs: Array.isArray(reqLogs) ? reqLogs : [],
             options: opts
           });
+          card.auditCoverage = {
+            mode: 'deep-dom',
+            supportedRules: ['horizontal-overflow', 'tap-target-size', 'safe-area-overlap', 'small-font', 'broken-image'],
+            unsupportedRules: ['color-contrast', 'setdata-high-frequency', 'redundant-setdata', 'large-setdata']
+          };
+          return card;
         },
         async checkVisibility(step) {
           const el = await findEl(step);
@@ -851,7 +1140,7 @@ export function createOfficialIdeProvider(options = {}) {
             return { pass: size.width > 0 && size.height > 0, metrics: { ...size, ...offset } };
           }
           if (step.check === 'noHorizontalOverflow') {
-            const sys = await miniProgram.systemInfo();
+            const sys = await getWindowMetrics();
             const p = await curPage();
             const pageSize = await p.size();
             const overflowPx = Math.max(0, (pageSize.width || 0) - (sys.windowWidth || 375));
@@ -866,11 +1155,20 @@ export function createOfficialIdeProvider(options = {}) {
           };
         },
         async close() {
+          // Unbind per-session console/exception listeners before returning persistent connection
+          unbindSessionListeners();
           // Keep persistent WeChat DevTools connection open across cases; closed in provider.dispose()
           try {
             await miniProgram.restoreWxMethod('request');
           } catch {
             // ignore
+          }
+          for (const apiName of mockedWxApis) {
+            try {
+              await miniProgram.restoreWxMethod(apiName);
+            } catch {
+              // ignore
+            }
           }
         }
       };

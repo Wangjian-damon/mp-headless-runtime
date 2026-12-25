@@ -241,6 +241,7 @@ export async function auditBrowserDomUx(browserPage, options = {}) {
           !el.closest('.mp-simulated-tabbar') &&
           !el.closest('.mp-simulated-capsule') &&
           !el.closest('.mp-simulated-navbar') &&
+          !el.closest('.mp-simulated-keyboard') &&
           !el.closest('.mp-map-stage') &&
           !el.closest('.mp-video-stage')
       );

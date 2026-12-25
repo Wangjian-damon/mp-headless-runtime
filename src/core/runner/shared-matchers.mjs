@@ -276,6 +276,119 @@ export async function resolveEffectiveRouteFilter({ artifactRoot, routeFilter = 
   return { effectiveRouteFilter, changedResolution };
 }
 
+export function aggregateRenderTelemetry(results = []) {
+  let totalRenderCount = 0;
+  let totalFastRenderCount = 0;
+  let totalFallbackCount = 0;
+  let totalRenderMs = 0;
+  let maxSingleRenderMs = 0;
+  let casesWithTelemetry = 0;
+  const fallbackCases = [];
+  let slowestCase = null;
+  let totalScriptCacheHits = 0;
+  let totalScriptCompiles = 0;
+
+  for (const r of results || []) {
+    const t = r?.renderTelemetry;
+    if (!t || typeof t !== 'object') continue;
+    casesWithTelemetry += 1;
+    totalRenderCount += Number(t.renderCount || 0);
+    totalFastRenderCount += Number(t.fastRenderCount || 0);
+    const fb = Number(t.fallbackCount || 0);
+    totalFallbackCount += fb;
+    totalRenderMs += Number(t.totalRenderMs || 0);
+    const peak = Number(t.maxSingleRenderMs || 0);
+    if (peak > maxSingleRenderMs) {
+      maxSingleRenderMs = peak;
+      slowestCase = {
+        caseId: r.caseId || r.id || null,
+        route: r.route || null,
+        maxSingleRenderMs: Math.round(peak * 100) / 100
+      };
+    }
+    if (fb > 0) {
+      fallbackCases.push({
+        caseId: r.caseId || r.id || null,
+        route: r.route || null,
+        fallbackCount: fb,
+        lastFallbackError: t.lastFallbackError || null
+      });
+    }
+    if (t.vmModuleStats) {
+      totalScriptCacheHits += Number(t.vmModuleStats.scriptCacheHits || 0);
+      totalScriptCompiles += Number(t.vmModuleStats.scriptCompiles || 0);
+    }
+  }
+
+  return {
+    casesWithTelemetry,
+    totalRenderCount,
+    totalFastRenderCount,
+    totalFallbackCount,
+    totalRenderMs: Math.round(totalRenderMs * 100) / 100,
+    maxSingleRenderMs: Math.round(maxSingleRenderMs * 100) / 100,
+    fallbackCases,
+    slowestCase,
+    vmScriptCacheHits: totalScriptCacheHits,
+    vmScriptCompiles: totalScriptCompiles
+  };
+}
+
+export function aggregateDeadMockRules(results = []) {
+  const dead = [];
+  const sharedByKey = new Map();
+  for (const r of results || []) {
+    if (r?.status === 'SKIPPED' || (r?.status === 'EXPECTED_FAIL' && !r?.expectedFail?.expired)) {
+      continue;
+    }
+    const list = Array.isArray(r?.deadMockRules) ? r.deadMockRules : [];
+    for (const d of list) {
+      dead.push({
+        caseId: r.caseId || r.id || null,
+        route: r.route || null,
+        scope: d.scope || 'case',
+        pattern: d.pattern || d.urlRegex || d.url || '',
+        urlRegex: d.urlRegex ?? null,
+        url: d.url ?? null,
+        method: d.method || 'ANY'
+      });
+    }
+    const sharedList = Array.isArray(r?._sharedMockUsage) ? r._sharedMockUsage : [];
+    for (const s of sharedList) {
+      const pat = s.pattern || s.urlRegex || s.url || '';
+      const method = s.method || 'ANY';
+      const key = `${method} ${pat}`;
+      const existing = sharedByKey.get(key);
+      if (!existing) {
+        sharedByKey.set(key, {
+          scope: 'shared',
+          pattern: pat,
+          urlRegex: s.urlRegex ?? null,
+          url: s.url ?? null,
+          method,
+          totalHits: Number(s.hits || 0)
+        });
+      } else {
+        existing.totalHits += Number(s.hits || 0);
+      }
+    }
+  }
+  for (const entry of sharedByKey.values()) {
+    if (entry.totalHits === 0) {
+      dead.push({
+        caseId: 'SHARED',
+        route: null,
+        scope: 'shared',
+        pattern: entry.pattern,
+        urlRegex: entry.urlRegex,
+        url: entry.url,
+        method: entry.method
+      });
+    }
+  }
+  return dead;
+}
+
 export function prepareRedactedEvidence({
   contract,
   results,
@@ -305,9 +418,16 @@ export function prepareRedactedEvidence({
     manifest.redactedPathsTruncated = stats.paths.length - 100;
   }
   const redactOpts = { extraSecretValues: runSecretValues, allowlist, typedPlaceholders };
+  manifest.renderTelemetry = redactForEvidence(aggregateRenderTelemetry(results), redactOpts);
+  manifest.deadMockRules = redactForEvidence(aggregateDeadMockRules(results), redactOpts);
+  const cleanedResults = (results || []).map((r) => {
+    if (!r || typeof r !== 'object' || !('_sharedMockUsage' in r)) return r;
+    const { _sharedMockUsage: _drop, ...rest } = r;
+    return rest;
+  });
   return {
     safeContract,
-    safeResults: redactForEvidence(results, redactOpts),
+    safeResults: redactForEvidence(cleanedResults, redactOpts),
     safeEvents: redactForEvidence(events, redactOpts),
     safeAssertionRows: redactForEvidence(assertionRows, redactOpts)
   };

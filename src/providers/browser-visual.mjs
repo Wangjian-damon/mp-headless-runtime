@@ -29,8 +29,17 @@ import {
   patchBrowserDomInPlace,
   captureBrowserDomGeometry,
   installSelectorQueryGeometryBridge,
-  dispatchBrowserImageEvents
+  dispatchBrowserImageEvents,
+  applyNativeTabBarViewportOffset,
+  applySimulatedKeyboardOverlay,
+  dockTabBarForFullPageShot,
+  restoreTabBarAfterFullPageShot
 } from './visual/dom-geometry-bridge.mjs';
+import {
+  resolvePageNavConfig,
+  buildWeChatChromeOverlay,
+  buildSimulatedTabBarHtml
+} from './visual/wechat-chrome.mjs';
 
 export {
   loadVirtualFilesAndAssets,
@@ -40,7 +49,8 @@ export {
   sanitizeWxmlToHtml,
   rewriteWechatCssTags,
   inlineCssUrls,
-  collectComponentStyles
+  collectComponentStyles,
+  resolvePageNavConfig
 };
 
 export async function resolveBrowserLaunchOptions() {
@@ -94,73 +104,6 @@ export async function launchChromiumWithGuidance(launchOpts = { headless: true }
   }
 }
 
-export function resolvePageNavConfig(virtualFiles, appWindow, route, liveNavTitle = null) {
-  const normRoute = String(route || '').replace(/^\/+/, '');
-  let pageCfg = null;
-  if (normRoute && virtualFiles) {
-    const raw = virtualFiles.get(`${normRoute}.json`);
-    if (typeof raw === 'string') {
-      try {
-        pageCfg = parseJsonLenient(raw);
-      } catch {
-        pageCfg = null;
-      }
-    }
-  }
-  const win = appWindow && typeof appWindow === 'object' ? appWindow : {};
-  const pg = pageCfg && typeof pageCfg === 'object' ? pageCfg : {};
-  const navigationStyle = pg.navigationStyle === 'custom' || (pg.navigationStyle === undefined && win.navigationStyle === 'custom')
-    ? 'custom'
-    : 'default';
-  const textStyle = (pg.navigationBarTextStyle ?? win.navigationBarTextStyle) === 'white' ? 'white' : 'black';
-  const bgColor = pg.navigationBarBackgroundColor || win.navigationBarBackgroundColor || '#ffffff';
-  const title = liveNavTitle || pg.navigationBarTitleText || win.navigationBarTitleText || '';
-  return {
-    navigationStyle,
-    title: String(title || ''),
-    bgColor: String(bgColor),
-    textStyle
-  };
-}
-
-function buildWeChatChromeOverlay({ navConfig, menuRect, safeTop = 20, viewportWidth = 375, includeWeChatChrome = false }) {
-  const cap = menuRect || {
-    top: safeTop + 4,
-    right: Math.max(87, viewportWidth - 12),
-    left: Math.max(0, viewportWidth - 99),
-    width: 87,
-    height: 32,
-    bottom: safeTop + 36
-  };
-  const isWhiteText = navConfig?.textStyle === 'white';
-  const capBg = isWhiteText ? 'rgba(0,0,0,0.22)' : 'rgba(255,255,255,0.72)';
-  const capBorder = isWhiteText ? 'rgba(255,255,255,0.28)' : 'rgba(15,23,42,0.12)';
-  const capInk = isWhiteText ? '#ffffff' : '#0f172a';
-  const capsuleInner = `<svg width="${cap.width}" height="${cap.height}" viewBox="0 0 87 32" style="display:block;width:100%;height:100%;"><circle cx="22" cy="16" r="2.2" fill="${capInk}"/><circle cx="15" cy="16" r="1.5" fill="${capInk}"/><circle cx="29" cy="16" r="1.5" fill="${capInk}"/><line x1="43.5" y1="7" x2="43.5" y2="25" stroke="${capBorder}" stroke-width="1"/><circle cx="65" cy="16" r="7" fill="none" stroke="${capInk}" stroke-width="1.6"/><circle cx="65" cy="16" r="2.5" fill="${capInk}"/></svg>`;
-
-  if (navConfig?.navigationStyle === 'custom') {
-    return {
-      chromeHtml: `<div class="mp-simulated-capsule" data-nav-style="custom" style="position:fixed;top:${cap.top}px;left:${cap.left}px;width:${cap.width}px;height:${cap.height}px;border-radius:999px;background:${capBg};border:1px solid ${capBorder};box-sizing:border-box;pointer-events:none;z-index:1000;">${capsuleInner}</div>`,
-      paddingCss: ''
-    };
-  }
-  if (!includeWeChatChrome) {
-    return { chromeHtml: '', paddingCss: '' };
-  }
-  const navTotalHeight = safeTop + 44;
-  const safeTitle = String(navConfig?.title || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-  const titleColor = isWhiteText ? '#ffffff' : '#0f172a';
-  const bg = String(navConfig?.bgColor || '#ffffff').replace(/"/g, '&quot;');
-  const chromeHtml = `<div class="mp-simulated-navbar" style="position:fixed;top:0;left:0;right:0;height:${navTotalHeight}px;background:${bg};color:${titleColor};border-bottom:1px solid rgba(15,23,42,0.08);box-sizing:border-box;pointer-events:none;z-index:999;display:flex;align-items:flex-end;justify-content:center;padding-top:${safeTop}px;padding-bottom:10px;font-size:17px;font-weight:600;line-height:24px;"><span class="mp-navbar-title" style="max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safeTitle}</span><div class="mp-simulated-capsule" style="position:fixed;top:${cap.top}px;left:${cap.left}px;width:${cap.width}px;height:${cap.height}px;border-radius:999px;background:${capBg};border:1px solid ${capBorder};box-sizing:border-box;pointer-events:none;z-index:1000;">${capsuleInner}</div></div>`;
-  return {
-    chromeHtml,
-    paddingCss: `page:not([data-sim-component]) { padding-top: ${navTotalHeight}px; }\n`
-  };
-}
-
 function isBrowserAlive(browser) {
   return Boolean(browser && (typeof browser.isConnected !== 'function' || browser.isConnected()));
 }
@@ -171,7 +114,19 @@ export function createBrowserVisualProvider(options = {}) {
   const deviceScaleFactor = options.deviceScaleFactor ?? deviceProfile?.deviceScaleFactor ?? 2;
   const colorScheme = options.colorScheme ?? deviceProfile?.colorScheme ?? 'light';
   const fontScale = options.fontScale ?? deviceProfile?.fontScale ?? 1;
-  const safeAreaInsets = deviceProfile?.safeAreaInsets ?? { top: 20, bottom: 0, left: 0, right: 0 };
+  const baseSafe = deviceProfile?.safeAreaInsets ?? { top: 20, bottom: 0, left: 0, right: 0 };
+  const safeTop = options.statusBarHeight ?? options.safeAreaInsets?.top ?? baseSafe.top;
+  const safeBottom = options.safeAreaBottom ?? options.safeAreaInsets?.bottom ?? baseSafe.bottom;
+  const safeAreaInsets = {
+    top: Math.max(0, Number(safeTop) || 0),
+    bottom: Math.max(0, Number(safeBottom) || 0),
+    left: Math.max(0, Number(options.safeAreaInsets?.left ?? baseSafe.left) || 0),
+    right: Math.max(0, Number(options.safeAreaInsets?.right ?? baseSafe.right) || 0)
+  };
+  const navBarHeight =
+    Number.isFinite(Number(options.navBarHeight)) && Number(options.navBarHeight) >= 32
+      ? Math.round(Number(options.navBarHeight))
+      : 44;
   const wechatChrome = Boolean(options.wechatChrome);
   const playwrightTrace = Boolean(options.playwrightTrace);
   const logicProvider = createHeadlessLogicProvider();
@@ -182,6 +137,7 @@ export function createBrowserVisualProvider(options = {}) {
     const { virtualFiles, assetDataUris, fileCache, stats } = await loadVirtualFilesAndAssets(root, prevCache);
     let appTabBar = null;
     let appWindow = null;
+    let appStyleVersion = null;
     try {
       const appJsonRaw = virtualFiles.get('app.json');
       if (typeof appJsonRaw === 'string') {
@@ -192,11 +148,14 @@ export function createBrowserVisualProvider(options = {}) {
         if (parsed?.window && typeof parsed.window === 'object') {
           appWindow = parsed.window;
         }
+        if (typeof parsed?.style === 'string') {
+          appStyleVersion = parsed.style.trim();
+        }
       }
     } catch {
       // ignore
     }
-    return { virtualFiles, assetDataUris, appTabBar, appWindow, fileCache, stats };
+    return { virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion, fileCache, stats };
   }
 
   return {
@@ -210,6 +169,9 @@ export function createBrowserVisualProvider(options = {}) {
         ...(options.device ? { device: options.device } : {}),
         colorScheme,
         fontScale,
+        ...(options.statusBarHeight !== undefined ? { statusBarHeight: safeAreaInsets.top } : {}),
+        ...(options.safeAreaBottom !== undefined ? { safeAreaBottom: safeAreaInsets.bottom } : {}),
+        ...(options.navBarHeight !== undefined ? { navBarHeight } : {}),
         ...(wechatChrome ? { wechatChrome: true } : {})
       }
     },
@@ -243,14 +205,21 @@ export function createBrowserVisualProvider(options = {}) {
       runModeRoot = root;
       if (activeRun && activeRun.root === root && isBrowserAlive(activeRun.browser)) return;
       if (activeRun) await this.dispose().catch(() => {});
-      await logicProvider.beginRun(root);
       let browser = null;
+      const logicPromise = logicProvider.beginRun(root);
+      const browserPromise = resolveBrowserLaunchOptions()
+        .then((launchOpts) => launchChromiumWithGuidance(launchOpts))
+        .then((b) => {
+          browser = b;
+          return b;
+        });
       try {
-        const [{ virtualFiles, assetDataUris, appTabBar, appWindow, fileCache }, launchOpts] = await Promise.all([
+        const [, { virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion, fileCache }, launchedBrowser] = await Promise.all([
+          logicPromise,
           loadRunBundle(root),
-          resolveBrowserLaunchOptions()
+          browserPromise
         ]);
-        browser = await launchChromiumWithGuidance(launchOpts);
+        browser = launchedBrowser;
         const unregisterCleanup = registerCleanup('browser-visual:run', () => browser.close().catch(() => {}));
         const runRecord = {
           root,
@@ -258,6 +227,7 @@ export function createBrowserVisualProvider(options = {}) {
           assetDataUris,
           appTabBar,
           appWindow,
+          appStyleVersion,
           fileCache,
           lastRefreshStats: null,
           browser,
@@ -274,7 +244,10 @@ export function createBrowserVisualProvider(options = {}) {
           });
         }
       } catch (err) {
-        if (browser) await browser.close().catch(() => {});
+        const lateBrowser = browser || (await browserPromise.catch(() => null));
+        if (lateBrowser) await lateBrowser.close().catch(() => {});
+        // Wait for in-flight logicProvider.beginRun(root) to settle before disposing so prepared temp dirs never leak
+        await logicPromise.catch(() => {});
         await logicProvider.dispose().catch(() => {});
         throw err;
       }
@@ -285,7 +258,7 @@ export function createBrowserVisualProvider(options = {}) {
         await this.beginRun(root);
         return;
       }
-      const [{ virtualFiles, assetDataUris, appTabBar, appWindow, fileCache, stats }] = await Promise.all([
+      const [{ virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion, fileCache, stats }] = await Promise.all([
         loadRunBundle(root, forceRefresh ? null : activeRun.fileCache),
         logicProvider.refreshArtifact(root)
       ]);
@@ -340,6 +313,7 @@ export function createBrowserVisualProvider(options = {}) {
       activeRun.assetDataUris = assetDataUris;
       activeRun.appTabBar = appTabBar;
       activeRun.appWindow = appWindow;
+      activeRun.appStyleVersion = appStyleVersion;
       activeRun.fileCache = fileCache;
       activeRun.lastRefreshStats = stats;
     },
@@ -368,15 +342,41 @@ export function createBrowserVisualProvider(options = {}) {
       const useRunCache = Boolean(activeRun && activeRun.root === root && isBrowserAlive(activeRun.browser));
       let latestDomGeometry = null;
       let sqController = null;
-      const baseRuntimeOptions = deviceProfile
+      const hasExplicitViewportOrSafe =
+        Boolean(options.viewport) ||
+        options.deviceScaleFactor !== undefined ||
+        options.statusBarHeight !== undefined ||
+        options.safeAreaBottom !== undefined ||
+        Boolean(options.safeAreaInsets);
+      const explicitSystemInfo = hasExplicitViewportOrSafe
         ? {
-            ...runtimeOptions,
-            systemInfo: {
-              ...deviceProfile.systemInfo,
-              ...(runtimeOptions.systemInfo || {})
+            windowWidth: viewport.width,
+            windowHeight: viewport.height,
+            screenWidth: viewport.width,
+            screenHeight: viewport.height,
+            pixelRatio: deviceScaleFactor,
+            statusBarHeight: safeAreaInsets.top,
+            safeArea: {
+              top: safeAreaInsets.top,
+              left: safeAreaInsets.left,
+              right: Math.max(0, viewport.width - safeAreaInsets.right),
+              bottom: Math.max(0, viewport.height - safeAreaInsets.bottom),
+              width: Math.max(0, viewport.width - safeAreaInsets.left - safeAreaInsets.right),
+              height: Math.max(0, viewport.height - safeAreaInsets.top - safeAreaInsets.bottom)
             }
           }
-        : { ...runtimeOptions };
+        : null;
+      const baseRuntimeOptions =
+        deviceProfile || explicitSystemInfo
+          ? {
+              ...runtimeOptions,
+              systemInfo: {
+                ...(deviceProfile?.systemInfo || {}),
+                ...(explicitSystemInfo || {}),
+                ...(runtimeOptions.systemInfo || {})
+              }
+            }
+          : { ...runtimeOptions };
       const prevHook = baseRuntimeOptions.configureSessionHook;
       const mergedRuntimeOptions = {
         ...baseRuntimeOptions,
@@ -390,6 +390,7 @@ export function createBrowserVisualProvider(options = {}) {
       let assetDataUris;
       let appTabBar;
       let appWindow;
+      let appStyleVersion;
       let browser;
       let ownsBrowser = false;
       let unregisterSessionBrowser = () => {};
@@ -397,9 +398,9 @@ export function createBrowserVisualProvider(options = {}) {
 
       try {
         if (useRunCache) {
-          ({ virtualFiles, assetDataUris, appTabBar, appWindow, browser } = activeRun);
+          ({ virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion, browser } = activeRun);
         } else {
-          ({ virtualFiles, assetDataUris, appTabBar, appWindow } = await loadRunBundle(root));
+          ({ virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion } = await loadRunBundle(root));
           const launchOpts = await resolveBrowserLaunchOptions();
           browser = await launchChromiumWithGuidance(launchOpts);
           ownsBrowser = true;
@@ -452,7 +453,7 @@ export function createBrowserVisualProvider(options = {}) {
         } catch (err) {
           if (useRunCache && !isBrowserAlive(browser)) {
             await this.beginRun(root);
-            ({ virtualFiles, assetDataUris, appTabBar, appWindow, browser } = activeRun);
+            ({ virtualFiles, assetDataUris, appTabBar, appWindow, appStyleVersion, browser } = activeRun);
             styleCache = activeRun.styleCache;
             ({ ctx: context, pg: browserPage } = await initContextAndPage(browser));
           } else {
@@ -471,7 +472,26 @@ export function createBrowserVisualProvider(options = {}) {
       let domDirty = true;
       let syncCount = 0;
       let domPatchCount = 0;
+      let pendingBrowserScrollTop = null;
+      let lastSyncedKbHeight = 0;
       const dispatchedImageEvents = new Set();
+
+      // Mirror miniapp-initiated `wx.pageScrollTo({ scrollTop })` into Chromium viewport scroll
+      const wxForScroll =
+        typeof logicSession.session?.getWx === 'function'
+          ? logicSession.session.getWx()
+          : logicSession.session?.moduleLoader?.wx;
+      if (wxForScroll && typeof wxForScroll.pageScrollTo === 'function' && !wxForScroll.__mpBrowserScrollMirrored) {
+        const origPageScrollTo = wxForScroll.pageScrollTo.bind(wxForScroll);
+        wxForScroll.pageScrollTo = (option = {}) => {
+          if (option && typeof option.scrollTop === 'number' && Number.isFinite(option.scrollTop)) {
+            pendingBrowserScrollTop = Math.max(0, option.scrollTop);
+            domDirty = true;
+          }
+          return origPageScrollTo(option);
+        };
+        wxForScroll.__mpBrowserScrollMirrored = true;
+      }
 
       if (!sqController) {
         sqController = installSelectorQueryGeometryBridge(logicSession.session, () => latestDomGeometry);
@@ -484,12 +504,14 @@ export function createBrowserVisualProvider(options = {}) {
         _selectorFlushDepth = 0
       } = {}) {
         const curEpoch = logicSession.session.__renderEpoch ?? 0;
+        const curKbHeight = logicSession.session.__getKeyboardHeight?.() || 0;
         const pageClosed = pageCrashed || !browserPage || Boolean(browserPage.isClosed?.());
         if (
           !force &&
           !domDirty &&
           !pageClosed &&
           lastSyncedHtml !== null &&
+          lastSyncedKbHeight === curKbHeight &&
           !sqController?.hasPending() &&
           latestDomGeometry?.renderEpoch === curEpoch
         ) {
@@ -508,7 +530,16 @@ export function createBrowserVisualProvider(options = {}) {
           const styleDeps = new Set([`${routeNorm}.wxss`, `${routeNorm}.json`, 'app.wxss', 'app.json']);
           collectWxssImportDeps(virtualFiles, 'app.wxss', styleDeps);
           collectWxssImportDeps(virtualFiles, `${routeNorm}.wxss`, styleDeps);
-          const styles = resolveBrowserPageStyles(virtualFiles, route, {
+          const rpxConvertedFiles = {
+            get(k) {
+              const raw = virtualFiles.get(k);
+              return typeof raw === 'string' && /\.wxss$/i.test(k) ? convertRpxToPx(raw, viewport.width) : raw;
+            },
+            has(k) {
+              return virtualFiles.has(k);
+            }
+          };
+          const styles = resolveBrowserPageStyles(rpxConvertedFiles, route, {
             viewportWidth: viewport.width
           });
           const pageCss = scaleCssFontSizes(
@@ -592,29 +623,20 @@ export function createBrowserVisualProvider(options = {}) {
         );
         const extraCss = testCase.injectVisualCss || '';
         const extraHtml = testCase.injectVisualHtml || '';
-        let tabBarHtml = '';
-        if (appTabBar && !appTabBar.custom && Array.isArray(appTabBar.list) && appTabBar.list.length > 0) {
-          const normRoute = route.replace(/^\//, '');
-          const isTabPage = appTabBar.list.some((item) => String(item.pagePath || '').replace(/^\//, '') === normRoute);
-          const tabSnap = await logicSession.tabBarSnapshot();
-          const visible = tabSnap ? tabSnap.visible !== false : true;
-          if (isTabPage && visible) {
-            const bg = appTabBar.backgroundColor || '#ffffff';
-            const color = appTabBar.color || '#666666';
-            const selectedColor = appTabBar.selectedColor || '#07c160';
-            const itemsHtml = appTabBar.list.map((item, idx) => {
-              const active = String(item.pagePath || '').replace(/^\//, '') === normRoute;
-              const badge = tabSnap?.items?.[idx]?.badgeText;
-              const redDot = tabSnap?.items?.[idx]?.redDot;
-              return `<div class="mp-tabbar-item" data-tab-route="/${String(item.pagePath || '').replace(/^\//, '')}" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;color:${active ? selectedColor : color};font-weight:${active ? 600 : 400};font-size:11px;padding:6px 0;">
-                <span>${String(item.text || `Tab ${idx + 1}`).replace(/</g, '&lt;')}</span>
-                ${badge ? `<span style="position:absolute;top:2px;right:18%;background:#fa5151;color:#fff;font-size:10px;padding:0 5px;border-radius:999px;">${String(badge).replace(/</g, '&lt;')}</span>` : redDot ? `<span style="position:absolute;top:4px;right:24%;width:8px;height:8px;border-radius:50%;background:#fa5151;"></span>` : ''}
-              </div>`;
-            }).join('');
-            tabBarHtml = `<div class="mp-simulated-tabbar" data-custom-tabbar="${appTabBar.custom ? 'true' : 'false'}" style="position:fixed;left:0;right:0;bottom:0;height:50px;background:${bg};border-top:1px solid #e5e7eb;display:flex;align-items:center;z-index:999;">${itemsHtml}</div>`;
-          }
-        }
-        const deviceCss = `:root { --mp-safe-top: ${safeAreaInsets.top}px; --mp-safe-bottom: ${safeAreaInsets.bottom}px; }${
+        const tabSnap =
+          appTabBar && !appTabBar.custom && Array.isArray(appTabBar.list) && appTabBar.list.length > 0
+            ? await logicSession.tabBarSnapshot()
+            : null;
+        const { tabBarHtml, tabBarTotalHeight } = buildSimulatedTabBarHtml({
+          appTabBar,
+          route,
+          tabSnap,
+          safeBottom: safeAreaInsets.bottom,
+          colorScheme
+        });
+        const deviceCss = `:root { --mp-safe-top: ${safeAreaInsets.top}px; --mp-safe-bottom: ${safeAreaInsets.bottom}px; --mp-safe-left: ${safeAreaInsets.left}px; --mp-safe-right: ${safeAreaInsets.right}px; }${
+          appStyleVersion === 'v2' ? '\nbutton:not([plain="true"]):not([plain=""]) { border: none; }' : ''
+        }${
           colorScheme === 'dark' ? '\nhtml, body { background: #111111; color: #f1f5f9; }' : ''
         }${
           fontScale !== 1
@@ -629,15 +651,17 @@ export function createBrowserVisualProvider(options = {}) {
         } catch {
           menuRect = null;
         }
-        const { chromeHtml, paddingCss } = buildWeChatChromeOverlay({
+        const { chromeHtml, paddingCss, navTotalHeight } = buildWeChatChromeOverlay({
           navConfig,
           menuRect,
           safeTop: safeAreaInsets.top,
+          navBarHeight,
           viewportWidth: viewport.width,
           includeWeChatChrome
         });
         const baseCss = fontScale !== 1 ? scaleCssFontSizes(WECHAT_BASE_STYLESHEET, fontScale) : WECHAT_BASE_STYLESHEET;
-        const styleText = `${baseCss}\n${deviceCss}\n${pageCss}\n${compCss}\n${paddingCss}${tabBarHtml ? 'page:not([data-sim-component]) { padding-bottom: 56px; }\n' : ''}${extraCss}`;
+        const styleText = `${baseCss}\n${deviceCss}\n${pageCss}\n${compCss}\n${paddingCss}${tabBarHtml ? `page:not([data-sim-component]) { padding-bottom: ${tabBarTotalHeight + 6}px; }\n` : ''}${extraCss}`;
+        const hasNativeTabBar = Boolean(tabBarHtml);
         const bodyMarkup = `${chromeHtml}${htmlBody}${tabBarHtml}${extraHtml}`;
         const safeRouteAttr = String(route || '').replace(/"/g, '&quot;');
         const fullHtml = `<!DOCTYPE html>
@@ -647,7 +671,7 @@ export function createBrowserVisualProvider(options = {}) {
 <meta name="viewport" content="width=${viewport.width}, initial-scale=1.0" />
 <style id="mp-runtime-style">${styleText}</style>
 </head>
-<body data-mp-route="${safeRouteAttr}">${bodyMarkup}</body>
+<body data-mp-route="${safeRouteAttr}" data-mp-tabbar="${hasNativeTabBar ? 'true' : 'false'}">${bodyMarkup}</body>
 </html>`;
         const fullSyncKey = `${fullHtml}\n<!--canvas:${canvasSig}-->`;
         const pageNeedsRecovery = pageCrashed || !browserPage || Boolean(browserPage.isClosed?.());
@@ -662,7 +686,15 @@ export function createBrowserVisualProvider(options = {}) {
           }
         }
         domDirty = false;
+        const latestKbHeight = logicSession.session.__getKeyboardHeight?.() || 0;
         if (!force && !pageNeedsRecovery && fullSyncKey === lastSyncedHtml) {
+          if (pendingBrowserScrollTop !== null) {
+            const targetY = pendingBrowserScrollTop;
+            pendingBrowserScrollTop = null;
+            await browserPage.evaluate((y) => window.scrollTo(0, y), targetY).catch(() => {});
+          }
+          await applySimulatedKeyboardOverlay(browserPage, latestKbHeight);
+          lastSyncedKbHeight = latestKbHeight;
           return;
         }
         const canIncrementalPatch = lastSyncedHtml !== null && lastSyncedRoute === route;
@@ -685,6 +717,16 @@ export function createBrowserVisualProvider(options = {}) {
         if (!patchedInPlace) {
           await browserPage.setContent(fullHtml, { waitUntil: 'load' });
         }
+
+        if (pendingBrowserScrollTop !== null) {
+          const targetY = pendingBrowserScrollTop;
+          pendingBrowserScrollTop = null;
+          await browserPage.evaluate((y) => window.scrollTo(0, y), targetY).catch(() => {});
+        }
+
+        await applyNativeTabBarViewportOffset(browserPage, hasNativeTabBar, tabBarTotalHeight || 50, navTotalHeight);
+        await applySimulatedKeyboardOverlay(browserPage, latestKbHeight);
+        lastSyncedKbHeight = latestKbHeight;
 
         // Replay Canvas 2D & legacy Canvas draw commands directly onto real Chromium HTML5 <canvas> elements
         if (canvasRecords.length > 0) {
@@ -869,26 +911,60 @@ export function createBrowserVisualProvider(options = {}) {
                 }
               }
             }
-            targetEl.scrollIntoView({ block: 'center', inline: 'center' });
-            if (usedRangeRect) {
-              const rng = document.createRange();
-              rng.selectNodeContents(el);
-              rect = rng.getBoundingClientRect();
-            } else {
-              rect = targetEl.getBoundingClientRect();
+            const measureRect = () => {
+              if (usedRangeRect) {
+                const rng = document.createRange();
+                rng.selectNodeContents(el);
+                return rng.getBoundingClientRect();
+              }
+              return targetEl.getBoundingClientRect();
+            };
+            const navEl = document.querySelector('.mp-simulated-navbar');
+            const tabEl = document.querySelector('.mp-simulated-tabbar');
+            const minVisY = navEl ? navEl.getBoundingClientRect().bottom : 0;
+            const maxVisY = tabEl ? tabEl.getBoundingClientRect().top : window.innerHeight;
+            rect = measureRect();
+            const isInVisibleViewport = (r) =>
+              r.width > 0 &&
+              r.height > 0 &&
+              r.top >= minVisY &&
+              r.bottom <= maxVisY &&
+              r.left >= 0 &&
+              r.right <= window.innerWidth;
+            let didScroll = false;
+            if (!isInVisibleViewport(rect)) {
+              targetEl.scrollIntoView({ block: 'center', inline: 'center' });
+              didScroll = true;
+              rect = measureRect();
             }
             if (rect.width <= 0 || rect.height <= 0) {
               return { ok: false, reason: 'ELEMENT_ZERO_SIZE', width: rect.width, height: rect.height };
             }
-            const cx = rect.left + rect.width / 2;
-            const cy = rect.top + rect.height / 2;
-            const hit = document.elementFromPoint(cx, cy);
+            const hitCheck = (r) => {
+              const cx = r.left + r.width / 2;
+              const cy = r.top + r.height / 2;
+              const hit = document.elementFromPoint(cx, cy);
+              const matches = Boolean(
+                hit &&
+                  (hit === el ||
+                    el.contains(hit) ||
+                    hit.contains(el) ||
+                    hit === targetEl ||
+                    targetEl.contains(hit) ||
+                    hit.contains(targetEl))
+              );
+              return { cx, cy, hit, matches };
+            };
+            let hc = hitCheck(rect);
+            if (!hc.matches && !didScroll) {
+              targetEl.scrollIntoView({ block: 'center', inline: 'center' });
+              rect = measureRect();
+              hc = hitCheck(rect);
+            }
+            const { cx, cy, hit, matches: hitMatches } = hc;
             if (!hit) {
               return { ok: false, reason: 'OUTSIDE_VIEWPORT', cx, cy };
             }
-            const hitMatches =
-              hit === el || el.contains(hit) || hit.contains(el) ||
-              hit === targetEl || targetEl.contains(hit) || hit.contains(targetEl);
             if (!hitMatches) {
               const hitRect = hit.getBoundingClientRect();
               return {
@@ -964,13 +1040,17 @@ export function createBrowserVisualProvider(options = {}) {
         },
         async resolveTarget(step) { return logicSession.resolveTarget(step); },
         async runtimeIdentity(seed) { return logicSession.runtimeIdentity(seed); },
+        async renderTelemetry() { return logicSession.renderTelemetry?.() ?? null; },
+        async deadMockRules() { return logicSession.deadMockRules?.() ?? []; },
+        async sharedMockRuleUsage() { return logicSession.sharedMockRuleUsage?.() ?? []; },
+        async quiescenceInfo() { return logicSession.quiescenceInfo?.() ?? null; },
         async waitText(expected, timeoutMs) {
           const ok = await logicSession.waitText(expected, timeoutMs);
           domDirty = true;
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
           return ok;
         },
-        async hasText(expected) { return logicSession.hasText(expected); },
+        async hasText(expected, opts) { return logicSession.hasText(expected, opts); },
         async countElements(step) { return logicSession.countElements(step); },
         async tap(step) {
           const actionability = await assertActionable(step);
@@ -1008,7 +1088,7 @@ export function createBrowserVisualProvider(options = {}) {
           if (sqController?.hasPending()) await syncToBrowser({ force: true });
         },
         async input(step) {
-          const actionability = await assertActionable(step);
+          const actionability = await assertActionable({ ...step, _preferNativeInput: true });
           const resolvedStep = actionability?._resolvedNodeId
             ? { ...step, _resolvedNodeId: actionability._resolvedNodeId, _resolvedEpoch: actionability._resolvedEpoch }
             : step;
@@ -1088,7 +1168,14 @@ export function createBrowserVisualProvider(options = {}) {
         async lastWxml() { return logicSession.lastWxml(); },
         async diagnostics() { return logicSession.diagnostics(); },
         async consoleLogs() { return typeof logicSession.consoleLogs === 'function' ? logicSession.consoleLogs() : []; },
+        async setKeyboardHeight(heightPx = 0) {
+          const res = await logicSession.setKeyboardHeight(heightPx);
+          domDirty = true;
+          await syncToBrowser();
+          return res;
+        },
         async screenshot(filePath, opts = {}) {
+          const fullPage = opts?.fullPage !== false;
           const overrideChrome =
             opts?.includeWeChatChrome !== undefined && Boolean(opts.includeWeChatChrome) !== wechatChrome;
           if (overrideChrome) {
@@ -1098,9 +1185,13 @@ export function createBrowserVisualProvider(options = {}) {
             domDirty = true;
             await syncToBrowser();
           }
+          let dockedTabBarForShot = false;
           try {
             await fs.mkdir(path.dirname(filePath), { recursive: true });
-            await browserPage.screenshot({ path: filePath, fullPage: true });
+            if (fullPage) {
+              dockedTabBarForShot = await dockTabBarForFullPageShot(browserPage);
+            }
+            await browserPage.screenshot({ path: filePath, fullPage });
             const stat = await fs.stat(filePath);
             return {
               path: filePath,
@@ -1112,6 +1203,9 @@ export function createBrowserVisualProvider(options = {}) {
               fontFamily: '-apple-system, BlinkMacSystemFont, PingFang SC, Helvetica Neue, Arial, sans-serif'
             };
           } finally {
+            if (dockedTabBarForShot) {
+              await restoreTabBarAfterFullPageShot(browserPage);
+            }
             if (overrideChrome) {
               domDirty = true;
               await syncToBrowser({ force: true, includeWeChatChrome: wechatChrome }).catch(() => {});
